@@ -139,11 +139,12 @@ static func backfill_colony_state(target: Dictionary) -> bool:
 		target["builds"] = []
 		changed = true
 	var builds: Array = target["builds"]
-	# Per-build entry heal (issue #543): the schema requires only id/kind/pos/
-	# complete, but the tick and HUD paths dot-access build.delivered and
-	# do_build dot-accesses build.progress, so entries from hand-edited saves
-	# are hoisted to the shape queue_structure_at writes. Entries whose kind is
-	# not in BUILD_COSTS are skipped: the schema gate rejects those saves.
+	# Per-build entry heal (issue #543): the tick and HUD paths dot-access
+	# build.delivered and build.progress, so entries are hoisted to the shape
+	# queue_structure_at writes whether the key is missing or wrongly typed —
+	# the schema gate rejects wrong types on load, but ensure_defaults() also
+	# runs on directly assigned state. Entries whose kind is not in BUILD_COSTS
+	# are skipped: the schema gate rejects those saves.
 	for entry in builds:
 		if not entry is Dictionary:
 			continue
@@ -151,13 +152,14 @@ static func backfill_colony_state(target: Dictionary) -> bool:
 		var costs: Variant = Constants.BUILD_COSTS.get(String(build.get("kind", "")), null)
 		if costs == null:
 			continue
-		if not build.has("delivered"):
+		if not build.get("delivered", null) is Dictionary:
 			var zero_delivered := {}
 			for resource in (costs as Dictionary).keys():
 				zero_delivered[resource] = 0
 			build["delivered"] = zero_delivered
 			changed = true
-		if not build.has("progress"):
+		var raw_progress: Variant = build.get("progress", null)
+		if not (typeof(raw_progress) == TYPE_INT or typeof(raw_progress) == TYPE_FLOAT):
 			build["progress"] = 0.0
 			changed = true
 	var highest := highest_build_id(builds)

@@ -33,6 +33,9 @@ extends "res://tests/test_case.gd"
 # 10. ensure_defaults() heals per-build keys and marks dirty
 # 11. an unknown build kind is rejected at the schema gate and by load
 # 12. the issue's repro save (build missing delivered) loads and ticks
+# 13. a present-but-malformed delivered/progress is rejected at the schema
+#     gate and by load (review finding on PR #552)
+# 14. backfill replaces wrong-typed delivered/progress
 # =============================================================================
 
 const GameState := preload("res://scripts/game_state.gd")
@@ -62,6 +65,8 @@ func run_tests() -> void:
 	flow_ensure_defaults_heals_build_and_marks_dirty()
 	flow_repro_build_missing_delivered_loads_and_ticks()
 	flow_unknown_build_kind_rejected()
+	flow_malformed_delivered_progress_rejected()
+	flow_backfill_replaces_malformed_build_keys()
 	teardown()
 	# The load path below writes the shared save file, and loading a save
 	# re-persists the dock settings; restore the developer's data last.
@@ -395,6 +400,75 @@ func flow_unknown_build_kind_rejected() -> void:
 	assert_false(_main_scene.load_saved_game(), "unknown kind: load rejected")
 	assert_eq(int(_main_scene.state.get("tick", -1)), running_tick,
 		"unknown kind: the running colony is left alone")
+
+
+# Review finding on PR #552: the schema must type-check delivered/progress
+# when present, so a wrong-typed value is refused at the gate instead of
+# raising on build.delivered.get(...) / float(build.progress) in the tick.
+func flow_malformed_delivered_progress_rejected() -> void:
+	print("\n--- malformed delivered/progress rejected (PR #552 review) ---")
+	var numeric_delivered := _base_save()
+	var a := _build(1)
+	a["delivered"] = 5
+	numeric_delivered["builds"] = [a]
+	var schema: Dictionary = _gs.validate_save_schema(numeric_delivered)
+	assert_false(schema.valid, "numeric delivered: schema rejects the save")
+	assert_true(String(schema.get("reason", "")).contains("delivered"),
+		"numeric delivered: the reason names the key", str(schema.get("reason", "")))
+
+	var nonnumeric_value := _base_save()
+	var b := _build(1)
+	b["delivered"] = {"wood": "many", "stone": 0}
+	nonnumeric_value["builds"] = [b]
+	schema = _gs.validate_save_schema(nonnumeric_value)
+	assert_false(schema.valid, "non-numeric delivered.wood: schema rejects the save")
+	assert_true(String(schema.get("reason", "")).contains("wood"),
+		"non-numeric delivered.wood: the reason names the resource", str(schema.get("reason", "")))
+
+	var string_progress := _base_save()
+	var c := _build(1)
+	c["progress"] = "half"
+	string_progress["builds"] = [c]
+	schema = _gs.validate_save_schema(string_progress)
+	assert_false(schema.valid, "string progress: schema rejects the save")
+	assert_true(String(schema.get("reason", "")).contains("progress"),
+		"string progress: the reason names the key", str(schema.get("reason", "")))
+
+	# Through the full load path: the running colony must survive it.
+	var running_tick := int(_main_scene.state.get("tick", -1))
+	var broken := _delivered_repro_save("hut")
+	broken["tick"] = 99
+	(broken["builds"][0] as Dictionary)["delivered"] = 5
+	_write_save_file(broken)
+	assert_false(_main_scene.load_saved_game(), "numeric delivered: load rejected")
+	assert_eq(int(_main_scene.state.get("tick", -1)), running_tick,
+		"numeric delivered: the running colony is left alone")
+
+
+# ensure_defaults() also runs on directly assigned state that never passed the
+# schema gate, so backfill replaces wrong-typed per-build keys as well.
+func flow_backfill_replaces_malformed_build_keys() -> void:
+	print("\n--- backfill replaces wrong-typed delivered/progress (PR #552 review) ---")
+	var sim := ColonySim.new()
+	sim.state = _base_save()
+	sim.ensure_defaults()
+	sim.dirty = false
+	var build := _build(1)
+	build["delivered"] = 5
+	build["progress"] = "half"
+	sim.state["builds"] = [build]
+	assert_true(ColonySim.backfill_colony_state(sim.state),
+		"wrong-typed keys: backfill reports a change")
+	var healed: Dictionary = (sim.state.get("builds", []) as Array)[0]
+	assert_eq(healed.get("delivered", null), {"wood": 0, "stone": 0},
+		"wrong-typed delivered: replaced with per-cost zeros")
+	assert_eq(float(healed.get("progress", -1.0)), 0.0,
+		"wrong-typed progress: replaced with 0.0")
+	assert_false(ColonySim.backfill_colony_state(sim.state),
+		"healed entry: second backfill is a no-op")
+	sim.process_tick()
+	assert_eq(int(sim.state.get("tick", -1)), 4,
+		"healed entry: the colony ticks without raising")
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
