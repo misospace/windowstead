@@ -1,6 +1,7 @@
 extends Node
 
 const LayoutMath := preload("res://scripts/layout_math.gd")
+const Constants := preload("res://scripts/constants.gd")
 const RotatingGoal := preload("res://scripts/rotating_goal.gd")
 const ColonyStance := preload("res://scripts/colony_stance.gd")
 const GoalReward := preload("res://scripts/goal_reward.gd")
@@ -462,10 +463,14 @@ func validate_save_schema(data: Dictionary) -> Dictionary:
 			# Validate id is numeric
 			if not _is_numeric(build.get("id", -1)):
 				return {"valid": false, "reason": "build[%d].id must be numeric" % j}
-			# Validate kind is string
+			# Validate kind is a known build kind (issue #543). The sim indexes
+			# Constants.BUILD_COSTS[String(build.kind)] directly on the tick and
+			# HUD paths, so an unrecognized kind must not load at all.
 			var bkind = build.get("kind", "")
 			if typeof(bkind) != TYPE_STRING:
 				return {"valid": false, "reason": "build[%d].kind must be string" % j}
+			if not Constants.BUILD_COSTS.has(String(bkind)):
+				return {"valid": false, "reason": "build[%d].kind '%s' is not a known build kind" % [j, String(bkind)]}
 			# Validate pos is a dictionary (vec2 serialized as {x, y})
 			var bpos = build.get("pos", {})
 			if not bpos is Dictionary:
@@ -474,6 +479,18 @@ func validate_save_schema(data: Dictionary) -> Dictionary:
 			var bcomplete = build.get("complete", false)
 			if typeof(bcomplete) != TYPE_BOOL:
 				return {"valid": false, "reason": "build[%d].complete must be boolean" % j}
+			# delivered (optional) must match the numeric-dictionary shape the
+			# tick paths dot-read — same rule as resources/harvested. Policy:
+			# malformed delivered/progress is rejected at this gate (every load
+			# path and backup restore runs it), never rewritten here;
+			# backfill_colony_state() heals state that bypassed the gate into
+			# exactly this shape.
+			var bdelivered_err := _validate_numeric_dict(build, "delivered")
+			if not bdelivered_err.is_empty():
+				return {"valid": false, "reason": "build[%d]: %s" % [j, bdelivered_err]}
+			# Validate progress (optional) is numeric — do_build does float(build.progress).
+			if build.has("progress") and not _is_numeric(build.get("progress", null)):
+				return {"valid": false, "reason": "build[%d].progress must be numeric" % j}
 
 	# Validate 'priority_order' is an array (if present)
 	if data.has("priority_order"):

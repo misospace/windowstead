@@ -107,8 +107,9 @@ func ensure_defaults() -> void:
 	event_rev += 1
 
 
-## Back-fill the state keys the sim reads unconditionally (issues #378, #483):
-## resources, harvested, workers, builds, and next_build_id.
+## Back-fill the state keys the sim reads unconditionally (issues #378, #483,
+## #543): resources, harvested, workers, builds, and next_build_id, plus the
+## per-build delivered/progress fields the tick paths dot-access.
 ## validate_save_schema only validates fields that are present, so a
 ## hand-edited or partially-corrupt save can be schema-valid and still omit
 ## them — and the sim reads them unconditionally (apply_food_upkeep,
@@ -116,11 +117,19 @@ func ensure_defaults() -> void:
 ## main.gd's queue_structure_at reads next_build_id and appends to builds.
 ## bootstrap_state always sets them, but the load path historically did not.
 ##
-## Existing worker and build lists are preserved. A missing next_build_id is
-## derived from the highest persisted build id (max + 1, or 1 when there are
-## no builds) so a healed save can never hand out an id that already belongs
-## to a build; a counter that is not ahead of every persisted id is bumped to
-## the same value for the same reason.
+## Existing worker and build entries are preserved unless the sim can never
+## read them — an unknown kind, or an entry that is not a dictionary — then
+## dropped rather than skipped, because ensure_defaults() also heals directly
+## assigned state that never passed the schema gate which refuses them on load.
+## A missing or nonnumeric build id is replaced with a fresh id above every
+## persisted id, because _rebuild_build_index dot-accesses builds[i].id and
+## casts it with int() — and a healed state is re-persisted, so it must
+## satisfy the same numeric-id contract the schema gate enforces. A missing
+## next_build_id is
+## derived from the highest surviving build id (max + 1, or 1 when no build
+## entry survives) so a healed save can never hand out an id that already
+## belongs to a build; a counter that is not ahead of every persisted id is
+## bumped to the same value for the same reason.
 ##
 ## Returns true when the dictionary was changed.
 static func backfill_colony_state(target: Dictionary) -> bool:
@@ -138,9 +147,49 @@ static func backfill_colony_state(target: Dictionary) -> bool:
 		target["builds"] = []
 		changed = true
 	var builds: Array = target["builds"]
+	# Hoist missing or wrongly typed keys to the shape the tick and HUD dot-reads expect.
+	for index in range(builds.size() - 1, -1, -1):
+		if not builds[index] is Dictionary:
+			builds.remove_at(index)
+			changed = true
+			continue
+		var build: Dictionary = builds[index]
+		var costs: Variant = Constants.BUILD_COSTS.get(String(build.get("kind", "")), null)
+		if costs == null:
+			builds.remove_at(index)
+			changed = true
+			continue
+		if not build.get("delivered", null) is Dictionary:
+			var zero_delivered := {}
+			for resource in (costs as Dictionary).keys():
+				zero_delivered[resource] = 0
+			build["delivered"] = zero_delivered
+			changed = true
+		else:
+			# A dictionary is not enough: tick paths wrap every value in int(),
+			# so a nonnumeric entry is zeroed in place like a missing one.
+			var delivered: Dictionary = build["delivered"]
+			for resource in delivered.keys():
+				if not _is_numeric(delivered[resource]):
+					delivered[resource] = 0
+					changed = true
+		if not _is_numeric(build.get("progress", null)):
+			build["progress"] = 0.0
+			changed = true
+	# Id heal: int(null) and a missing key both raise, and numeric-string ids
+	# counted into highest keep fresh ids collision-free.
 	var highest := highest_build_id(builds)
+	var fresh_id := highest + 1
+	for entry in builds:
+		var survivor: Dictionary = entry
+		if _is_numeric(survivor.get("id", null)):
+			continue
+		survivor["id"] = fresh_id
+		fresh_id += 1
+		changed = true
+	highest = maxi(highest, fresh_id - 1)
 	var raw_next: Variant = target.get("next_build_id", null)
-	var numeric := typeof(raw_next) == TYPE_INT or typeof(raw_next) == TYPE_FLOAT
+	var numeric := _is_numeric(raw_next)
 	if not numeric:
 		target["next_build_id"] = maxi(highest + 1, 1)
 		changed = true
@@ -148,6 +197,10 @@ static func backfill_colony_state(target: Dictionary) -> bool:
 		target["next_build_id"] = highest + 1
 		changed = true
 	return changed
+
+
+static func _is_numeric(value: Variant) -> bool:
+	return typeof(value) == TYPE_INT or typeof(value) == TYPE_FLOAT
 
 
 ## Highest build id in the array, or -1 when there is no numeric id to read.
@@ -168,7 +221,7 @@ static func highest_build_id(builds: Array) -> int:
 ## int(build.id), so a numeric string id counts toward the highest id —
 ## otherwise a backfilled counter could hand out an id that already exists.
 static func _build_id_value(raw: Variant) -> int:
-	if typeof(raw) == TYPE_INT or typeof(raw) == TYPE_FLOAT:
+	if _is_numeric(raw):
 		return int(raw)
 	if typeof(raw) == TYPE_STRING and String(raw).is_valid_int():
 		return int(raw)

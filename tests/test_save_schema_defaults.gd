@@ -22,6 +22,26 @@ extends "res://tests/test_case.gd"
 # 5. ensure_defaults() heals the same keys
 # 6. the issue's repro save loads through main.gd and ticks
 # 7. queue_structure_at() hands out monotonically increasing build ids
+#
+# Issue #543 extends the heal to per-build entries: an in-progress build
+# missing delivered (or progress) is hoisted to the shape queue_structure_at
+# writes. A build whose kind is not in Constants.BUILD_COSTS is rejected by
+# validate_save_schema before it can reach a tick path, and dropped by the heal
+# for state that never passed that gate.
+#
+# 8. a build missing delivered is healed on load
+# 9. an existing delivered/progress is preserved
+# 10. ensure_defaults() heals per-build keys and marks dirty
+# 11. an unknown build kind is rejected at the schema gate and by load
+# 12. the issue's repro save (build missing delivered) loads and ticks
+# 13. a present-but-malformed delivered/progress is rejected at the schema
+#     gate and by load
+# 14. backfill replaces wrong-typed delivered/progress
+# 15. backfill drops entries the sim can never price or read (unknown kind,
+#     non-dictionary) on directly assigned state
+# 16. backfill zeroes nonnumeric values inside a delivered dictionary
+# 17. backfill replaces missing or nonnumeric build ids with fresh ids above
+#     every persisted id, keeping the build index and counter collision-free
 # =============================================================================
 
 const GameState := preload("res://scripts/game_state.gd")
@@ -46,6 +66,16 @@ func run_tests() -> void:
 	flow_ensure_defaults_heals_missing_keys()
 	flow_repro_save_loads_and_ticks()
 	flow_queue_structure_assigns_increasing_ids()
+	flow_build_missing_delivered_healed_on_load()
+	flow_build_existing_delivered_preserved()
+	flow_ensure_defaults_heals_build_and_marks_dirty()
+	flow_repro_build_missing_delivered_loads_and_ticks()
+	flow_unknown_build_kind_rejected()
+	flow_malformed_delivered_progress_rejected()
+	flow_backfill_replaces_malformed_build_keys()
+	flow_backfill_drops_unreadable_build_entries()
+	flow_backfill_zeroes_nonnumeric_delivered_values()
+	flow_backfill_heals_missing_build_ids()
 	teardown()
 	# The load path below writes the shared save file, and loading a save
 	# re-persists the dock settings; restore the developer's data last.
@@ -273,6 +303,278 @@ func flow_queue_structure_assigns_increasing_ids() -> void:
 	assert_eq(int(builds[0].get("id", -1)), 1, "queue_structure_at: first build id is 1")
 	assert_eq(int(builds[1].get("id", -1)), 2, "queue_structure_at: second build id is 2")
 	assert_eq(int(main.state.get("next_build_id", -1)), 3, "queue_structure_at: counter advanced past both ids")
+
+
+# ── 8-12) Per-build entry healing and kind rejection (issue #543) ─────────────
+
+func flow_build_missing_delivered_healed_on_load() -> void:
+	print("\n--- build missing delivered: healed on load (issue #543) ---")
+	var data := _base_save()
+	data["builds"] = [_build(1)]
+	var schema: Dictionary = _gs.validate_save_schema(data)
+	assert_true(schema.valid, "missing delivered: schema accepts the save", str(schema.get("reason", "")))
+	var migrated: Dictionary = _gs.migrate_save(data)
+	var healed: Dictionary = (migrated.get("builds", []) as Array)[0]
+	assert_eq(healed.get("delivered", null), {"wood": 0, "stone": 0},
+		"missing delivered: zeroed per BUILD_COSTS")
+	assert_eq(float(healed.get("progress", -1.0)), 0.0,
+		"missing progress: zeroed")
+
+
+func flow_build_existing_delivered_preserved() -> void:
+	print("\n--- build with delivered: values preserved (issue #543) ---")
+	var data := _base_save()
+	var build := _build(1)
+	build["delivered"] = {"wood": 3, "stone": 0}
+	build["progress"] = 0.5
+	data["builds"] = [build]
+	var migrated: Dictionary = _gs.migrate_save(data)
+	var kept: Dictionary = (migrated.get("builds", []) as Array)[0]
+	assert_eq(kept.get("delivered", null), {"wood": 3, "stone": 0},
+		"delivered present: not overwritten")
+	assert_eq(float(kept.get("progress", -1.0)), 0.5,
+		"progress present: not overwritten")
+
+
+func flow_ensure_defaults_heals_build_and_marks_dirty() -> void:
+	print("\n--- ensure_defaults heals per-build keys and marks dirty (issue #543) ---")
+	var sim := ColonySim.new()
+	sim.state = _base_save()
+	sim.ensure_defaults()
+	# Clear the bootstrap's dirty flag so the second call's mark_dirty can
+	# only come from the injected malformed entry.
+	sim.dirty = false
+	sim.state["builds"] = [_build(4)]
+	sim.ensure_defaults()
+	var healed: Dictionary = (sim.state.get("builds", []) as Array)[0]
+	assert_eq(healed.get("delivered", null), {"wood": 0, "stone": 0},
+		"ensure_defaults: delivered zeroed")
+	assert_true(sim.dirty, "ensure_defaults: the heal marks the state dirty")
+	sim.process_tick()
+	assert_eq(int(sim.state.get("tick", -1)), 4, "ensure_defaults: healed colony ticks")
+
+
+# The repro from issue #543: a save whose only build carries no delivered key.
+# The worker is required: process_tick only reaches gather_haul_tasks (the
+# path that used to raise on build.delivered) through choose_task.
+func _delivered_repro_save(kind: String) -> Dictionary:
+	var save := _repro_save()
+	save["workers"] = [{
+		"name": "Jun",
+		"pos": {"x": 2, "y": 1},
+		"prev_pos": {"x": 2, "y": 1},
+		"carrying": {},
+		"task": {},
+		"break_ticks": 0,
+	}]
+	save["builds"] = [{"id": 1, "kind": kind, "pos": {"x": 2, "y": 2}, "complete": false}]
+	save["next_build_id"] = 2
+	return save
+
+
+func flow_repro_build_missing_delivered_loads_and_ticks() -> void:
+	print("\n--- repro build missing delivered loads and ticks (issue #543) ---")
+	var main = _main_scene
+	_write_save_file(_delivered_repro_save("hut"))
+	assert_true(main.load_saved_game(), "repro build: save with missing delivered loads")
+	var build: Dictionary = (main.state.get("builds", []) as Array)[0]
+	assert_eq(build.get("delivered", null), {"wood": 0, "stone": 0},
+		"repro build: delivered zeroed on load")
+	# The first tick routes the worker through choose_task -> gather_haul_tasks,
+	# which dot-accessed build.delivered and raised every tick.
+	main.sim.process_tick()
+	assert_eq(int(main.state.get("tick", -1)), 4, "repro build: colony ticks past the healed build")
+	var rewards: Array = main.state.get("active_rewards", [])
+	assert_eq(int((rewards[0] as Dictionary).get("remaining", -1)), 4,
+		"repro build: the tick ran to the end")
+
+
+func flow_unknown_build_kind_rejected() -> void:
+	print("\n--- unknown build kind rejected (issue #543) ---")
+	var data := _base_save()
+	var build := _build(1)
+	build["kind"] = "castle"
+	data["builds"] = [build]
+	var schema: Dictionary = _gs.validate_save_schema(data)
+	assert_false(schema.valid, "unknown kind: schema rejects the save")
+	assert_true(String(schema.get("reason", "")).contains("castle"),
+		"unknown kind: the reason names the kind", str(schema.get("reason", "")))
+
+	# And through the full load path: the save must not replace the running
+	# colony, because gather_haul_tasks would raise on BUILD_COSTS["castle"].
+	var running_tick := int(_main_scene.state.get("tick", -1))
+	var broken := _delivered_repro_save("castle")
+	broken["tick"] = 99
+	_write_save_file(broken)
+	assert_false(_main_scene.load_saved_game(), "unknown kind: load rejected")
+	assert_eq(int(_main_scene.state.get("tick", -1)), running_tick,
+		"unknown kind: the running colony is left alone")
+
+
+# The schema type-checks delivered/progress when present, so a wrong-typed
+# value is refused at the gate instead of raising on build.delivered.get(...) /
+# float(build.progress) in the tick.
+func flow_malformed_delivered_progress_rejected() -> void:
+	print("\n--- malformed delivered/progress rejected ---")
+	var numeric_delivered := _base_save()
+	var a := _build(1)
+	a["delivered"] = 5
+	numeric_delivered["builds"] = [a]
+	var schema: Dictionary = _gs.validate_save_schema(numeric_delivered)
+	assert_false(schema.valid, "numeric delivered: schema rejects the save")
+	assert_true(String(schema.get("reason", "")).contains("delivered"),
+		"numeric delivered: the reason names the key", str(schema.get("reason", "")))
+
+	var nonnumeric_value := _base_save()
+	var b := _build(1)
+	b["delivered"] = {"wood": "many", "stone": 0}
+	nonnumeric_value["builds"] = [b]
+	schema = _gs.validate_save_schema(nonnumeric_value)
+	assert_false(schema.valid, "non-numeric delivered.wood: schema rejects the save")
+	assert_true(String(schema.get("reason", "")).contains("wood"),
+		"non-numeric delivered.wood: the reason names the resource", str(schema.get("reason", "")))
+
+	var string_progress := _base_save()
+	var c := _build(1)
+	c["progress"] = "half"
+	string_progress["builds"] = [c]
+	schema = _gs.validate_save_schema(string_progress)
+	assert_false(schema.valid, "string progress: schema rejects the save")
+	assert_true(String(schema.get("reason", "")).contains("progress"),
+		"string progress: the reason names the key", str(schema.get("reason", "")))
+
+	# Through the full load path: the running colony must survive it.
+	var running_tick := int(_main_scene.state.get("tick", -1))
+	var broken := _delivered_repro_save("hut")
+	broken["tick"] = 99
+	(broken["builds"][0] as Dictionary)["delivered"] = 5
+	_write_save_file(broken)
+	assert_false(_main_scene.load_saved_game(), "numeric delivered: load rejected")
+	assert_eq(int(_main_scene.state.get("tick", -1)), running_tick,
+		"numeric delivered: the running colony is left alone")
+
+
+# ensure_defaults() also runs on directly assigned state that never passed the
+# schema gate, so backfill replaces wrong-typed per-build keys as well.
+func flow_backfill_replaces_malformed_build_keys() -> void:
+	print("\n--- backfill replaces wrong-typed delivered/progress ---")
+	var sim := ColonySim.new()
+	sim.state = _base_save()
+	sim.ensure_defaults()
+	sim.dirty = false
+	var build := _build(1)
+	build["delivered"] = 5
+	build["progress"] = "half"
+	sim.state["builds"] = [build]
+	assert_true(ColonySim.backfill_colony_state(sim.state),
+		"wrong-typed keys: backfill reports a change")
+	var healed: Dictionary = (sim.state.get("builds", []) as Array)[0]
+	assert_eq(healed.get("delivered", null), {"wood": 0, "stone": 0},
+		"wrong-typed delivered: replaced with per-cost zeros")
+	assert_eq(float(healed.get("progress", -1.0)), 0.0,
+		"wrong-typed progress: replaced with 0.0")
+	assert_false(ColonySim.backfill_colony_state(sim.state),
+		"healed entry: second backfill is a no-op")
+	sim.process_tick()
+	assert_eq(int(sim.state.get("tick", -1)), 4,
+		"healed entry: the colony ticks without raising")
+
+
+# ensure_defaults() also runs on directly assigned state that never passed the
+# schema gate, so the entries the load path refuses are dropped here too: an
+# unknown kind has no BUILD_COSTS row to price or complete it, and a
+# non-dictionary entry cannot be read by any tick or HUD path.
+func flow_backfill_drops_unreadable_build_entries() -> void:
+	print("\n--- backfill drops unknown-kind and non-dictionary builds ---")
+	var sim := ColonySim.new()
+	sim.state = _base_save()
+	sim.ensure_defaults()
+	sim.dirty = false
+	var valid := _build(3)
+	valid["delivered"] = {"wood": 0, "stone": 0}
+	valid["progress"] = 0.0
+	var unknown := _build(9)
+	unknown["kind"] = "castle"
+	sim.state["builds"] = [valid, unknown, "not a build"]
+	sim.ensure_defaults()
+	var kept: Array = sim.state.get("builds", [])
+	assert_eq(kept.size(), 1, "unreadable entries: only the known-kind entry survives")
+	assert_eq(int((kept[0] as Dictionary).get("id", -1)), 3,
+		"unreadable entries: the surviving entry is the valid one")
+	assert_eq(int(sim.state.get("next_build_id", -1)), 4,
+		"unreadable entries: the counter counts the surviving ids")
+	assert_true(sim.dirty, "unreadable entries: the drop marks the state dirty")
+	assert_false(ColonySim.backfill_colony_state(sim.state),
+		"unreadable entries: second backfill is a no-op")
+	sim.process_tick()
+	assert_eq(int(sim.state.get("tick", -1)), 4,
+		"unreadable entries: the colony ticks without raising")
+
+
+# A delivered dictionary can still carry values int() cannot convert, so the
+# heal zeroes every nonnumeric entry on directly assigned state.
+func flow_backfill_zeroes_nonnumeric_delivered_values() -> void:
+	print("\n--- backfill zeroes nonnumeric delivered values ---")
+	var sim := ColonySim.new()
+	sim.state = _base_save()
+	sim.ensure_defaults()
+	sim.dirty = false
+	var build := _build(1)
+	build["delivered"] = {"wood": 3, "stone": "many", "gold": null}
+	sim.state["builds"] = [build]
+	assert_true(ColonySim.backfill_colony_state(sim.state),
+		"nonnumeric delivered values: backfill reports a change")
+	var healed: Dictionary = (sim.state.get("builds", []) as Array)[0]
+	assert_eq(healed.get("delivered", null), {"wood": 3, "stone": 0, "gold": 0},
+		"nonnumeric delivered values: only the bad ones are zeroed")
+	assert_false(ColonySim.backfill_colony_state(sim.state),
+		"nonnumeric delivered values: second backfill is a no-op")
+	sim.process_tick()
+	assert_eq(int(sim.state.get("tick", -1)), 4,
+		"nonnumeric delivered values: the colony ticks without raising")
+
+
+# _rebuild_build_index dot-accesses builds[i].id and casts it with int(), so a
+# missing key or null value raises on the first build lookup even when the rest
+# of the entry is healed. A healed state is re-persisted and must satisfy the
+# same numeric-id contract the schema gate enforces, so nonnumeric ids are
+# replaced too, with fresh ids above every persisted id.
+func flow_backfill_heals_missing_build_ids() -> void:
+	print("\n--- backfill heals missing / nonnumeric build ids ---")
+	var sim := ColonySim.new()
+	sim.state = _base_save()
+	sim.ensure_defaults()
+	sim.dirty = false
+	var id_less := _build(1)
+	id_less.erase("id")
+	var null_id := _build(2)
+	null_id["id"] = null
+	var string_id := _build(3)
+	string_id["id"] = "half"
+	var kept := _build(5)
+	kept["kind"] = "garden"
+	sim.state["builds"] = [id_less, kept, null_id, string_id]
+	assert_true(ColonySim.backfill_colony_state(sim.state),
+		"missing ids: backfill reports a change")
+	var builds: Array = sim.state.get("builds", [])
+	# Fresh ids start above the highest persisted id (5), in scan order.
+	assert_eq(int((builds[0] as Dictionary).get("id", -1)), 6,
+		"missing ids: id-less entry gets a fresh id")
+	assert_eq(int((builds[1] as Dictionary).get("id", -1)), 5,
+		"missing ids: numeric id is preserved")
+	assert_eq(int((builds[2] as Dictionary).get("id", -1)), 7,
+		"missing ids: null id is replaced")
+	assert_eq(int((builds[3] as Dictionary).get("id", -1)), 8,
+		"missing ids: nonnumeric id is replaced")
+	assert_eq(int(sim.state.get("next_build_id", -1)), 9,
+		"missing ids: counter stays ahead of the fresh ids")
+	assert_eq(sim.get_build(6), builds[0],
+		"missing ids: fresh id resolves through the build index without raising")
+	assert_false(ColonySim.backfill_colony_state(sim.state),
+		"missing ids: second backfill is a no-op")
+	sim.process_tick()
+	assert_eq(int(sim.state.get("tick", -1)), 4,
+		"missing ids: the colony ticks without raising")
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
