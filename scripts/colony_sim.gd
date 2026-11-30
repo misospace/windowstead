@@ -117,11 +117,12 @@ func ensure_defaults() -> void:
 ## main.gd's queue_structure_at reads next_build_id and appends to builds.
 ## bootstrap_state always sets them, but the load path historically did not.
 ##
-## Existing worker and build lists are preserved. A missing next_build_id is
-## derived from the highest persisted build id (max + 1, or 1 when there are
-## no builds) so a healed save can never hand out an id that already belongs
-## to a build; a counter that is not ahead of every persisted id is bumped to
-## the same value for the same reason.
+## Existing worker and build entries are preserved unless the sim can never
+## read them (an unknown kind, or an entry that is not a dictionary). A missing
+## next_build_id is derived from the highest surviving build id (max + 1, or 1
+## when no build entry survives) so a healed save can never hand out an id that
+## already belongs to a build; a counter that is not ahead of every persisted id
+## is bumped to the same value for the same reason.
 ##
 ## Returns true when the dictionary was changed.
 static func backfill_colony_state(target: Dictionary) -> bool:
@@ -140,17 +141,22 @@ static func backfill_colony_state(target: Dictionary) -> bool:
 		changed = true
 	var builds: Array = target["builds"]
 	# Per-build entry heal (issue #543): the tick and HUD paths dot-access
-	# build.delivered and build.progress, so entries are hoisted to the shape
-	# queue_structure_at writes whether the key is missing or wrongly typed —
-	# the schema gate rejects wrong types on load, but ensure_defaults() also
-	# runs on directly assigned state. Entries whose kind is not in BUILD_COSTS
-	# are skipped: the schema gate rejects those saves.
-	for entry in builds:
-		if not entry is Dictionary:
+	# build.delivered and build.progress and index Constants.BUILD_COSTS by kind,
+	# so entries are hoisted to the shape queue_structure_at writes whether a key
+	# is missing or wrongly typed. Entries the sim can never price or read — an
+	# unknown kind, or an entry that is not a dictionary — are dropped rather than
+	# skipped: the schema gate refuses them on load, but ensure_defaults() also
+	# runs on directly assigned state that never passed it.
+	for index in range(builds.size() - 1, -1, -1):
+		if not builds[index] is Dictionary:
+			builds.remove_at(index)
+			changed = true
 			continue
-		var build: Dictionary = entry
+		var build: Dictionary = builds[index]
 		var costs: Variant = Constants.BUILD_COSTS.get(String(build.get("kind", "")), null)
 		if costs == null:
+			builds.remove_at(index)
+			changed = true
 			continue
 		if not build.get("delivered", null) is Dictionary:
 			var zero_delivered := {}

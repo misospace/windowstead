@@ -479,8 +479,8 @@ func validate_save_schema(data: Dictionary) -> Dictionary:
 			var bcomplete = build.get("complete", false)
 			if typeof(bcomplete) != TYPE_BOOL:
 				return {"valid": false, "reason": "build[%d].complete must be boolean" % j}
-			# Validate delivered (optional) is a dictionary with numeric values
-			# (issue #543 review) — the tick paths dot-access it with .get().
+			# Validate delivered (optional) is a dictionary with numeric values —
+			# the tick paths dot-access it with .get().
 			if build.has("delivered"):
 				var bdelivered = build.get("delivered", {})
 				if not bdelivered is Dictionary:

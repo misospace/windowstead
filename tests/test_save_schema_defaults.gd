@@ -25,8 +25,9 @@ extends "res://tests/test_case.gd"
 #
 # Issue #543 extends the heal to per-build entries: an in-progress build
 # missing delivered (or progress) is hoisted to the shape queue_structure_at
-# writes, and a build whose kind is not in Constants.BUILD_COSTS is rejected
-# by validate_save_schema before it can reach a tick path.
+# writes. A build whose kind is not in Constants.BUILD_COSTS is rejected by
+# validate_save_schema before it can reach a tick path, and dropped by the heal
+# for state that never passed that gate.
 #
 # 8. a build missing delivered is healed on load
 # 9. an existing delivered/progress is preserved
@@ -34,8 +35,10 @@ extends "res://tests/test_case.gd"
 # 11. an unknown build kind is rejected at the schema gate and by load
 # 12. the issue's repro save (build missing delivered) loads and ticks
 # 13. a present-but-malformed delivered/progress is rejected at the schema
-#     gate and by load (review finding on PR #552)
+#     gate and by load
 # 14. backfill replaces wrong-typed delivered/progress
+# 15. backfill drops entries the sim can never price or read (unknown kind,
+#     non-dictionary) on directly assigned state
 # =============================================================================
 
 const GameState := preload("res://scripts/game_state.gd")
@@ -67,6 +70,7 @@ func run_tests() -> void:
 	flow_unknown_build_kind_rejected()
 	flow_malformed_delivered_progress_rejected()
 	flow_backfill_replaces_malformed_build_keys()
+	flow_backfill_drops_unreadable_build_entries()
 	teardown()
 	# The load path below writes the shared save file, and loading a save
 	# re-persists the dock settings; restore the developer's data last.
@@ -402,11 +406,11 @@ func flow_unknown_build_kind_rejected() -> void:
 		"unknown kind: the running colony is left alone")
 
 
-# Review finding on PR #552: the schema must type-check delivered/progress
-# when present, so a wrong-typed value is refused at the gate instead of
-# raising on build.delivered.get(...) / float(build.progress) in the tick.
+# The schema type-checks delivered/progress when present, so a wrong-typed
+# value is refused at the gate instead of raising on build.delivered.get(...) /
+# float(build.progress) in the tick.
 func flow_malformed_delivered_progress_rejected() -> void:
-	print("\n--- malformed delivered/progress rejected (PR #552 review) ---")
+	print("\n--- malformed delivered/progress rejected ---")
 	var numeric_delivered := _base_save()
 	var a := _build(1)
 	a["delivered"] = 5
@@ -448,7 +452,7 @@ func flow_malformed_delivered_progress_rejected() -> void:
 # ensure_defaults() also runs on directly assigned state that never passed the
 # schema gate, so backfill replaces wrong-typed per-build keys as well.
 func flow_backfill_replaces_malformed_build_keys() -> void:
-	print("\n--- backfill replaces wrong-typed delivered/progress (PR #552 review) ---")
+	print("\n--- backfill replaces wrong-typed delivered/progress ---")
 	var sim := ColonySim.new()
 	sim.state = _base_save()
 	sim.ensure_defaults()
@@ -469,6 +473,37 @@ func flow_backfill_replaces_malformed_build_keys() -> void:
 	sim.process_tick()
 	assert_eq(int(sim.state.get("tick", -1)), 4,
 		"healed entry: the colony ticks without raising")
+
+
+# ensure_defaults() also runs on directly assigned state that never passed the
+# schema gate, so the entries the load path refuses are dropped here too: an
+# unknown kind has no BUILD_COSTS row to price or complete it, and a
+# non-dictionary entry cannot be read by any tick or HUD path.
+func flow_backfill_drops_unreadable_build_entries() -> void:
+	print("\n--- backfill drops unknown-kind and non-dictionary builds ---")
+	var sim := ColonySim.new()
+	sim.state = _base_save()
+	sim.ensure_defaults()
+	sim.dirty = false
+	var valid := _build(3)
+	valid["delivered"] = {"wood": 0, "stone": 0}
+	valid["progress"] = 0.0
+	var unknown := _build(9)
+	unknown["kind"] = "castle"
+	sim.state["builds"] = [valid, unknown, "not a build"]
+	sim.ensure_defaults()
+	var kept: Array = sim.state.get("builds", [])
+	assert_eq(kept.size(), 1, "unreadable entries: only the known-kind entry survives")
+	assert_eq(int((kept[0] as Dictionary).get("id", -1)), 3,
+		"unreadable entries: the surviving entry is the valid one")
+	assert_eq(int(sim.state.get("next_build_id", -1)), 4,
+		"unreadable entries: the counter counts the surviving ids")
+	assert_true(sim.dirty, "unreadable entries: the drop marks the state dirty")
+	assert_false(ColonySim.backfill_colony_state(sim.state),
+		"unreadable entries: second backfill is a no-op")
+	sim.process_tick()
+	assert_eq(int(sim.state.get("tick", -1)), 4,
+		"unreadable entries: the colony ticks without raising")
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
