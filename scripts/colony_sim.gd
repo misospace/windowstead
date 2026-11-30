@@ -118,11 +118,14 @@ func ensure_defaults() -> void:
 ## bootstrap_state always sets them, but the load path historically did not.
 ##
 ## Existing worker and build entries are preserved unless the sim can never
-## read them (an unknown kind, or an entry that is not a dictionary). A missing
-## or nonnumeric build id is replaced with a fresh id above every persisted id,
-## because _rebuild_build_index dot-accesses builds[i].id and casts it with
-## int() — and a healed state is re-persisted, so it must satisfy the same
-## numeric-id contract the schema gate enforces. A missing next_build_id is
+## read them — an unknown kind, or an entry that is not a dictionary — then
+## dropped rather than skipped, because ensure_defaults() also heals directly
+## assigned state that never passed the schema gate which refuses them on load.
+## A missing or nonnumeric build id is replaced with a fresh id above every
+## persisted id, because _rebuild_build_index dot-accesses builds[i].id and
+## casts it with int() — and a healed state is re-persisted, so it must
+## satisfy the same numeric-id contract the schema gate enforces. A missing
+## next_build_id is
 ## derived from the highest surviving build id (max + 1, or 1 when no build
 ## entry survives) so a healed save can never hand out an id that already
 ## belongs to a build; a counter that is not ahead of every persisted id is
@@ -144,13 +147,7 @@ static func backfill_colony_state(target: Dictionary) -> bool:
 		target["builds"] = []
 		changed = true
 	var builds: Array = target["builds"]
-	# Per-build entry heal (issue #543): the tick and HUD paths dot-access
-	# build.delivered and build.progress and index Constants.BUILD_COSTS by kind,
-	# so entries are hoisted to the shape queue_structure_at writes whether a key
-	# is missing or wrongly typed. Entries the sim can never price or read — an
-	# unknown kind, or an entry that is not a dictionary — are dropped rather than
-	# skipped: the schema gate refuses them on load, but ensure_defaults() also
-	# runs on directly assigned state that never passed it.
+	# Hoist missing or wrongly typed keys to the shape the tick and HUD dot-reads expect.
 	for index in range(builds.size() - 1, -1, -1):
 		if not builds[index] is Dictionary:
 			builds.remove_at(index)
