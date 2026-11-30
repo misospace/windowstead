@@ -119,10 +119,14 @@ func ensure_defaults() -> void:
 ##
 ## Existing worker and build entries are preserved unless the sim can never
 ## read them (an unknown kind, or an entry that is not a dictionary). A missing
-## next_build_id is derived from the highest surviving build id (max + 1, or 1
-## when no build entry survives) so a healed save can never hand out an id that
-## already belongs to a build; a counter that is not ahead of every persisted id
-## is bumped to the same value for the same reason.
+## or nonnumeric build id is replaced with a fresh id above every persisted id,
+## because _rebuild_build_index dot-accesses builds[i].id and casts it with
+## int() — and a healed state is re-persisted, so it must satisfy the same
+## numeric-id contract the schema gate enforces. A missing next_build_id is
+## derived from the highest surviving build id (max + 1, or 1 when no build
+## entry survives) so a healed save can never hand out an id that already
+## belongs to a build; a counter that is not ahead of every persisted id is
+## bumped to the same value for the same reason.
 ##
 ## Returns true when the dictionary was changed.
 static func backfill_colony_state(target: Dictionary) -> bool:
@@ -175,7 +179,18 @@ static func backfill_colony_state(target: Dictionary) -> bool:
 		if not _is_numeric(build.get("progress", null)):
 			build["progress"] = 0.0
 			changed = true
+	# Id heal: int(null) and a missing key both raise, and numeric-string ids
+	# counted into highest keep fresh ids collision-free.
 	var highest := highest_build_id(builds)
+	var fresh_id := highest + 1
+	for entry in builds:
+		var survivor: Dictionary = entry
+		if _is_numeric(survivor.get("id", null)):
+			continue
+		survivor["id"] = fresh_id
+		fresh_id += 1
+		changed = true
+	highest = maxi(highest, fresh_id - 1)
 	var raw_next: Variant = target.get("next_build_id", null)
 	var numeric := _is_numeric(raw_next)
 	if not numeric:

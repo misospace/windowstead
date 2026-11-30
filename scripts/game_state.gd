@@ -479,18 +479,15 @@ func validate_save_schema(data: Dictionary) -> Dictionary:
 			var bcomplete = build.get("complete", false)
 			if typeof(bcomplete) != TYPE_BOOL:
 				return {"valid": false, "reason": "build[%d].complete must be boolean" % j}
-			# delivered must be a dictionary with numeric values (the tick paths
-			# dot-access it with .get()). Policy: malformed delivered/progress is
-			# rejected at this gate — every load path and backup restore runs it —
-			# never rewritten here; backfill_colony_state() heals state that
-			# bypassed the gate into exactly this shape.
-			if build.has("delivered"):
-				var bdelivered = build.get("delivered", {})
-				if not bdelivered is Dictionary:
-					return {"valid": false, "reason": "build[%d].delivered must be dictionary" % j}
-				for res_key in bdelivered:
-					if not _is_numeric(bdelivered[res_key]):
-						return {"valid": false, "reason": "build[%d].delivered.%s must be numeric" % [j, String(res_key)]}
+			# delivered (optional) must match the numeric-dictionary shape the
+			# tick paths dot-read — same rule as resources/harvested. Policy:
+			# malformed delivered/progress is rejected at this gate (every load
+			# path and backup restore runs it), never rewritten here;
+			# backfill_colony_state() heals state that bypassed the gate into
+			# exactly this shape.
+			var bdelivered_err := _validate_numeric_dict(build, "delivered")
+			if not bdelivered_err.is_empty():
+				return {"valid": false, "reason": "build[%d]: %s" % [j, bdelivered_err]}
 			# Validate progress (optional) is numeric — do_build does float(build.progress).
 			if build.has("progress") and not _is_numeric(build.get("progress", null)):
 				return {"valid": false, "reason": "build[%d].progress must be numeric" % j}

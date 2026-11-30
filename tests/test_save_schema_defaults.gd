@@ -40,6 +40,8 @@ extends "res://tests/test_case.gd"
 # 15. backfill drops entries the sim can never price or read (unknown kind,
 #     non-dictionary) on directly assigned state
 # 16. backfill zeroes nonnumeric values inside a delivered dictionary
+# 17. backfill replaces missing or nonnumeric build ids with fresh ids above
+#     every persisted id, keeping the build index and counter collision-free
 # =============================================================================
 
 const GameState := preload("res://scripts/game_state.gd")
@@ -73,6 +75,7 @@ func run_tests() -> void:
 	flow_backfill_replaces_malformed_build_keys()
 	flow_backfill_drops_unreadable_build_entries()
 	flow_backfill_zeroes_nonnumeric_delivered_values()
+	flow_backfill_heals_missing_build_ids()
 	teardown()
 	# The load path below writes the shared save file, and loading a save
 	# re-persists the dock settings; restore the developer's data last.
@@ -529,6 +532,49 @@ func flow_backfill_zeroes_nonnumeric_delivered_values() -> void:
 	sim.process_tick()
 	assert_eq(int(sim.state.get("tick", -1)), 4,
 		"nonnumeric delivered values: the colony ticks without raising")
+
+
+# _rebuild_build_index dot-accesses builds[i].id and casts it with int(), so a
+# missing key or null value raises on the first build lookup even when the rest
+# of the entry is healed. A healed state is re-persisted and must satisfy the
+# same numeric-id contract the schema gate enforces, so nonnumeric ids are
+# replaced too, with fresh ids above every persisted id.
+func flow_backfill_heals_missing_build_ids() -> void:
+	print("\n--- backfill heals missing / nonnumeric build ids ---")
+	var sim := ColonySim.new()
+	sim.state = _base_save()
+	sim.ensure_defaults()
+	sim.dirty = false
+	var id_less := _build(1)
+	id_less.erase("id")
+	var null_id := _build(2)
+	null_id["id"] = null
+	var string_id := _build(3)
+	string_id["id"] = "half"
+	var kept := _build(5)
+	kept["kind"] = "garden"
+	sim.state["builds"] = [id_less, kept, null_id, string_id]
+	assert_true(ColonySim.backfill_colony_state(sim.state),
+		"missing ids: backfill reports a change")
+	var builds: Array = sim.state.get("builds", [])
+	# Fresh ids start above the highest persisted id (5), in scan order.
+	assert_eq(int((builds[0] as Dictionary).get("id", -1)), 6,
+		"missing ids: id-less entry gets a fresh id")
+	assert_eq(int((builds[1] as Dictionary).get("id", -1)), 5,
+		"missing ids: numeric id is preserved")
+	assert_eq(int((builds[2] as Dictionary).get("id", -1)), 7,
+		"missing ids: null id is replaced")
+	assert_eq(int((builds[3] as Dictionary).get("id", -1)), 8,
+		"missing ids: nonnumeric id is replaced")
+	assert_eq(int(sim.state.get("next_build_id", -1)), 9,
+		"missing ids: counter stays ahead of the fresh ids")
+	assert_eq(sim.get_build(6), builds[0],
+		"missing ids: fresh id resolves through the build index without raising")
+	assert_false(ColonySim.backfill_colony_state(sim.state),
+		"missing ids: second backfill is a no-op")
+	sim.process_tick()
+	assert_eq(int(sim.state.get("tick", -1)), 4,
+		"missing ids: the colony ticks without raising")
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
