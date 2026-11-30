@@ -39,6 +39,7 @@ extends "res://tests/test_case.gd"
 # 14. backfill replaces wrong-typed delivered/progress
 # 15. backfill drops entries the sim can never price or read (unknown kind,
 #     non-dictionary) on directly assigned state
+# 16. backfill zeroes nonnumeric values inside a delivered dictionary
 # =============================================================================
 
 const GameState := preload("res://scripts/game_state.gd")
@@ -71,6 +72,7 @@ func run_tests() -> void:
 	flow_malformed_delivered_progress_rejected()
 	flow_backfill_replaces_malformed_build_keys()
 	flow_backfill_drops_unreadable_build_entries()
+	flow_backfill_zeroes_nonnumeric_delivered_values()
 	teardown()
 	# The load path below writes the shared save file, and loading a save
 	# re-persists the dock settings; restore the developer's data last.
@@ -504,6 +506,29 @@ func flow_backfill_drops_unreadable_build_entries() -> void:
 	sim.process_tick()
 	assert_eq(int(sim.state.get("tick", -1)), 4,
 		"unreadable entries: the colony ticks without raising")
+
+
+# A delivered dictionary can still carry values int() cannot convert, so the
+# heal zeroes every nonnumeric entry on directly assigned state.
+func flow_backfill_zeroes_nonnumeric_delivered_values() -> void:
+	print("\n--- backfill zeroes nonnumeric delivered values ---")
+	var sim := ColonySim.new()
+	sim.state = _base_save()
+	sim.ensure_defaults()
+	sim.dirty = false
+	var build := _build(1)
+	build["delivered"] = {"wood": 3, "stone": "many", "gold": null}
+	sim.state["builds"] = [build]
+	assert_true(ColonySim.backfill_colony_state(sim.state),
+		"nonnumeric delivered values: backfill reports a change")
+	var healed: Dictionary = (sim.state.get("builds", []) as Array)[0]
+	assert_eq(healed.get("delivered", null), {"wood": 3, "stone": 0, "gold": 0},
+		"nonnumeric delivered values: only the bad ones are zeroed")
+	assert_false(ColonySim.backfill_colony_state(sim.state),
+		"nonnumeric delivered values: second backfill is a no-op")
+	sim.process_tick()
+	assert_eq(int(sim.state.get("tick", -1)), 4,
+		"nonnumeric delivered values: the colony ticks without raising")
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────

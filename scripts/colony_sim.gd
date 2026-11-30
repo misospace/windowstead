@@ -164,13 +164,20 @@ static func backfill_colony_state(target: Dictionary) -> bool:
 				zero_delivered[resource] = 0
 			build["delivered"] = zero_delivered
 			changed = true
-		var raw_progress: Variant = build.get("progress", null)
-		if not (typeof(raw_progress) == TYPE_INT or typeof(raw_progress) == TYPE_FLOAT):
+		else:
+			# A dictionary is not enough: tick paths wrap every value in int(),
+			# so a nonnumeric entry is zeroed in place like a missing one.
+			var delivered: Dictionary = build["delivered"]
+			for resource in delivered.keys():
+				if not _is_numeric(delivered[resource]):
+					delivered[resource] = 0
+					changed = true
+		if not _is_numeric(build.get("progress", null)):
 			build["progress"] = 0.0
 			changed = true
 	var highest := highest_build_id(builds)
 	var raw_next: Variant = target.get("next_build_id", null)
-	var numeric := typeof(raw_next) == TYPE_INT or typeof(raw_next) == TYPE_FLOAT
+	var numeric := _is_numeric(raw_next)
 	if not numeric:
 		target["next_build_id"] = maxi(highest + 1, 1)
 		changed = true
@@ -178,6 +185,10 @@ static func backfill_colony_state(target: Dictionary) -> bool:
 		target["next_build_id"] = highest + 1
 		changed = true
 	return changed
+
+
+static func _is_numeric(value: Variant) -> bool:
+	return typeof(value) == TYPE_INT or typeof(value) == TYPE_FLOAT
 
 
 ## Highest build id in the array, or -1 when there is no numeric id to read.
@@ -198,7 +209,7 @@ static func highest_build_id(builds: Array) -> int:
 ## int(build.id), so a numeric string id counts toward the highest id —
 ## otherwise a backfilled counter could hand out an id that already exists.
 static func _build_id_value(raw: Variant) -> int:
-	if typeof(raw) == TYPE_INT or typeof(raw) == TYPE_FLOAT:
+	if _is_numeric(raw):
 		return int(raw)
 	if typeof(raw) == TYPE_STRING and String(raw).is_valid_int():
 		return int(raw)
