@@ -479,8 +479,11 @@ func validate_save_schema(data: Dictionary) -> Dictionary:
 			var bcomplete = build.get("complete", false)
 			if typeof(bcomplete) != TYPE_BOOL:
 				return {"valid": false, "reason": "build[%d].complete must be boolean" % j}
-			# Validate delivered (optional) is a dictionary with numeric values —
-			# the tick paths dot-access it with .get().
+			# delivered must be a dictionary with numeric values (the tick paths
+			# dot-access it with .get()). Policy: malformed delivered/progress is
+			# rejected at this gate — every load path and backup restore runs it —
+			# never rewritten here; backfill_colony_state() heals state that
+			# bypassed the gate into exactly this shape.
 			if build.has("delivered"):
 				var bdelivered = build.get("delivered", {})
 				if not bdelivered is Dictionary:
