@@ -107,8 +107,9 @@ func ensure_defaults() -> void:
 	event_rev += 1
 
 
-## Back-fill the state keys the sim reads unconditionally (issues #378, #483):
-## resources, harvested, workers, builds, and next_build_id.
+## Back-fill the state keys the sim reads unconditionally (issues #378, #483,
+## #543): resources, harvested, workers, builds, and next_build_id, plus the
+## per-build delivered/progress fields the tick paths dot-access.
 ## validate_save_schema only validates fields that are present, so a
 ## hand-edited or partially-corrupt save can be schema-valid and still omit
 ## them — and the sim reads them unconditionally (apply_food_upkeep,
@@ -138,6 +139,27 @@ static func backfill_colony_state(target: Dictionary) -> bool:
 		target["builds"] = []
 		changed = true
 	var builds: Array = target["builds"]
+	# Per-build entry heal (issue #543): the schema requires only id/kind/pos/
+	# complete, but the tick and HUD paths dot-access build.delivered and
+	# do_build dot-accesses build.progress, so entries from hand-edited saves
+	# are hoisted to the shape queue_structure_at writes. Entries whose kind is
+	# not in BUILD_COSTS are skipped: the schema gate rejects those saves.
+	for entry in builds:
+		if not entry is Dictionary:
+			continue
+		var build: Dictionary = entry
+		var costs: Variant = Constants.BUILD_COSTS.get(String(build.get("kind", "")), null)
+		if costs == null:
+			continue
+		if not build.has("delivered"):
+			var zero_delivered := {}
+			for resource in (costs as Dictionary).keys():
+				zero_delivered[resource] = 0
+			build["delivered"] = zero_delivered
+			changed = true
+		if not build.has("progress"):
+			build["progress"] = 0.0
+			changed = true
 	var highest := highest_build_id(builds)
 	var raw_next: Variant = target.get("next_build_id", null)
 	var numeric := typeof(raw_next) == TYPE_INT or typeof(raw_next) == TYPE_FLOAT

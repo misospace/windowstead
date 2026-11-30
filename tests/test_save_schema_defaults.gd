@@ -22,6 +22,17 @@ extends "res://tests/test_case.gd"
 # 5. ensure_defaults() heals the same keys
 # 6. the issue's repro save loads through main.gd and ticks
 # 7. queue_structure_at() hands out monotonically increasing build ids
+#
+# Issue #543 extends the heal to per-build entries: an in-progress build
+# missing delivered (or progress) is hoisted to the shape queue_structure_at
+# writes, and a build whose kind is not in Constants.BUILD_COSTS is rejected
+# by validate_save_schema before it can reach a tick path.
+#
+# 8. a build missing delivered is healed on load
+# 9. an existing delivered/progress is preserved
+# 10. ensure_defaults() heals per-build keys and marks dirty
+# 11. an unknown build kind is rejected at the schema gate and by load
+# 12. the issue's repro save (build missing delivered) loads and ticks
 # =============================================================================
 
 const GameState := preload("res://scripts/game_state.gd")
@@ -46,6 +57,11 @@ func run_tests() -> void:
 	flow_ensure_defaults_heals_missing_keys()
 	flow_repro_save_loads_and_ticks()
 	flow_queue_structure_assigns_increasing_ids()
+	flow_build_missing_delivered_healed_on_load()
+	flow_build_existing_delivered_preserved()
+	flow_ensure_defaults_heals_build_and_marks_dirty()
+	flow_repro_build_missing_delivered_loads_and_ticks()
+	flow_unknown_build_kind_rejected()
 	teardown()
 	# The load path below writes the shared save file, and loading a save
 	# re-persists the dock settings; restore the developer's data last.
@@ -273,6 +289,112 @@ func flow_queue_structure_assigns_increasing_ids() -> void:
 	assert_eq(int(builds[0].get("id", -1)), 1, "queue_structure_at: first build id is 1")
 	assert_eq(int(builds[1].get("id", -1)), 2, "queue_structure_at: second build id is 2")
 	assert_eq(int(main.state.get("next_build_id", -1)), 3, "queue_structure_at: counter advanced past both ids")
+
+
+# ── 8-12) Per-build entry healing and kind rejection (issue #543) ─────────────
+
+func flow_build_missing_delivered_healed_on_load() -> void:
+	print("\n--- build missing delivered: healed on load (issue #543) ---")
+	var data := _base_save()
+	data["builds"] = [_build(1)]
+	var schema: Dictionary = _gs.validate_save_schema(data)
+	assert_true(schema.valid, "missing delivered: schema accepts the save", str(schema.get("reason", "")))
+	var migrated: Dictionary = _gs.migrate_save(data)
+	var healed: Dictionary = (migrated.get("builds", []) as Array)[0]
+	assert_eq(healed.get("delivered", null), {"wood": 0, "stone": 0},
+		"missing delivered: zeroed per BUILD_COSTS")
+	assert_eq(float(healed.get("progress", -1.0)), 0.0,
+		"missing progress: zeroed")
+
+
+func flow_build_existing_delivered_preserved() -> void:
+	print("\n--- build with delivered: values preserved (issue #543) ---")
+	var data := _base_save()
+	var build := _build(1)
+	build["delivered"] = {"wood": 3, "stone": 0}
+	build["progress"] = 0.5
+	data["builds"] = [build]
+	var migrated: Dictionary = _gs.migrate_save(data)
+	var kept: Dictionary = (migrated.get("builds", []) as Array)[0]
+	assert_eq(kept.get("delivered", null), {"wood": 3, "stone": 0},
+		"delivered present: not overwritten")
+	assert_eq(float(kept.get("progress", -1.0)), 0.5,
+		"progress present: not overwritten")
+
+
+func flow_ensure_defaults_heals_build_and_marks_dirty() -> void:
+	print("\n--- ensure_defaults heals per-build keys and marks dirty (issue #543) ---")
+	var sim := ColonySim.new()
+	sim.state = _base_save()
+	sim.ensure_defaults()
+	# Clear the bootstrap's dirty flag so the second call's mark_dirty can
+	# only come from the injected malformed entry.
+	sim.dirty = false
+	sim.state["builds"] = [_build(4)]
+	sim.ensure_defaults()
+	var healed: Dictionary = (sim.state.get("builds", []) as Array)[0]
+	assert_eq(healed.get("delivered", null), {"wood": 0, "stone": 0},
+		"ensure_defaults: delivered zeroed")
+	assert_true(sim.dirty, "ensure_defaults: the heal marks the state dirty")
+	sim.process_tick()
+	assert_eq(int(sim.state.get("tick", -1)), 4, "ensure_defaults: healed colony ticks")
+
+
+# The repro from issue #543: a save whose only build carries no delivered key.
+# The worker is required: process_tick only reaches gather_haul_tasks (the
+# path that used to raise on build.delivered) through choose_task.
+func _delivered_repro_save(kind: String) -> Dictionary:
+	var save := _repro_save()
+	save["workers"] = [{
+		"name": "Jun",
+		"pos": {"x": 2, "y": 1},
+		"prev_pos": {"x": 2, "y": 1},
+		"carrying": {},
+		"task": {},
+		"break_ticks": 0,
+	}]
+	save["builds"] = [{"id": 1, "kind": kind, "pos": {"x": 2, "y": 2}, "complete": false}]
+	save["next_build_id"] = 2
+	return save
+
+
+func flow_repro_build_missing_delivered_loads_and_ticks() -> void:
+	print("\n--- repro build missing delivered loads and ticks (issue #543) ---")
+	var main = _main_scene
+	_write_save_file(_delivered_repro_save("hut"))
+	assert_true(main.load_saved_game(), "repro build: save with missing delivered loads")
+	var build: Dictionary = (main.state.get("builds", []) as Array)[0]
+	assert_eq(build.get("delivered", null), {"wood": 0, "stone": 0},
+		"repro build: delivered zeroed on load")
+	# The first tick routes the worker through choose_task -> gather_haul_tasks,
+	# which dot-accessed build.delivered and raised every tick.
+	main.sim.process_tick()
+	assert_eq(int(main.state.get("tick", -1)), 4, "repro build: colony ticks past the healed build")
+	var rewards: Array = main.state.get("active_rewards", [])
+	assert_eq(int((rewards[0] as Dictionary).get("remaining", -1)), 4,
+		"repro build: the tick ran to the end")
+
+
+func flow_unknown_build_kind_rejected() -> void:
+	print("\n--- unknown build kind rejected (issue #543) ---")
+	var data := _base_save()
+	var build := _build(1)
+	build["kind"] = "castle"
+	data["builds"] = [build]
+	var schema: Dictionary = _gs.validate_save_schema(data)
+	assert_false(schema.valid, "unknown kind: schema rejects the save")
+	assert_true(String(schema.get("reason", "")).contains("castle"),
+		"unknown kind: the reason names the kind", str(schema.get("reason", "")))
+
+	# And through the full load path: the save must not replace the running
+	# colony, because gather_haul_tasks would raise on BUILD_COSTS["castle"].
+	var running_tick := int(_main_scene.state.get("tick", -1))
+	var broken := _delivered_repro_save("castle")
+	broken["tick"] = 99
+	_write_save_file(broken)
+	assert_false(_main_scene.load_saved_game(), "unknown kind: load rejected")
+	assert_eq(int(_main_scene.state.get("tick", -1)), running_tick,
+		"unknown kind: the running colony is left alone")
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
