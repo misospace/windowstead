@@ -424,11 +424,11 @@ func _confirm_restore_backup() -> void:
 	var backups: Array[String] = GameState.list_backups()
 	var preview: Dictionary = GameState.validate_backup(backups[0]) if not backups.is_empty() else {}
 	if preview.is_empty() or not is_save_compatible(preview):
-		push_event("Restore not started: the backup save was rejected. The live save is untouched.")
+		_push_startup_notice("Restore not started: the backup save was rejected. The live save is untouched.")
 		return
 	var restored: String = GameState.restore_backup()
 	if restored.is_empty():
-		push_event("Restore failed: the backup could not be read.")
+		_push_startup_notice("Restore failed: the backup could not be read.")
 		return
 	# The backup file itself survives restore_backup(); if the load gate
 	# rejects the restored save anyway, say so instead of claiming a restore
@@ -1025,7 +1025,8 @@ func save_game() -> void:
 ## (colony_sim.gd:190), so a notice shown while the startup menu is up must
 ## seed one and redraw the drawer — no other renderer runs then. The seeded
 ## bare state still fails has_persistable_colony(), so it can never reach
-## disk. Shared by save_game()'s no-colony skip and _load_failed().
+## disk. Shared by save_game()'s no-colony skip, _load_failed(), and
+## _confirm_restore_backup()'s two pre-load rejections (issue #540).
 func _push_startup_notice(message: String) -> void:
 	if not state.has("events"):
 		state["events"] = []
