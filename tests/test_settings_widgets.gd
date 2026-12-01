@@ -19,9 +19,11 @@ func run_tests() -> void:
 	var autoload_gs: Node = root.get_node("GameState")
 	var prior_use_local_storage: bool = autoload_gs.use_local_storage
 	var prior_writer: Callable = autoload_gs._local_storage_writer
-	var settings_writes := {"count": 0}
+	var settings_writes := {"count": 0, "fail": false}
 	autoload_gs.use_local_storage = true
 	autoload_gs._local_storage_writer = func(_key: String, _payload: String) -> bool:
+		if settings_writes["fail"]:
+			return false
 		settings_writes["count"] += 1
 		return true
 
@@ -115,6 +117,19 @@ func run_tests() -> void:
 	assert_true(main.flush_settings_save(), "idle flush: reports success")
 	assert_eq(settings_writes["count"], 1, "idle flush: writes nothing when nothing is queued")
 
+	# Failure path: a failing writer must report false and keep the queue, so
+	# the value survives for a later retry instead of being dropped (#544).
+	zoom_slider.value = 0.9
+	zoom_slider.emit_signal("value_changed", 0.9)
+	settings_writes["count"] = 0
+	settings_writes["fail"] = true
+	assert_false(main.flush_settings_save(), "failed flush: reports failure")
+	assert_true(main._settings_save_pending, "failed flush: value stays queued for retry")
+	settings_writes["fail"] = false
+	assert_true(main.flush_settings_save(), "retry flush: reports success")
+	assert_eq(settings_writes["count"], 1, "retry flush: retried write lands once")
+	assert_false(main._settings_save_pending, "retry flush: queue drained")
+
 	# Focus toggles coalesce the same way; the settle persists the final state.
 	settings_writes["count"] = 0
 	focus_btn.button_pressed = true
@@ -157,6 +172,18 @@ func run_tests() -> void:
 	main.save_settings()
 	assert_eq(settings_writes["count"], 1, "sync write: happens once")
 	assert_false(main._settings_save_pending, "sync write: cancels the queued write")
+
+	# A failed synchronous write carries nothing to disk, so it must not cancel
+	# a queued debounced value; the queue survives for a retry.
+	zoom_slider.value = 0.7
+	zoom_slider.emit_signal("value_changed", 0.7)
+	settings_writes["count"] = 0
+	settings_writes["fail"] = true
+	assert_false(main.save_settings(), "failed sync write: reports failure")
+	assert_true(main._settings_save_pending, "failed sync write: queued value survives")
+	settings_writes["fail"] = false
+	assert_true(main.flush_settings_save(), "failed sync write: retry succeeds")
+	assert_eq(settings_writes["count"], 1, "failed sync write: retry lands once")
 
 	# Settle path: the debounce Timer's timeout is wired to the flush, so an
 	# in-tree Main writes once when the drag goes quiet. Pinned structurally

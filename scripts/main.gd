@@ -877,11 +877,13 @@ func apply_orientation_lock_ui() -> void:
 func save_settings() -> bool:
 	settings["dock_anchor"] = dock_anchor_from_option(dock_side_option.selected)
 	settings["tick_speed"] = int(tick_speed_slider.value)
-	# The whole settings dict goes to disk here, so a queued debounced write is now redundant.
+	if not GameState.save_settings(settings):
+		return false
+	# The whole dict is on disk, so a queued write is redundant; a failed write keeps it queued for retry.
 	_settings_save_pending = false
 	if _settings_save_timer:
 		_settings_save_timer.stop()
-	return GameState.save_settings(settings)
+	return true
 
 ## Queue a debounced settings write for continuous widgets (zoom slider, focus
 ## toggle). The in-memory settings update immediately; only the disk write
