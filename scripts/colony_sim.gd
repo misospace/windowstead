@@ -240,14 +240,17 @@ static func is_vec_data(value: Variant) -> bool:
 
 # ── Events ────────────────────────────────────────────────────────────────────
 
-func push_event(text: String) -> void:
+## Returns false when there is no event log yet (cold startup), so callers
+## that latch a once-per-run notice cannot treat a dropped notice as delivered.
+func push_event(text: String) -> bool:
 	if not state.has("events"):
-		return
+		return false
 	state.events.push_front({"tick": tick(), "text": text})
 	while state.events.size() > Constants.MAX_EVENT_LOG:
 		state.events.pop_back()
 	event_rev += 1
 	mark_dirty()
+	return true
 
 
 # ── Tick orchestration ────────────────────────────────────────────────────────

@@ -884,10 +884,10 @@ func save_settings() -> bool:
 	settings["dock_anchor"] = dock_anchor_from_option(dock_side_option.selected)
 	settings["tick_speed"] = int(tick_speed_slider.value)
 	if not GameState.save_settings(settings):
-		# Announce once per failed run like persist() does, so a failed debounced settle reaches the player, not just callers.
+		# Announce once per failed run like persist() does, but latch only when the notice landed:
+		# a dropped startup notice must not silence the next failure that has a real event log (#544 review).
 		if not _settings_save_failure_announced:
-			_settings_save_failure_announced = true
-			push_event("Save failed: settings are not being persisted.")
+			_settings_save_failure_announced = push_event("Save failed: settings are not being persisted.")
 		return false
 	_settings_save_failure_announced = false
 	# The whole dict is on disk, so a queued write is redundant; a failed write keeps it queued for retry.
@@ -2228,8 +2228,8 @@ func _is_event_tick_numeric(tick) -> bool:
 	return typeof(tick) == TYPE_INT or typeof(tick) == TYPE_FLOAT
 
 
-func push_event(text: String) -> void:
-	sim.push_event(text)
+func push_event(text: String) -> bool:
+	return sim.push_event(text)
 
 ## True only when an initialized colony is loaded in memory. Startup leaves
 ## `state` empty until New Game bootstraps a colony or Load Game passes the
@@ -2276,8 +2276,7 @@ func persist(force := false) -> bool:
 		# Subsequent ticks keep trying; we only re-announce when a save has
 		# succeeded since the last failure.
 		if not _persist_failure_announced:
-			_persist_failure_announced = true
-			push_event("Save failed: colony progress is not being persisted.")
+			_persist_failure_announced = push_event("Save failed: colony progress is not being persisted.")
 		return false
 	# Only clear the dirty flag once the write actually succeeded.
 	sim.dirty = false

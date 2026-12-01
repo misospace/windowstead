@@ -117,6 +117,13 @@ func run_tests() -> void:
 	assert_true(main.flush_settings_save(), "idle flush: reports success")
 	assert_eq(settings_writes["count"], 1, "idle flush: writes nothing when nothing is queued")
 
+	# A failure before any colony exists must not latch the announce flag:
+	# push_event drops the notice without an event log, so the first failure
+	# after one appears must still speak up (#544 review round 6).
+	settings_writes["fail"] = true
+	assert_false(main.save_settings(), "startup failure: reports failure without an event log")
+	assert_false(main._settings_save_failure_announced, "startup failure: dropped notice does not latch")
+
 	# Failure path: a failing writer must report false and keep the queue, so
 	# the value survives for a later retry instead of being dropped (#544).
 	# A bare event log lets the suite read the player-visible notice; without
