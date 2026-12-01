@@ -119,16 +119,37 @@ func run_tests() -> void:
 
 	# Failure path: a failing writer must report false and keep the queue, so
 	# the value survives for a later retry instead of being dropped (#544).
+	# A bare event log lets the suite read the player-visible notice; without
+	# "resources" the colony-save path still skips its write.
+	main.state = {"events": [], "tick": 0}
 	zoom_slider.value = 0.9
 	zoom_slider.emit_signal("value_changed", 0.9)
 	settings_writes["count"] = 0
 	settings_writes["fail"] = true
 	assert_false(main.flush_settings_save(), "failed flush: reports failure")
 	assert_true(main._settings_save_pending, "failed flush: value stays queued for retry")
+	assert_eq(main.state.events.size(), 1, "failed flush: one settings notice reaches the event log")
+	assert_true(String(main.state.events[0].get("text", "")).contains("settings"), "failed flush: notice names settings")
 	settings_writes["fail"] = false
 	assert_true(main.flush_settings_save(), "retry flush: reports success")
 	assert_eq(settings_writes["count"], 1, "retry flush: retried write lands once")
 	assert_false(main._settings_save_pending, "retry flush: queue drained")
+
+	# The notice fires once per failed run like persist()'s colony-save notice:
+	# a streak stays quiet, a failure after a recovery speaks up again.
+	var notices_before_streak: int = main.state.events.size()
+	settings_writes["fail"] = true
+	assert_false(main.save_settings(), "announce: streak failure reports failure")
+	assert_false(main.save_settings(), "announce: second streak failure reports failure")
+	assert_eq(main.state.events.size(), notices_before_streak + 1, "announce: a failure streak pushes one notice")
+	settings_writes["fail"] = false
+	assert_true(main.save_settings(), "announce: recovery reports success")
+	assert_eq(main.state.events.size(), notices_before_streak + 1, "announce: recovery adds no notice")
+	settings_writes["fail"] = true
+	assert_false(main.save_settings(), "announce: later failure reports failure")
+	assert_eq(main.state.events.size(), notices_before_streak + 2, "announce: failure after recovery announces again")
+	settings_writes["fail"] = false
+	assert_true(main.save_settings(), "announce: recovery clears the announcement flag")
 
 	# Focus toggles coalesce the same way; the settle persists the final state.
 	settings_writes["count"] = 0

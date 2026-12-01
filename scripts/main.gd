@@ -131,6 +131,7 @@ const PERSIST_INTERVAL_TICKS := 10
 const SETTINGS_SAVE_DEBOUNCE_SECONDS := 0.5
 var _settings_save_timer: Timer
 var _settings_save_pending := false
+var _settings_save_failure_announced := false
 # Reassert the borderless/on-top/transparent window flags every N ticks.
 const WINDOW_PIN_REASSERT_TICKS := 20
 var _last_persist_tick := -PERSIST_INTERVAL_TICKS
@@ -878,7 +879,12 @@ func save_settings() -> bool:
 	settings["dock_anchor"] = dock_anchor_from_option(dock_side_option.selected)
 	settings["tick_speed"] = int(tick_speed_slider.value)
 	if not GameState.save_settings(settings):
+		# Announce once per failed run like persist() does, so a failed debounced settle reaches the player, not just callers.
+		if not _settings_save_failure_announced:
+			_settings_save_failure_announced = true
+			push_event("Save failed: settings are not being persisted.")
 		return false
+	_settings_save_failure_announced = false
 	# The whole dict is on disk, so a queued write is redundant; a failed write keeps it queued for retry.
 	_settings_save_pending = false
 	if _settings_save_timer:
