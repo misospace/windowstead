@@ -129,8 +129,13 @@ const TICK_SPEEDS := [
 const PERSIST_INTERVAL_TICKS := 10
 # Continuous settings widgets coalesce their disk writes; quit paths flush (issue #544).
 const SETTINGS_SAVE_DEBOUNCE_SECONDS := 0.5
+# A failed settle retries on a slower, bounded interval so a transient write
+# error self-heals without a retry storm on a persistent one (issue #544 review).
+const SETTINGS_SAVE_RETRY_SECONDS := 5.0
+const SETTINGS_SAVE_MAX_RETRIES := 3
 var _settings_save_timer: Timer
 var _settings_save_pending := false
+var _settings_save_retries_left := 0
 var _settings_save_failure_announced := false
 # Reassert the borderless/on-top/transparent window flags every N ticks.
 const WINDOW_PIN_REASSERT_TICKS := 20
@@ -896,12 +901,23 @@ func save_settings() -> bool:
 ## waits, so a full-range drag costs one write instead of one per step (#544).
 func request_settings_save() -> void:
 	_settings_save_pending = true
+	_settings_save_retries_left = SETTINGS_SAVE_MAX_RETRIES
 	if _settings_save_timer == null:
 		_settings_save_timer = Timer.new()
 		_settings_save_timer.one_shot = true
-		_settings_save_timer.timeout.connect(flush_settings_save)
+		_settings_save_timer.timeout.connect(_on_settings_debounce_timeout)
 		add_child(_settings_save_timer)
 	_settings_save_timer.start(SETTINGS_SAVE_DEBOUNCE_SECONDS)
+
+## Debounce fire: write now; a failed write re-arms on the slower retry
+## interval while the budget lasts, so a transient error self-heals and a
+## persistent one stops without dropping the queued value (issue #544 review).
+func _on_settings_debounce_timeout() -> void:
+	if flush_settings_save():
+		return
+	if _settings_save_pending and _settings_save_retries_left > 0:
+		_settings_save_retries_left -= 1
+		_settings_save_timer.start(SETTINGS_SAVE_RETRY_SECONDS)
 
 ## Write pending debounced settings now. Quit paths call this unconditionally;
 ## it stays silent when nothing is queued (issue #544).

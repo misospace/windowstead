@@ -226,6 +226,41 @@ func run_tests() -> void:
 	assert_false(main._settings_save_pending, "settle: timer fire drains the queue")
 	assert_true(settle_timer.is_stopped(), "settle: one-shot timer does not re-arm")
 
+	# Bounded retry: a failed settle re-arms the timer on the slower retry
+	# interval until the budget is spent, then goes quiet with the value still
+	# queued. Driven through the production timeout handler with the one-shot
+	# stopped between fires to mirror how the timer releases each shot.
+	settings_writes["fail"] = true
+	var notices_before_retries: int = main.state.events.size()
+	zoom_slider.value = 1.3
+	zoom_slider.emit_signal("value_changed", 1.3)
+	settings_writes["count"] = 0
+	settle_timer.stop()
+	main._on_settings_debounce_timeout()
+	assert_eq(settings_writes["count"], 0, "retry: failed attempts write nothing")
+	assert_true(main._settings_save_pending, "retry: value stays queued after a failed attempt")
+	assert_false(settle_timer.is_stopped(), "retry: failed settle re-arms the timer")
+	assert_eq(settle_timer.wait_time, main.SETTINGS_SAVE_RETRY_SECONDS, "retry: re-arm uses the slower interval")
+	settle_timer.stop()
+	main._on_settings_debounce_timeout()
+	settle_timer.stop()
+	main._on_settings_debounce_timeout()
+	assert_eq(main._settings_save_retries_left, 0, "retry: budget spent after three retries")
+	settle_timer.stop()
+	main._on_settings_debounce_timeout()
+	assert_true(settle_timer.is_stopped(), "retry: exhausted budget stops retrying")
+	assert_true(main._settings_save_pending, "retry: queue survives exhaustion")
+	assert_eq(main.state.events.size(), notices_before_retries + 1, "retry: one notice for the whole streak")
+	# A fresh widget action refills the budget; a quit-style flush still lands.
+	settings_writes["fail"] = false
+	zoom_slider.value = 1.25
+	zoom_slider.emit_signal("value_changed", 1.25)
+	assert_eq(main._settings_save_retries_left, main.SETTINGS_SAVE_MAX_RETRIES, "retry: a new request refills the budget")
+	assert_true(main.flush_settings_save(), "retry: flush works after exhaustion")
+	assert_eq(settings_writes["count"], 1, "retry: queued value finally lands")
+	assert_false(main._settings_save_pending, "retry: queue drained")
+	assert_true(settle_timer.is_stopped(), "retry: success stops the timer")
+
 	# ── validate_settings: corrupt settings heal instead of crashing boot ──
 	# load_settings() used to merge the raw file unchecked; float() on a
 	# null/Dictionary/empty-string zoom_factor aborted _ready(), and
