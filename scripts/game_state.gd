@@ -1250,6 +1250,6 @@ func save_settings(data: Dictionary) -> bool:
 
 func load_settings() -> Dictionary:
 	if use_local_storage:
-		return _local_storage_read(SETTINGS_KEY)
+		return _local_storage_reader.call(SETTINGS_KEY)
 	var parsed: Variant = _read_json_file(SETTINGS_PATH)
 	return parsed if parsed is Dictionary else {}
