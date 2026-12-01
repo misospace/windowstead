@@ -1096,8 +1096,10 @@ func _revert_failed_restore(message: String) -> bool:
 	return true
 
 func exit_game() -> void:
-	persist(true)
+	# Settings flush runs before persist(true) so a failed settings write's event-feed
+	# notice is in the colony state when the same quit writes the save (#544 review).
 	flush_settings_save()
+	persist(true)
 	_quit_application()
 
 ## Split from exit_game() so headless tests can exercise the startup Exit
@@ -1107,10 +1109,11 @@ func _quit_application() -> void:
 	get_tree().quit()
 
 func _notification(what: int) -> void:
-	# Flush any debounced state before the window closes.
+	# Flush any debounced state before the window closes; settings first, so a
+	# failed write's notice rides the persist(true) save like in exit_game().
 	if what == NOTIFICATION_WM_CLOSE_REQUEST:
-		persist(true)
 		flush_settings_save()
+		persist(true)
 
 func _on_tick_speed_changed(value: float) -> void:
 	settings["tick_speed"] = int(value)
@@ -2291,8 +2294,9 @@ func persist(force := false) -> bool:
 ## skips the write when no colony is loaded, so closing the tab at the
 ## startup menu keeps the existing save (issue #513).
 func _flush_save_on_unload(_args: Array) -> void:
-	persist(true)
+	# Settings first, same order as exit_game(): persist() carries the notice.
 	flush_settings_save()
+	persist(true)
 
 func get_tile(pos: Vector2i) -> Dictionary:
 	return sim.get_tile(pos)
