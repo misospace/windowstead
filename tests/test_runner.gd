@@ -341,15 +341,19 @@ func test_settings_web_read_uses_reader_hook(gs: Node) -> void:
 		return {}
 	assert_empty(gs.load_settings(), "settings_web_reader_hook: failing read returns {} without raising")
 
-	# Desktop branch must ignore the hook entirely and read the file
-	# (cleared by settings_roundtrip above), not the stub payload.
+	# Desktop branch must ignore the hook entirely and read the file we just
+	# wrote, not the stub payload (self-contained, independent of suite order).
 	var desktop_read_calls := [0]
+	gs.use_local_storage = false
+	gs.save_settings({"dock_anchor": "right", "tick_speed": 1})
 	gs._local_storage_reader = func(_key: String) -> Dictionary:
 		desktop_read_calls[0] += 1
 		return {"dock_anchor": "sentinel"}
-	gs.use_local_storage = false
-	assert_empty(gs.load_settings(), "settings_web_reader_hook: desktop branch bypasses the hook")
+	var desktop_loaded: Dictionary = gs.load_settings()
+	assert_eq(desktop_loaded.get("dock_anchor", ""), "right", "settings_web_reader_hook: desktop branch reads the file")
+	assert_eq(int(desktop_loaded.get("tick_speed", -1)), 1, "settings_web_reader_hook: desktop file tick_speed preserved")
 	assert_eq(desktop_read_calls[0], 0, "settings_web_reader_hook: desktop branch never calls the hook")
+	gs.clear_game()
 
 	gs.use_local_storage = prior_use_local_storage
 	gs._local_storage_reader = prior_reader
