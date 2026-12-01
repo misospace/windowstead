@@ -93,10 +93,10 @@ func run_tests() -> void:
 	assert_eq(zoom_label.text, "Zoom: 0.8", "slider: label rebuilt from new value")
 
 	# ── debounced persistence (issue #544) ──
-	# The stub is off-tree, so the debounce Timer never ticks here: every
-	# request stays pending until the suite flushes it explicitly. That makes
-	# the write count observable — exactly what the drag budget asserts on.
-	# The settle path itself is pinned structurally below.
+	# The stub is off-tree, so the debounce Timer never ticks during the drag
+	# asserts below: every request stays pending until the suite flushes it
+	# explicitly. That makes the write count observable — exactly what the
+	# drag budget asserts on. The real settle fire is observed further below.
 
 	# A full-range drag emits one value_changed per step (16 across 0.5..2.0
 	# at step 0.1); every step used to write the settings file synchronously.
@@ -206,19 +206,25 @@ func run_tests() -> void:
 	assert_true(main.flush_settings_save(), "failed sync write: retry succeeds")
 	assert_eq(settings_writes["count"], 1, "failed sync write: retry lands once")
 
-	# Settle path: the debounce Timer's timeout is wired to the flush, so an
-	# in-tree Main writes once when the drag goes quiet. Pinned structurally
-	# (same style as test_web_unload_flush) because an off-tree Timer never
-	# ticks in --script mode.
-	var debounce_src := FileAccess.get_file_as_string("res://scripts/main.gd")
-	var request_start := debounce_src.find("func request_settings_save")
-	assert_true(request_start != -1, "settle: request_settings_save is defined")
-	var request_end := debounce_src.find("\nfunc ", request_start + 1)
-	var request_body: String = debounce_src.substr(request_start, request_end - request_start)
-	assert_true(request_body.contains("timeout.connect(flush_settings_save)"),
-		"settle: timer timeout flushes the settings write")
-	assert_true(request_body.contains("start(SETTINGS_SAVE_DEBOUNCE_SECONDS)"),
-		"settle: timer restarts with the debounce window")
+	# Settle path, observed as a real fire. Godot refuses Timer.start()
+	# outside the tree (the stderr noise the off-tree stub makes above), so
+	# move the production timer into the runner's tree and then emit one more
+	# change: request_settings_save() arms the in-tree timer, and its timeout
+	# — connected in production code — must perform the single write.
+	var settle_timer: Timer = main._settings_save_timer
+	assert_true(settle_timer.get_parent() == main, "settle: timer is a child of Main, so an in-tree Main ticks it")
+	assert_true(settle_timer.one_shot, "settle: debounce timer is one-shot")
+	main.remove_child(settle_timer)
+	root.add_child(settle_timer)
+	zoom_slider.value = 1.1
+	zoom_slider.emit_signal("value_changed", 1.1)
+	settings_writes["count"] = 0
+	assert_eq(settle_timer.wait_time, main.SETTINGS_SAVE_DEBOUNCE_SECONDS, "settle: request arms the debounce window")
+	assert_false(settle_timer.is_stopped(), "settle: request arms the timer")
+	await create_timer(main.SETTINGS_SAVE_DEBOUNCE_SECONDS + 0.2).timeout
+	assert_eq(settings_writes["count"], 1, "settle: the fired timer writes exactly once")
+	assert_false(main._settings_save_pending, "settle: timer fire drains the queue")
+	assert_true(settle_timer.is_stopped(), "settle: one-shot timer does not re-arm")
 
 	# ── validate_settings: corrupt settings heal instead of crashing boot ──
 	# load_settings() used to merge the raw file unchecked; float() on a
@@ -262,6 +268,7 @@ func run_tests() -> void:
 	assert_true(main.tile_size_for_anchor("left", Rect2i(0, 0, 1920, 1080)).x > 0, "heal: healed zoom feeds tile math")
 
 	main.free()
+	settle_timer.free()
 	dock_option.free()
 	tick_slider.free()
 	main_scene.free()
