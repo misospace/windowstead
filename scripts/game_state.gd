@@ -1250,6 +1250,8 @@ func save_settings(data: Dictionary) -> bool:
 
 func load_settings() -> Dictionary:
 	if use_local_storage:
-		return _local_storage_reader.call(SETTINGS_KEY)
+		# A swappable hook returning non-Dictionary must degrade to {} like the undo-slot reader.
+		var payload: Variant = _local_storage_reader.call(SETTINGS_KEY)
+		return payload if payload is Dictionary else {}
 	var parsed: Variant = _read_json_file(SETTINGS_PATH)
 	return parsed if parsed is Dictionary else {}

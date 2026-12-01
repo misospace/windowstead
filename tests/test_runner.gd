@@ -319,7 +319,8 @@ func test_settings_roundtrip(gs: Node) -> void:
 # _local_storage_reader seam (like load_game/save_settings), not the raw
 # _local_storage_read, so tests can stub the settings read. The stub payload
 # proves the hook is invoked; a failing read ({} mirrors a quota/security
-# failure) must yield {} without errors, mirroring the #409 write-side test.
+# failure) or a non-Dictionary hook value must yield {} without raising,
+# mirroring the #409 write-side test.
 func test_settings_web_read_uses_reader_hook(gs: Node) -> void:
 	print("")
 	print("--- settings web reader hook ---")
@@ -340,6 +341,10 @@ func test_settings_web_read_uses_reader_hook(gs: Node) -> void:
 	gs._local_storage_reader = func(_key: String) -> Dictionary:
 		return {}
 	assert_empty(gs.load_settings(), "settings_web_reader_hook: failing read returns {} without raising")
+
+	gs._local_storage_reader = func(_key: String) -> Variant:
+		return null
+	assert_empty(gs.load_settings(), "settings_web_reader_hook: non-Dictionary hook value returns {} without raising")
 
 	# Desktop branch must ignore the hook entirely and read the file we just
 	# wrote, not the stub payload (self-contained, independent of suite order).
