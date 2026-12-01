@@ -213,10 +213,10 @@ func run_tests() -> void:
 	main.settings = valid
 	assert_true(main.tile_size_for_anchor("left", Rect2i(0, 0, 1920, 1080)).x > 0, "heal: healed zoom feeds tile math")
 
-	autoload_gs.use_local_storage = prior_use_local_storage
-	autoload_gs._local_storage_writer = prior_writer
-	restore_user_data(previous_user_data)
 	main.free()
 	dock_option.free()
 	tick_slider.free()
 	main_scene.free()
+	autoload_gs.use_local_storage = prior_use_local_storage
+	autoload_gs._local_storage_writer = prior_writer
+	restore_user_data(previous_user_data)
