@@ -127,6 +127,10 @@ const TICK_SPEEDS := [
 ]
 # Persist at most every N ticks; explicit user actions and quit force a flush.
 const PERSIST_INTERVAL_TICKS := 10
+# Continuous settings widgets coalesce their disk writes; quit paths flush (issue #544).
+const SETTINGS_SAVE_DEBOUNCE_SECONDS := 0.5
+var _settings_save_timer: Timer
+var _settings_save_pending := false
 # Reassert the borderless/on-top/transparent window flags every N ticks.
 const WINDOW_PIN_REASSERT_TICKS := 20
 var _last_persist_tick := -PERSIST_INTERVAL_TICKS
@@ -725,7 +729,7 @@ func wire_settings_controls() -> void:
 	focus_mode_btn.button_pressed = settings.get('focus_mode', false)
 	focus_mode_btn.toggled.connect(func(val):
 		settings['focus_mode'] = val
-		save_settings()
+		request_settings_save()
 		if tick_timer:
 			tick_timer.wait_time = tick_seconds_for_setting()
 	)
@@ -736,7 +740,7 @@ func wire_settings_controls() -> void:
 	zoom_slider.value = settings.get('zoom_factor', 1.0)
 	zoom_slider.value_changed.connect(func(val):
 		settings['zoom_factor'] = val
-		save_settings()
+		request_settings_save()
 		zoom_label.text = "Zoom: " + str(round(val * 100) / 100.0)
 	)
 
@@ -873,7 +877,30 @@ func apply_orientation_lock_ui() -> void:
 func save_settings() -> bool:
 	settings["dock_anchor"] = dock_anchor_from_option(dock_side_option.selected)
 	settings["tick_speed"] = int(tick_speed_slider.value)
+	# The whole settings dict goes to disk here, so a queued debounced write is now redundant.
+	_settings_save_pending = false
+	if _settings_save_timer:
+		_settings_save_timer.stop()
 	return GameState.save_settings(settings)
+
+## Queue a debounced settings write for continuous widgets (zoom slider, focus
+## toggle). The in-memory settings update immediately; only the disk write
+## waits, so a full-range drag costs one write instead of one per step (#544).
+func request_settings_save() -> void:
+	_settings_save_pending = true
+	if _settings_save_timer == null:
+		_settings_save_timer = Timer.new()
+		_settings_save_timer.one_shot = true
+		_settings_save_timer.timeout.connect(flush_settings_save)
+		add_child(_settings_save_timer)
+	_settings_save_timer.start(SETTINGS_SAVE_DEBOUNCE_SECONDS)
+
+## Write pending debounced settings now. Quit paths call this unconditionally;
+## it stays silent when nothing is queued (issue #544).
+func flush_settings_save() -> bool:
+	if not _settings_save_pending:
+		return true
+	return save_settings()
 
 func dock_anchor_from_option(index: int) -> String:
 	if index >= 0 and index < DOCK_OPTIONS.size():
@@ -1046,6 +1073,7 @@ func _revert_failed_restore(message: String) -> bool:
 
 func exit_game() -> void:
 	persist(true)
+	flush_settings_save()
 	_quit_application()
 
 ## Split from exit_game() so headless tests can exercise the startup Exit
@@ -1058,6 +1086,7 @@ func _notification(what: int) -> void:
 	# Flush any debounced state before the window closes.
 	if what == NOTIFICATION_WM_CLOSE_REQUEST:
 		persist(true)
+		flush_settings_save()
 
 func _on_tick_speed_changed(value: float) -> void:
 	settings["tick_speed"] = int(value)
@@ -2240,6 +2269,7 @@ func persist(force := false) -> bool:
 ## startup menu keeps the existing save (issue #513).
 func _flush_save_on_unload(_args: Array) -> void:
 	persist(true)
+	flush_settings_save()
 
 func get_tile(pos: Vector2i) -> Dictionary:
 	return sim.get_tile(pos)

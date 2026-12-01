@@ -4,11 +4,27 @@ extends "res://tests/test_case.gd"
 # The Focus Mode CheckButton, Zoom label, and Zoom HSlider used to be built at
 # runtime in main.gd _ready(); they now live in scenes/main.tscn inside the
 # SettingsBox. This suite verifies the scene describes them and that
-# wire_settings_controls() keeps the persisted-settings round-trip semantics.
+# wire_settings_controls() keeps the persisted-settings round-trip semantics,
+# including the debounced write coalescing added for issue #544.
 
 const Constants := preload("res://scripts/constants.gd")
 
 func run_tests() -> void:
+	var previous_user_data := capture_user_data()
+
+	# Route every settings write through the GameState autoload's injected
+	# localStorage writer (issue #409 hooks): the real save_settings() runs,
+	# nothing touches user://windowstead.settings, and the count below is the
+	# true disk-write budget. Restored before the suite ends.
+	var autoload_gs: Node = root.get_node("GameState")
+	var prior_use_local_storage: bool = autoload_gs.use_local_storage
+	var prior_writer: Callable = autoload_gs._local_storage_writer
+	var settings_writes := {"count": 0}
+	autoload_gs.use_local_storage = true
+	autoload_gs._local_storage_writer = func(_key: String, _payload: String) -> bool:
+		settings_writes["count"] += 1
+		return true
+
 	var scene: PackedScene = load("res://scenes/main.tscn")
 	assert_not_null(scene, "scene: main.tscn loads")
 	var main_scene: Node = scene.instantiate()
@@ -33,13 +49,12 @@ func run_tests() -> void:
 	assert_false(main_source.contains("settings_panel.get_node(\"SettingsMargin/SettingsBox\")"), "main.gd: no path-coupled SettingsBox add_child")
 
 	# ── wire_settings_controls: persisted-settings round-trip ──
-	# save_settings() writes through the GameState autoload, which is
-	# unavailable in --script mode, so a subclass no-ops it. Returns bool to
-	# match the parent (issue #409).
-	var main_script: GDScript = load("res://scripts/main.gd")
+	# save_settings() runs for real (its write is counted through the stubbed
+	# writer above); only _quit_application is stubbed so exit_game() can be
+	# exercised without ending the runner.
 	var stub_script := GDScript.new()
-	stub_script.source_code = "extends \"res://scripts/main.gd\"\nfunc save_settings() -> bool:\n\treturn true\n"
-	assert_true(stub_script.reload() == OK, "stub: save_settings no-op subclass compiles")
+	stub_script.source_code = "extends \"res://scripts/main.gd\"\nvar quit_calls := 0\nfunc _quit_application() -> void:\n\tquit_calls += 1\n"
+	assert_true(stub_script.reload() == OK, "stub: quit-stub subclass compiles")
 	var main: Control = stub_script.new()
 	main.focus_mode_btn = focus_btn
 	main.zoom_label = zoom_label
@@ -74,6 +89,88 @@ func run_tests() -> void:
 	await process_frame
 	assert_eq(main.settings.get("zoom_factor"), 0.8, "slider: zoom_factor persisted")
 	assert_eq(zoom_label.text, "Zoom: 0.8", "slider: label rebuilt from new value")
+
+	# ── debounced persistence (issue #544) ──
+	# The stub is off-tree, so the debounce Timer never ticks here: every
+	# request stays pending until the suite flushes it explicitly. That makes
+	# the write count observable — exactly what the drag budget asserts on.
+	# The settle path itself is pinned structurally below.
+
+	# A full-range drag emits one value_changed per step (16 across 0.5..2.0
+	# at step 0.1); every step used to write the settings file synchronously.
+	var drag_steps := 0
+	var drag_value := Constants.ZOOM_MIN
+	while drag_value < Constants.ZOOM_MAX:
+		drag_value = minf(drag_value + Constants.ZOOM_STEP, Constants.ZOOM_MAX)
+		zoom_slider.value = drag_value
+		zoom_slider.emit_signal("value_changed", drag_value)
+		drag_steps += 1
+	assert_true(drag_steps >= 15, "drag: full-range drag emits one event per step")
+	assert_eq(settings_writes["count"], 0, "drag: no settings write during the drag")
+	assert_true(main._settings_save_pending, "drag: write queued, not written")
+	assert_eq(main.settings.get("zoom_factor"), Constants.ZOOM_MAX, "drag: in-memory zoom stays current")
+
+	assert_true(main.flush_settings_save(), "flush: reports success")
+	assert_eq(settings_writes["count"], 1, "flush: whole drag costs one write")
+	assert_true(main.flush_settings_save(), "idle flush: reports success")
+	assert_eq(settings_writes["count"], 1, "idle flush: writes nothing when nothing is queued")
+
+	# Focus toggles coalesce the same way; the settle persists the final state.
+	settings_writes["count"] = 0
+	focus_btn.button_pressed = true
+	await process_frame
+	focus_btn.button_pressed = false
+	await process_frame
+	assert_eq(settings_writes["count"], 0, "focus: rapid toggles defer the write")
+	assert_true(main.flush_settings_save(), "focus: settle flush reports success")
+	assert_eq(settings_writes["count"], 1, "focus: settle costs one write")
+	assert_eq(main.settings.get("focus_mode"), false, "focus: final toggle state persisted")
+
+	# Quit paths flush the pending write (issue #544 acceptance): dragging
+	# then immediately exiting must still reach the settings file.
+	# persist(true) inside exit_game skips the write for the empty test state.
+	zoom_slider.value = 1.0
+	zoom_slider.emit_signal("value_changed", 1.0)
+	settings_writes["count"] = 0
+	main.exit_game()
+	assert_eq(main.quit_calls, 1, "exit: quit proceeds")
+	assert_eq(settings_writes["count"], 1, "exit: pending settings write flushed before quit")
+
+	zoom_slider.value = 1.2
+	zoom_slider.emit_signal("value_changed", 1.2)
+	settings_writes["count"] = 0
+	main._notification(Node.NOTIFICATION_WM_CLOSE_REQUEST)
+	assert_eq(settings_writes["count"], 1, "close: window-close notification flushes pending settings")
+
+	zoom_slider.value = 1.4
+	zoom_slider.emit_signal("value_changed", 1.4)
+	settings_writes["count"] = 0
+	main._flush_save_on_unload([])
+	assert_eq(settings_writes["count"], 1, "unload: web unload wrapper flushes pending settings")
+	assert_false(main._settings_save_pending, "unload: queue drained after flush")
+
+	# A synchronous save_settings() carries the whole dict, so it must cancel
+	# the queued write instead of being followed by a redundant second one.
+	zoom_slider.value = 0.6
+	zoom_slider.emit_signal("value_changed", 0.6)
+	settings_writes["count"] = 0
+	main.save_settings()
+	assert_eq(settings_writes["count"], 1, "sync write: happens once")
+	assert_false(main._settings_save_pending, "sync write: cancels the queued write")
+
+	# Settle path: the debounce Timer's timeout is wired to the flush, so an
+	# in-tree Main writes once when the drag goes quiet. Pinned structurally
+	# (same style as test_web_unload_flush) because an off-tree Timer never
+	# ticks in --script mode.
+	var debounce_src := FileAccess.get_file_as_string("res://scripts/main.gd")
+	var request_start := debounce_src.find("func request_settings_save")
+	assert_true(request_start != -1, "settle: request_settings_save is defined")
+	var request_end := debounce_src.find("\nfunc ", request_start + 1)
+	var request_body: String = debounce_src.substr(request_start, request_end - request_start)
+	assert_true(request_body.contains("timeout.connect(flush_settings_save)"),
+		"settle: timer timeout flushes the settings write")
+	assert_true(request_body.contains("start(SETTINGS_SAVE_DEBOUNCE_SECONDS)"),
+		"settle: timer restarts with the debounce window")
 
 	# ── validate_settings: corrupt settings heal instead of crashing boot ──
 	# load_settings() used to merge the raw file unchecked; float() on a
@@ -116,6 +213,9 @@ func run_tests() -> void:
 	main.settings = valid
 	assert_true(main.tile_size_for_anchor("left", Rect2i(0, 0, 1920, 1080)).x > 0, "heal: healed zoom feeds tile math")
 
+	autoload_gs.use_local_storage = prior_use_local_storage
+	autoload_gs._local_storage_writer = prior_writer
+	restore_user_data(previous_user_data)
 	main.free()
 	dock_option.free()
 	tick_slider.free()
