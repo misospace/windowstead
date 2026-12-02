@@ -157,18 +157,3 @@ static func consume_reward(active_rewards: Array, reward_type: String) -> bool:
 	return false
 
 
-# ── Format active rewards for UI display ─────────────────────────────────────
-# Returns a short string summarizing active rewards.
-static func format_active_rewards(active_rewards: Array) -> String:
-	if active_rewards.is_empty():
-		return ""
-
-	var parts := []
-	for reward in active_rewards:
-		var label := String(reward.get("label", ""))
-		var remaining := int(reward.get("remaining", 0))
-		if label.is_empty():
-			label = reward.get("type", "?")
-		parts.append("%s (%d)" % [label, remaining])
-
-	return " | ".join(parts)

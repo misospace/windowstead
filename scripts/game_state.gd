@@ -322,7 +322,10 @@ func rebuild_reservations_from_workers(state: Dictionary) -> void:
 # Only validates fields that are present; missing optional fields are allowed.
 
 func _is_numeric(v: Variant) -> bool:
-	return typeof(v) == TYPE_INT or typeof(v) == TYPE_FLOAT
+	# The single implementation lives in ColonySim (shared with the build
+	# heal paths) so the schema gate and the sim cannot disagree about what
+	# counts as numeric.
+	return ColonySim.is_numeric(v)
 
 ## Validate that data[key] (if present) is a Dictionary whose values are all
 ## numeric. Returns an empty string on success, or the rejection reason —

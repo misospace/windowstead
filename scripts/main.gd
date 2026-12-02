@@ -632,18 +632,9 @@ func build_world() -> void:
 		tile_panel.mouse_filter = Control.MOUSE_FILTER_STOP
 		tile_panel.clip_children = 0
 
-		var tp_style := StyleBoxFlat.new()
-		tp_style.bg_color = Color(0.14, 0.17, 0.21, 0.9)
-		tp_style.border_width_left = 1
-		tp_style.border_width_top = 1
-		tp_style.border_width_right = 1
-		tp_style.border_width_bottom = 1
-		tp_style.border_color = Color(0.25, 0.28, 0.34, 0.6)
-		tp_style.corner_radius_top_left = 6
-		tp_style.corner_radius_top_right = 6
-		tp_style.corner_radius_bottom_right = 6
-		tp_style.corner_radius_bottom_left = 6
-		tile_panel.add_theme_stylebox_override("panel", tp_style)
+		tile_panel.add_theme_stylebox_override(
+			"panel",
+			DockTheme.make_panel_style(Color(0.14, 0.17, 0.21, 0.9), Color(0.25, 0.28, 0.34, 0.6), 6))
 		world_grid.add_child(tile_panel)
 		tile_panel.mouse_entered.connect(func() -> void:
 			var previous := hover_tile_index
@@ -1537,9 +1528,7 @@ func queue_structure_at(pos: Vector2i, kind: String) -> void:
 	if pos == Vector2i(-1, -1):
 		push_event("No room for %s. Dense urban planning strikes again." % kind)
 		return
-	var zero_costs := {}
-	for resource in Constants.BUILD_COSTS.get(kind, {}).keys():
-		zero_costs[resource] = 0
+	var zero_costs := ColonySim.zero_cost_map(kind)
 	var build := {
 		"id": int(state.next_build_id),
 		"kind": kind,
