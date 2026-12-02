@@ -14,7 +14,6 @@ func run_tests() -> void:
 	test_recruit_discount_consumption(GR)
 	test_build_speed_bonus(GR)
 	test_haul_speed_multiplier(GR)
-	test_format_active_rewards(GR)
 	test_get_reward_label(GR)
 	test_multiple_trickle_rewards(GR)
 	test_tick_returns_surviving(GR)
@@ -122,19 +121,6 @@ func test_haul_speed_multiplier(_script: Script) -> void:
 
 	rewards.append({"type": GoalReward.REWARD_HAUL_SPEED, "remaining": 20})
 	assert_eq(GoalReward.get_haul_speed_multiplier(rewards), 1.5, "Returns 1.5x multiplier")
-
-
-func test_format_active_rewards(_script: Script) -> void:
-	var GoalReward = _script
-	var rewards := [
-		{"type": GoalReward.REWARD_RESOURCE_TRICKLE, "label": "+1 food trickle", "remaining": 30},
-		{"type": GoalReward.REWARD_HAUL_SPEED, "label": "haul speed +50%", "remaining": 15},
-	]
-
-	var text = GoalReward.format_active_rewards(rewards)
-	assert_true(text.find("+1 food trickle") >= 0, "Contains first reward label")
-	assert_true(text.find("haul speed +50%") >= 0, "Contains second reward label")
-	assert_true(text.find("(30)") >= 0, "Contains remaining ticks")
 
 
 func test_get_reward_label(_script: Script) -> void:

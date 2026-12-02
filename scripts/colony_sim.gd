@@ -160,20 +160,17 @@ static func backfill_colony_state(target: Dictionary) -> bool:
 			changed = true
 			continue
 		if not build.get("delivered", null) is Dictionary:
-			var zero_delivered := {}
-			for resource in (costs as Dictionary).keys():
-				zero_delivered[resource] = 0
-			build["delivered"] = zero_delivered
+			build["delivered"] = zero_cost_map(String(build.get("kind", "")))
 			changed = true
 		else:
 			# A dictionary is not enough: tick paths wrap every value in int(),
 			# so a nonnumeric entry is zeroed in place like a missing one.
 			var delivered: Dictionary = build["delivered"]
 			for resource in delivered.keys():
-				if not _is_numeric(delivered[resource]):
+				if not is_numeric(delivered[resource]):
 					delivered[resource] = 0
 					changed = true
-		if not _is_numeric(build.get("progress", null)):
+		if not is_numeric(build.get("progress", null)):
 			build["progress"] = 0.0
 			changed = true
 	# Id heal: int(null) and a missing key both raise, and numeric-string ids
@@ -182,14 +179,14 @@ static func backfill_colony_state(target: Dictionary) -> bool:
 	var fresh_id := highest + 1
 	for entry in builds:
 		var survivor: Dictionary = entry
-		if _is_numeric(survivor.get("id", null)):
+		if is_numeric(survivor.get("id", null)):
 			continue
 		survivor["id"] = fresh_id
 		fresh_id += 1
 		changed = true
 	highest = maxi(highest, fresh_id - 1)
 	var raw_next: Variant = target.get("next_build_id", null)
-	var numeric := _is_numeric(raw_next)
+	var numeric := is_numeric(raw_next)
 	if not numeric:
 		target["next_build_id"] = maxi(highest + 1, 1)
 		changed = true
@@ -199,8 +196,19 @@ static func backfill_colony_state(target: Dictionary) -> bool:
 	return changed
 
 
-static func _is_numeric(value: Variant) -> bool:
+static func is_numeric(value: Variant) -> bool:
 	return typeof(value) == TYPE_INT or typeof(value) == TYPE_FLOAT
+
+
+## A zeroed {resource: 0} map shaped like BUILD_COSTS[kind] — the initial
+## delivered/reserved shape a fresh build carries and the heal path backfills.
+## Shared by main.gd's placement and backfill_colony_state so the two can
+## never disagree about which resources a build tracks.
+static func zero_cost_map(kind: String) -> Dictionary:
+	var zeroed := {}
+	for resource in Constants.BUILD_COSTS.get(kind, {}).keys():
+		zeroed[resource] = 0
+	return zeroed
 
 
 ## Highest build id in the array, or -1 when there is no numeric id to read.
@@ -221,7 +229,7 @@ static func highest_build_id(builds: Array) -> int:
 ## int(build.id), so a numeric string id counts toward the highest id —
 ## otherwise a backfilled counter could hand out an id that already exists.
 static func _build_id_value(raw: Variant) -> int:
-	if _is_numeric(raw):
+	if is_numeric(raw):
 		return int(raw)
 	if typeof(raw) == TYPE_STRING and String(raw).is_valid_int():
 		return int(raw)
