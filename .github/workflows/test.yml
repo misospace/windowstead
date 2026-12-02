@@ -95,6 +95,18 @@ jobs:
           set -euo pipefail
           bash tests/test_release_notes_guard.sh
 
+  ai-review-comment-authorization:
+    name: AI review comment authorization (workflow gating)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Run AI review comment authorization tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash tests/test_ai_review_comment_authorization.sh
+
   macos-validation:
     name: macOS validation
     runs-on: macos-latest

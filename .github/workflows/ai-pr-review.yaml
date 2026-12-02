@@ -29,6 +29,7 @@ jobs:
       # A comment event runs the default-branch workflow, not the PR head.
       # Resolve and validate the exact same-repo, non-draft PR head before
       # privileged checkout/token creation; forks use their separate path.
+      # Comment self-authorization requires the commenter's write or triage access (#548).
       - name: Resolve PR head for comment re-review
         id: prctx
         if: github.event_name == 'issue_comment'
@@ -36,16 +37,35 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ github.event.issue.number }}
           REPOSITORY_ID: ${{ github.repository_id }}
+          COMMENTER: ${{ github.event.comment.user.login }}
         run: |
           set -euo pipefail
+          skip() {
+            echo "eligible=false" >> "$GITHUB_OUTPUT"
+            echo "Skipping comment review: $1" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          }
+          [[ "$COMMENTER" =~ ^[A-Za-z0-9-]{1,39}(\[bot\])?$ ]] || skip "invalid commenter login"
+          # #548: fail closed — an unverifiable permission is a denied permission.
+          api_login="${COMMENTER//\[/%5B}"
+          api_login="${api_login//\]/%5D}"
+          perm_raw="$(gh api "repos/${GITHUB_REPOSITORY}/collaborators/${api_login}/permission" 2>&1 || true)"
+          jq -e 'type == "object"' >/dev/null 2>&1 <<< "$perm_raw" \
+            || skip "permission lookup failed for ${COMMENTER}: $(tr -d '\r\n' <<< "$perm_raw" | head -c 240)"
+          permission="$(jq -r '.permission // empty' <<< "$perm_raw")"
+          role_name="$(jq -r '.role_name // empty' <<< "$perm_raw")"
+          # Legacy permission maps maintain->write and triage->read, so triage only shows in role_name.
+          authorized=false
+          case "$permission" in admin|write) authorized=true ;; esac
+          case "$role_name" in admin|maintain|write|triage) authorized=true ;; esac
+          "$authorized" \
+            || skip "${COMMENTER} lacks write or triage access (permission=${permission:-none}, role=${role_name:-none})"
           [[ "$PR_NUMBER" =~ ^[1-9][0-9]*$ ]] || { echo "::error::Invalid PR number"; exit 1; }
           pr_json="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}")"
           if [[ "$(jq -r '.state' <<< "$pr_json")" != "open" ||
                 "$(jq -r '.draft' <<< "$pr_json")" != "false" ||
                 "$(jq -r '.head.repo.id // empty' <<< "$pr_json")" != "$REPOSITORY_ID" ]]; then
-            echo "eligible=false" >> "$GITHUB_OUTPUT"
-            echo "Skipping comment review: closed, draft, or fork PR." >> "$GITHUB_STEP_SUMMARY"
-            exit 0
+            skip "closed, draft, or fork PR"
           fi
           head_sha="$(jq -r '.head.sha // empty' <<< "$pr_json")"
           [[ "$head_sha" =~ ^[[:xdigit:]]{40}$ ]] || { echo "::error::Invalid PR head SHA"; exit 1; }
