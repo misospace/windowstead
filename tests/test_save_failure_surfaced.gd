@@ -20,12 +20,21 @@ extends "res://tests/test_case.gd"
 #      type-strict on resources, so no save that loads can skip its exit flush
 #  10. (issue #520) _load_failed at the cold startup menu seeds the events
 #      array and redraws the event drawer, so the notice is never dropped
+#  11. (issue #540) the two pre-load restore rejections in
+#      _confirm_restore_backup surface the same way at the cold startup menu
 # =============================================================================
+
+const GameStateScript := preload("res://scripts/game_state.gd")
 
 # Count of GameState.save_game invocations while a forced-failure hook is
 # installed (Flow 6). A member (not a local) so the injected lambda can mutate
 # it — a lambda captures `self`, not enclosing locals.
 var _save_call_count := 0
+
+# In-memory fake web storage for Flow 11's backup-flow injection points
+# (same hooks test_web_backup.gd drives); keys rejected by the fake writer.
+var _fake_ls := {}
+var _fake_fail_write_keys := {}
 
 
 ## Loads the quit-recording main.gd subclass (tests/startup_exit_probe.gd)
@@ -53,6 +62,7 @@ func run_tests() -> void:
 	await flow_initialized_colony_flushes_on_exit()
 	flow_both_guards_reject_non_dictionary_resources()
 	await flow_cold_load_failure_notice_reaches_drawer()
+	await flow_cold_restore_rejection_notices_reach_drawer()
 
 
 # ---------------------------------------------------------------------------
@@ -497,6 +507,135 @@ func flow_cold_load_failure_notice_reaches_drawer() -> void:
 	# Restore the real save path for any later flow.
 	gs._save_game_hook = Callable(gs, "_save_game_impl")
 	main.free()
+
+
+# ---------------------------------------------------------------------------
+# Flow 11: (issue #540) confirming Restore Backup at the cold startup menu
+# with an empty or unreadable backup set must say why nothing was restored.
+# Both rejections return BEFORE any load runs, so the #520 drop applies:
+# state is {}, sim.push_event discards the notice, and no renderer redraws
+# the drawer. They now go through the same _push_startup_notice() seed →
+# push → redraw path as _load_failed(). The backup list, validation, and
+# restore resolve against the fake web storage (the injection points
+# test_web_backup.gd uses), so this flow never touches user://, and the
+# counted save hook pins that no rejection ever reaches the save path.
+# ---------------------------------------------------------------------------
+
+func flow_cold_restore_rejection_notices_reach_drawer() -> void:
+	print("\n=== Flow 11: cold restore-rejection notices surface (issue #540) ===")
+	var gs = root.get_node("GameState")
+	_save_call_count = 0
+	gs._save_game_hook = func(_data: Dictionary, _path: String) -> bool:
+		_save_call_count += 1
+		return true
+
+	# The real scene: the drawer label is the surface the player sees, and
+	# _confirm_restore_backup uses the wired confirmation panel.
+	var main: Node = load("res://scenes/main.tscn").instantiate()
+	root.add_child(main)
+	await process_frame
+	main.tick_timer.stop()
+
+	var prior_mode: bool = gs.use_local_storage
+	var prior_reader: Callable = gs._local_storage_reader
+	var prior_writer: Callable = gs._local_storage_writer
+	gs.use_local_storage = true
+	gs._local_storage_reader = func(key: String) -> Dictionary:
+		if not _fake_ls.has(key):
+			return {}
+		var parsed: Variant = JSON.parse_string(String(_fake_ls[key]))
+		return parsed if parsed is Dictionary else {}
+	gs._local_storage_writer = func(key: String, payload: String) -> bool:
+		if _fake_fail_write_keys.has(key):
+			return false
+		_fake_ls[key] = payload
+		return true
+
+	# Case A: no backups exist. The confirmation handler must reject and
+	# report from a cold {} state instead of dropping the notice.
+	main.state = {}
+	main._confirm_restore_backup()
+	assert_true(
+		_events_contain(main.state.get("events", []), "Restore not started"),
+		"the rejected-backup notice lands in state.events from a cold {} state"
+	)
+	assert_true(
+		main.event_drawer_label.text.contains("Restore not started"),
+		"the event drawer shows the restore rejection at the startup menu"
+	)
+	assert_false(
+		main.has_persistable_colony(),
+		"the events array seeded by the restore rejection is not a persistable colony"
+	)
+	assert_eq(_save_call_count, 0, "a rejected restore never reaches the save path")
+
+	# Case B: a backup that passes both load gates, but restoring it would
+	# need the live-save snapshot (issue #525), and the undo-slot write
+	# fails — GameState aborts BEFORE overwriting the live save, and the
+	# second rejection must surface from a cold {} state as well.
+	main.state = {}
+	var live_save_text := JSON.stringify(_restore_fixture_save(9))
+	_fake_ls[GameStateScript.BACKUP_STORAGE_KEY] = JSON.stringify(
+		{"windowstead-backup-zz_valid": _restore_fixture_save(7)})
+	_fake_ls[GameStateScript.SAVE_KEY] = live_save_text
+	_fake_fail_write_keys[GameStateScript.UNDO_SAVE_KEY] = true
+	main._confirm_restore_backup()
+	assert_true(
+		_events_contain(main.state.get("events", []), "could not be read"),
+		"the aborted-restore notice lands in state.events from a cold {} state"
+	)
+	assert_true(
+		main.event_drawer_label.text.contains("could not be read"),
+		"the event drawer shows the latest rejection notice"
+	)
+	assert_false(
+		main.has_persistable_colony(),
+		"the state seeded by the aborted-restore notice is still not persistable"
+	)
+	assert_eq(_save_call_count, 0, "the aborted restore never reaches the save path")
+	assert_eq(String(_fake_ls.get(GameStateScript.SAVE_KEY, "")), live_save_text,
+		"the aborted restore leaves the live save payload untouched")
+	assert_false(_fake_ls.has(GameStateScript.UNDO_SAVE_KEY),
+		"the failed snapshot never arms the undo slot")
+
+	# Restore the real storage path for any later flow.
+	gs.use_local_storage = prior_mode
+	gs._local_storage_reader = prior_reader
+	gs._local_storage_writer = prior_writer
+	_fake_ls = {}
+	_fake_fail_write_keys = {}
+	gs._save_game_hook = Callable(gs, "_save_game_impl")
+	main.free()
+
+
+## A schema-valid, bottom-anchor-compatible save payload for Flow 11's fake
+## web backup (32x5 tiles, in-bounds worker — same fixture as
+## tests/test_restore_backup_ui.gd).
+func _restore_fixture_save(tick_value: int) -> Dictionary:
+	var tiles: Array = []
+	for _i in 32 * 5:
+		tiles.append({"kind": "ground", "amount": 0, "resource": "", "build_kind": ""})
+	return {
+		"tick": tick_value,
+		"resources": {"wood": 8, "stone": 4, "food": 2},
+		"harvested": {"wood": 0, "stone": 0, "food": 2},
+		"priority_order": ["build", "haul", "gather"],
+		"workers": [{
+			"name": "Jun",
+			"pos": {"x": 2, "y": 2},
+			"prev_pos": {"x": 2, "y": 2},
+			"carrying": {},
+			"task": {},
+			"break_ticks": 0,
+			"spawn_tick": 0,
+		}],
+		"tiles": tiles,
+		"builds": [],
+		"next_build_id": 1,
+		"events": [],
+		"dock_anchor": "bottom",
+		"save_version": 2,
+	}
 
 
 ## True when any event's text contains `needle`.
