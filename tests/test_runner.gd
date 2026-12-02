@@ -20,6 +20,7 @@ func run_tests() -> void:
 	test_worker_task_state(game_state)
 	test_save_version_tracking(game_state)
 	test_settings_roundtrip(game_state)
+	test_settings_web_read_uses_reader_hook(game_state)
 	test_event_log(game_state)
 	test_bounded_event_log(game_state)
 	test_clear_game(game_state)
@@ -312,6 +313,55 @@ func test_settings_roundtrip(gs: Node) -> void:
 	gs.clear_game()
 	loaded = gs.load_settings()
 	assert_empty(loaded, "settings_roundtrip: cleared settings are empty")
+
+
+# Issue #545: the web branch of load_settings() must read through the
+# _local_storage_reader seam (like load_game/save_settings), not the raw
+# _local_storage_read, so tests can stub the settings read. The stub payload
+# proves the hook is invoked; a failing read ({} mirrors a quota/security
+# failure) or a non-Dictionary hook value must yield {} without raising,
+# mirroring the #409 write-side test.
+func test_settings_web_read_uses_reader_hook(gs: Node) -> void:
+	print("")
+	print("--- settings web reader hook ---")
+
+	var prior_use_local_storage: bool = gs.use_local_storage
+	var prior_reader: Callable = gs._local_storage_reader
+	var read_keys: Array[String] = []
+	gs.use_local_storage = true
+	gs._local_storage_reader = func(key: String) -> Dictionary:
+		read_keys.append(key)
+		return {"dock_anchor": "bottom", "tick_speed": 3}
+
+	var loaded: Dictionary = gs.load_settings()
+	assert_eq(loaded.get("dock_anchor", ""), "bottom", "settings_web_reader_hook: returns the stub payload")
+	assert_eq(int(loaded.get("tick_speed", -1)), 3, "settings_web_reader_hook: stub tick_speed preserved")
+	assert_eq(read_keys, [gs.SETTINGS_KEY], "settings_web_reader_hook: hook called once with SETTINGS_KEY")
+
+	gs._local_storage_reader = func(_key: String) -> Dictionary:
+		return {}
+	assert_empty(gs.load_settings(), "settings_web_reader_hook: failing read returns {} without raising")
+
+	gs._local_storage_reader = func(_key: String) -> Variant:
+		return null
+	assert_empty(gs.load_settings(), "settings_web_reader_hook: non-Dictionary hook value returns {} without raising")
+
+	# Desktop branch must ignore the hook entirely and read the file we just
+	# wrote, not the stub payload (self-contained, independent of suite order).
+	var desktop_read_calls := [0]
+	gs.use_local_storage = false
+	gs.save_settings({"dock_anchor": "right", "tick_speed": 1})
+	gs._local_storage_reader = func(_key: String) -> Dictionary:
+		desktop_read_calls[0] += 1
+		return {"dock_anchor": "sentinel"}
+	var desktop_loaded: Dictionary = gs.load_settings()
+	assert_eq(desktop_loaded.get("dock_anchor", ""), "right", "settings_web_reader_hook: desktop branch reads the file")
+	assert_eq(int(desktop_loaded.get("tick_speed", -1)), 1, "settings_web_reader_hook: desktop file tick_speed preserved")
+	assert_eq(desktop_read_calls[0], 0, "settings_web_reader_hook: desktop branch never calls the hook")
+	gs.clear_game()
+
+	gs.use_local_storage = prior_use_local_storage
+	gs._local_storage_reader = prior_reader
 
 
 func test_event_log(gs: Node) -> void:

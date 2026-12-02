@@ -19,13 +19,19 @@ func run_tests() -> void:
 	var autoload_gs: Node = root.get_node("GameState")
 	var prior_use_local_storage: bool = autoload_gs.use_local_storage
 	var prior_writer: Callable = autoload_gs._local_storage_writer
-	var settings_writes := {"count": 0, "fail": false}
+	var prior_reader: Callable = autoload_gs._local_storage_reader
+	var settings_writes := {"count": 0, "fail": false, "log": []}
 	autoload_gs.use_local_storage = true
-	autoload_gs._local_storage_writer = func(_key: String, _payload: String) -> bool:
+	autoload_gs._local_storage_writer = func(key: String, _payload: String) -> bool:
+		settings_writes["log"].append(key)
 		if settings_writes["fail"]:
 			return false
 		settings_writes["count"] += 1
 		return true
+	# Empty reads keep the scene added to the tree further below on the
+	# default-settings path regardless of the developer's own settings file.
+	autoload_gs._local_storage_reader = func(_key: String) -> Dictionary:
+		return {}
 
 	var scene: PackedScene = load("res://scenes/main.tscn")
 	assert_not_null(scene, "scene: main.tscn loads")
@@ -96,7 +102,8 @@ func run_tests() -> void:
 	# The stub is off-tree, so the debounce Timer never ticks during the drag
 	# asserts below: every request stays pending until the suite flushes it
 	# explicitly. That makes the write count observable — exactly what the
-	# drag budget asserts on. The real settle fire is observed further below.
+	# drag budget asserts on. The real settle fire is observed further below
+	# under an in-tree Main.
 
 	# A full-range drag emits one value_changed per step (16 across 0.5..2.0
 	# at step 0.1); every step used to write the settings file synchronously.
@@ -116,6 +123,13 @@ func run_tests() -> void:
 	assert_eq(settings_writes["count"], 1, "flush: whole drag costs one write")
 	assert_true(main.flush_settings_save(), "idle flush: reports success")
 	assert_eq(settings_writes["count"], 1, "idle flush: writes nothing when nothing is queued")
+
+	# A failure before any colony exists must not latch the announce flag:
+	# push_event drops the notice without an event log, so the first failure
+	# after one appears must still speak up (#544 review round 6).
+	settings_writes["fail"] = true
+	assert_false(main.save_settings(), "startup failure: reports failure without an event log")
+	assert_false(main._settings_save_failure_announced, "startup failure: dropped notice does not latch")
 
 	# Failure path: a failing writer must report false and keep the queue, so
 	# the value survives for a later retry instead of being dropped (#544).
@@ -185,6 +199,31 @@ func run_tests() -> void:
 	assert_eq(settings_writes["count"], 1, "unload: web unload wrapper flushes pending settings")
 	assert_false(main._settings_save_pending, "unload: queue drained after flush")
 
+	# Exit-path notice durability (#544 review round 6): every quit route runs
+	# the settings flush before persist(true), so a failed settings write's
+	# event-feed notice is already in the colony state when the same route
+	# writes the save. A bare resources dict makes the state persistable, and
+	# both writes reach the stubbed writer, so its log is the true write order.
+	main.state = {"events": [], "tick": 0, "resources": {}}
+	settings_writes["fail"] = true
+	zoom_slider.value = 1.6
+	zoom_slider.emit_signal("value_changed", 1.6)
+	settings_writes["log"] = []
+	main.exit_game()
+	assert_eq(settings_writes["log"], [autoload_gs.SETTINGS_KEY, autoload_gs.SAVE_KEY], "exit order: settings flush precedes colony persist")
+	assert_true(String(main.state.events[-1].get("text", "")).contains("settings are not being persisted"), "exit notice: failed settings write lands before persist's own notice")
+	zoom_slider.value = 1.7
+	zoom_slider.emit_signal("value_changed", 1.7)
+	settings_writes["log"] = []
+	main._notification(Node.NOTIFICATION_WM_CLOSE_REQUEST)
+	assert_eq(settings_writes["log"], [autoload_gs.SETTINGS_KEY, autoload_gs.SAVE_KEY], "close order: settings flush precedes colony persist")
+	zoom_slider.value = 1.8
+	zoom_slider.emit_signal("value_changed", 1.8)
+	settings_writes["log"] = []
+	main._flush_save_on_unload([])
+	assert_eq(settings_writes["log"], [autoload_gs.SETTINGS_KEY, autoload_gs.SAVE_KEY], "unload order: settings flush precedes colony persist")
+	settings_writes["fail"] = false
+
 	# A synchronous save_settings() carries the whole dict, so it must cancel
 	# the queued write instead of being followed by a redundant second one.
 	zoom_slider.value = 0.6
@@ -206,60 +245,64 @@ func run_tests() -> void:
 	assert_true(main.flush_settings_save(), "failed sync write: retry succeeds")
 	assert_eq(settings_writes["count"], 1, "failed sync write: retry lands once")
 
-	# Settle path, observed as a real fire. Godot refuses Timer.start()
-	# outside the tree (the stderr noise the off-tree stub makes above), so
-	# move the production timer into the runner's tree and then emit one more
-	# change: request_settings_save() arms the in-tree timer, and its timeout
-	# — connected in production code — must perform the single write.
-	var settle_timer: Timer = main._settings_save_timer
-	assert_true(settle_timer.get_parent() == main, "settle: timer is a child of Main, so an in-tree Main ticks it")
-	assert_true(settle_timer.one_shot, "settle: debounce timer is one-shot")
-	main.remove_child(settle_timer)
-	root.add_child(settle_timer)
+	# Settle path, observed as a real fire under an in-tree Main (#544 review):
+	# the real scene joins the runner's tree — its _ready wires the same
+	# widgets — and a widget change drives its own child Timer through
+	# production code. The off-tree stub cannot write on its own, so the one
+	# counted write below can only come from the in-tree Main's timer fire.
+	root.add_child(main_scene)
+	await process_frame
+	main_scene.tick_timer.stop()
 	zoom_slider.value = 1.1
 	zoom_slider.emit_signal("value_changed", 1.1)
 	settings_writes["count"] = 0
-	assert_eq(settle_timer.wait_time, main.SETTINGS_SAVE_DEBOUNCE_SECONDS, "settle: request arms the debounce window")
-	assert_false(settle_timer.is_stopped(), "settle: request arms the timer")
-	await create_timer(main.SETTINGS_SAVE_DEBOUNCE_SECONDS + 0.2).timeout
-	assert_eq(settings_writes["count"], 1, "settle: the fired timer writes exactly once")
-	assert_false(main._settings_save_pending, "settle: timer fire drains the queue")
-	assert_true(settle_timer.is_stopped(), "settle: one-shot timer does not re-arm")
+	var live_timer: Timer = main_scene._settings_save_timer
+	assert_not_null(live_timer, "settle: a widget change arms the debounce timer")
+	assert_true(live_timer.get_parent() == main_scene, "settle: the timer is a child of the in-tree Main")
+	assert_true(live_timer.one_shot, "settle: debounce timer is one-shot")
+	assert_eq(live_timer.wait_time, main_scene.SETTINGS_SAVE_DEBOUNCE_SECONDS, "settle: request arms the debounce window")
+	assert_false(live_timer.is_stopped(), "settle: request arms the timer")
+	await create_timer(main_scene.SETTINGS_SAVE_DEBOUNCE_SECONDS + 0.2).timeout
+	assert_eq(settings_writes["count"], 1, "settle: the fired in-tree timer writes exactly once")
+	assert_false(main_scene._settings_save_pending, "settle: timer fire drains the queue")
+	assert_true(live_timer.is_stopped(), "settle: one-shot timer does not re-arm")
 
-	# Bounded retry: a failed settle re-arms the timer on the slower retry
-	# interval until the budget is spent, then goes quiet with the value still
-	# queued. Driven through the production timeout handler with the one-shot
-	# stopped between fires to mirror how the timer releases each shot.
+	# Bounded retry on the same in-tree Main: a failed settle re-arms the
+	# timer on the slower retry interval until the budget is spent, then goes
+	# quiet with the value still queued. Driven through the production timeout
+	# handler with the one-shot stopped between fires to mirror how the timer
+	# releases each shot.
+	main_scene.state = {"events": [], "tick": 0}
 	settings_writes["fail"] = true
-	var notices_before_retries: int = main.state.events.size()
+	var notices_before_retries: int = main_scene.state.events.size()
 	zoom_slider.value = 1.3
 	zoom_slider.emit_signal("value_changed", 1.3)
 	settings_writes["count"] = 0
-	settle_timer.stop()
-	main._on_settings_debounce_timeout()
+	live_timer.stop()
+	main_scene._on_settings_debounce_timeout()
 	assert_eq(settings_writes["count"], 0, "retry: failed attempts write nothing")
-	assert_true(main._settings_save_pending, "retry: value stays queued after a failed attempt")
-	assert_false(settle_timer.is_stopped(), "retry: failed settle re-arms the timer")
-	assert_eq(settle_timer.wait_time, main.SETTINGS_SAVE_RETRY_SECONDS, "retry: re-arm uses the slower interval")
-	settle_timer.stop()
-	main._on_settings_debounce_timeout()
-	settle_timer.stop()
-	main._on_settings_debounce_timeout()
-	assert_eq(main._settings_save_retries_left, 0, "retry: budget spent after three retries")
-	settle_timer.stop()
-	main._on_settings_debounce_timeout()
-	assert_true(settle_timer.is_stopped(), "retry: exhausted budget stops retrying")
-	assert_true(main._settings_save_pending, "retry: queue survives exhaustion")
-	assert_eq(main.state.events.size(), notices_before_retries + 1, "retry: one notice for the whole streak")
+	assert_true(main_scene._settings_save_pending, "retry: value stays queued after a failed attempt")
+	assert_false(live_timer.is_stopped(), "retry: failed settle re-arms the timer")
+	assert_eq(live_timer.wait_time, main_scene.SETTINGS_SAVE_RETRY_SECONDS, "retry: re-arm uses the slower interval")
+	live_timer.stop()
+	main_scene._on_settings_debounce_timeout()
+	live_timer.stop()
+	main_scene._on_settings_debounce_timeout()
+	assert_eq(main_scene._settings_save_retries_left, 0, "retry: budget spent after three retries")
+	live_timer.stop()
+	main_scene._on_settings_debounce_timeout()
+	assert_true(live_timer.is_stopped(), "retry: exhausted budget stops retrying")
+	assert_true(main_scene._settings_save_pending, "retry: queue survives exhaustion")
+	assert_eq(main_scene.state.events.size(), notices_before_retries + 1, "retry: one notice for the whole streak")
 	# A fresh widget action refills the budget; a quit-style flush still lands.
 	settings_writes["fail"] = false
 	zoom_slider.value = 1.25
 	zoom_slider.emit_signal("value_changed", 1.25)
-	assert_eq(main._settings_save_retries_left, main.SETTINGS_SAVE_MAX_RETRIES, "retry: a new request refills the budget")
-	assert_true(main.flush_settings_save(), "retry: flush works after exhaustion")
+	assert_eq(main_scene._settings_save_retries_left, main_scene.SETTINGS_SAVE_MAX_RETRIES, "retry: a new request refills the budget")
+	assert_true(main_scene.flush_settings_save(), "retry: flush works after exhaustion")
 	assert_eq(settings_writes["count"], 1, "retry: queued value finally lands")
-	assert_false(main._settings_save_pending, "retry: queue drained")
-	assert_true(settle_timer.is_stopped(), "retry: success stops the timer")
+	assert_false(main_scene._settings_save_pending, "retry: queue drained")
+	assert_true(live_timer.is_stopped(), "retry: success stops the timer")
 
 	# ── validate_settings: corrupt settings heal instead of crashing boot ──
 	# load_settings() used to merge the raw file unchecked; float() on a
@@ -303,10 +346,10 @@ func run_tests() -> void:
 	assert_true(main.tile_size_for_anchor("left", Rect2i(0, 0, 1920, 1080)).x > 0, "heal: healed zoom feeds tile math")
 
 	main.free()
-	settle_timer.free()
+	main_scene.free()
 	dock_option.free()
 	tick_slider.free()
-	main_scene.free()
 	autoload_gs.use_local_storage = prior_use_local_storage
 	autoload_gs._local_storage_writer = prior_writer
+	autoload_gs._local_storage_reader = prior_reader
 	restore_user_data(previous_user_data)
