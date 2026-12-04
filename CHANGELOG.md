@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.2.1](https://github.com/misospace/windowstead/compare/0.2.0...0.2.1) (2026-12-03)
+
+
+### Bug Fixes
+
+* **ci:** isolate release publish concurrency group ([#549](https://github.com/misospace/windowstead/issues/549)) ([26811b4](https://github.com/misospace/windowstead/commit/26811b48b08869cfb316ba51423e301a85529459))
+* **save:** heal per-build delivered/progress, reject unknown build kinds ([#552](https://github.com/misospace/windowstead/issues/552)) ([1b8931e](https://github.com/misospace/windowstead/commit/1b8931e319cca215fec898de2c5e43c9ffca7ee6))
+* **save:** route load_settings() web branch through the _local_storage_reader hook ([#554](https://github.com/misospace/windowstead/issues/554)) ([72e375b](https://github.com/misospace/windowstead/commit/72e375b37e835b7bf74ab013ddc95b17eab0d11b))
+* **save:** surface cold-start restore rejections through the startup notice path ([#560](https://github.com/misospace/windowstead/issues/560)) ([e7cbfeb](https://github.com/misospace/windowstead/commit/e7cbfebdbba7754cd97866aa02d51002f04ee5da)), closes [#540](https://github.com/misospace/windowstead/issues/540)
+* **settings:** coalesce zoom/focus settings writes with a debounced save ([#555](https://github.com/misospace/windowstead/issues/555)) ([064fd80](https://github.com/misospace/windowstead/commit/064fd8011fcc9af016c02d8c767c34082cace30d))
+* **settings:** latch save notices on delivery and flush settings before persist on quit ([#559](https://github.com/misospace/windowstead/issues/559)) ([db92deb](https://github.com/misospace/windowstead/commit/db92debb06dc577420e397e8a406de590981590a))
+* **workflows:** gate /ai-review comments on write or triage access ([#548](https://github.com/misospace/windowstead/issues/548)) ([#564](https://github.com/misospace/windowstead/issues/564)) ([ef8f037](https://github.com/misospace/windowstead/commit/ef8f037f52b38fcd313e5e31ca141a79c6cefe2a))
+
 ## [0.2.0](https://github.com/misospace/windowstead/compare/0.1.0...0.2.0) (2026-11-26)
 
 
