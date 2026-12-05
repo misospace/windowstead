@@ -494,6 +494,12 @@ func validate_save_schema(data: Dictionary) -> Dictionary:
 			# Validate progress (optional) is numeric — do_build does float(build.progress).
 			if build.has("progress") and not _is_numeric(build.get("progress", null)):
 				return {"valid": false, "reason": "build[%d].progress must be numeric" % j}
+			# reserved (optional) must match the numeric-map shape the sim reads
+			# via build.get("reserved", {}).get(resource, 0) and casts with
+			# `var reserved: Dictionary = build.reserved` (issue #553).
+			var breserved_err := _validate_numeric_dict(build, "reserved")
+			if not breserved_err.is_empty():
+				return {"valid": false, "reason": "build[%d]: %s" % [j, breserved_err]}
 
 	# Validate 'priority_order' is an array (if present)
 	if data.has("priority_order"):
