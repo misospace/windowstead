@@ -330,7 +330,8 @@ func _is_numeric(v: Variant) -> bool:
 ## Validate that data[key] (if present) is a Dictionary whose values are all
 ## numeric. Returns an empty string on success, or the rejection reason —
 ## the same contract as _validate_active_goal/_validate_active_rewards.
-func _validate_numeric_dict(data: Dictionary, key: String) -> String:
+## `require_non_negative` adds the quantity bound for reservation-shaped maps.
+func _validate_numeric_dict(data: Dictionary, key: String, require_non_negative: bool = false) -> String:
 	if not data.has(key):
 		return ""
 	var values = data.get(key, {})
@@ -339,6 +340,8 @@ func _validate_numeric_dict(data: Dictionary, key: String) -> String:
 	for value_key in values:
 		if not _is_numeric(values[value_key]):
 			return "'%s.%s' must be numeric" % [key, value_key]
+		if require_non_negative and float(values[value_key]) < 0.0:
+			return "'%s.%s' must be non-negative" % [key, value_key]
 	return ""
 
 func validate_save_schema(data: Dictionary) -> Dictionary:
@@ -494,6 +497,14 @@ func validate_save_schema(data: Dictionary) -> Dictionary:
 			# Validate progress (optional) is numeric — do_build does float(build.progress).
 			if build.has("progress") and not _is_numeric(build.get("progress", null)):
 				return {"valid": false, "reason": "build[%d].progress must be numeric" % j}
+			# reserved (optional) must match the numeric-map shape the sim reads
+			# via build.get("reserved", {}).get(resource, 0) and casts with
+			# `var reserved: Dictionary = build.reserved` (issue #553).
+			# Quantities must be non-negative like top-level reserved_resources:
+			# _clean_stale_reservations() credits them straight to state.resources.
+			var breserved_err := _validate_numeric_dict(build, "reserved", true)
+			if not breserved_err.is_empty():
+				return {"valid": false, "reason": "build[%d]: %s" % [j, breserved_err]}
 
 	# Validate 'priority_order' is an array (if present)
 	if data.has("priority_order"):
