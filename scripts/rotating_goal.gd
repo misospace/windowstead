@@ -129,17 +129,12 @@ static func rotate_after_completion(active_goal: Dictionary, completed_ids: Arra
 	# Mark current goal as completed
 	complete_goal(active_goal)
 
-	# Collect unique completed IDs (deduplicate while preserving order)
-	var unique_completed := []
-	var seen := {}
-	for cid in completed_ids:
-		if not seen.has(cid):
-			unique_completed.append(cid)
-			seen[cid] = true
-
-	# Always include the just-completed goal's ID to prevent immediate repeat
+	# Select next non-completed goal from catalog. Only membership matters —
+	# duplicates and order in completed_ids cannot change the selection — so
+	# no dedup pass is needed. The just-completed goal's own ID is appended
+	# to prevent an immediate repeat.
 	if active_goal.has("id"):
-		unique_completed.append(active_goal["id"])
+		completed_ids = completed_ids.duplicate()
+		completed_ids.append(active_goal["id"])
 
-	# Select next non-completed goal from catalog
-	return select_next_active_goal(unique_completed)
+	return select_next_active_goal(completed_ids)
