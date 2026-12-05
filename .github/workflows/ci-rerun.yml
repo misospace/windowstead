@@ -1,0 +1,39 @@
+name: CI rerun on capacity cancel
+
+# GitHub has cancelled queued macos-latest jobs during hosted-pool capacity
+# windows without ever acquiring a runner (#562). This helper watches completed
+# Test runs and reruns an attempt only when every non-successful job was such
+# a capacity cancel. It runs the default-branch copy of the decision script
+# and never checks out or executes the triggering PR's code.
+
+on:
+  workflow_run:
+    workflows: ["Test"]
+    types: [completed]
+
+concurrency:
+  group: ci-rerun-${{ github.event.workflow_run.id }}-${{ github.event.workflow_run.run_attempt }}
+  cancel-in-progress: false
+
+jobs:
+  rerun-capacity-cancels:
+    name: Rerun capacity-cancelled Test attempts
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: write
+      pull-requests: read
+      checks: read
+    if: >-
+      github.event.workflow_run.conclusion == 'failure' ||
+      github.event.workflow_run.conclusion == 'cancelled'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Rerun capacity-cancelled attempts
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          node .github/scripts/ci-rerun-action.mjs --apply
