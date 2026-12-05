@@ -44,8 +44,9 @@ extends "res://tests/test_case.gd"
 #     every persisted id, keeping the build index and counter collision-free
 #
 # Issue #553 extends the schema gate to per-build reserved maps: a
-# non-dictionary reserved or a non-numeric quantity is rejected at the shared
-# gate, while a missing key (older saves) and valid reservation maps load.
+# non-dictionary reserved, a non-numeric quantity, or a negative quantity is
+# rejected at the shared gate, while a missing key (older saves) and valid
+# reservation maps load.
 #
 # 18. a present-but-malformed reserved map is rejected at the schema gate and
 #     by the shared load path; missing/valid reserved maps are accepted
@@ -465,7 +466,9 @@ func flow_malformed_delivered_progress_rejected() -> void:
 # The schema type-checks reserved when present, so a wrong-typed map is refused
 # at the gate instead of raising on build.get("reserved", {}).get(...) or the
 # `var reserved: Dictionary = build.reserved` cast in _clean_stale_reservations
-# (issue #553). Older saves carry no reserved key, so a missing map stays valid.
+# (issue #553). Quantities are bounded non-negative like top-level
+# reserved_resources, because that same cleanup credits them to state.resources.
+# Older saves carry no reserved key, so a missing map stays valid.
 func flow_malformed_reserved_rejected() -> void:
 	print("\n--- malformed reserved rejected (issue #553) ---")
 	var missing_reserved := _base_save()
@@ -507,6 +510,26 @@ func flow_malformed_reserved_rejected() -> void:
 	assert_true(String(schema.get("reason", "")).contains("wood"),
 		"non-numeric reserved.wood: the reason names the resource", str(schema.get("reason", "")))
 
+	# A negative quantity would be credited to state.resources by
+	# _clean_stale_reservations(), so it is refused like reserved_resources.
+	var negative_value := _base_save()
+	var n := _build(1)
+	n["reserved"] = {"wood": -2, "stone": 0}
+	negative_value["builds"] = [n]
+	schema = _gs.validate_save_schema(negative_value)
+	assert_false(schema.valid, "negative reserved.wood: schema rejects the save")
+	assert_eq(String(schema.get("reason", "")), "build[0]: 'reserved.wood' must be non-negative",
+		"negative reserved.wood: the rejection reason is stable")
+
+	var negative_float := _base_save()
+	var nf := _build(1)
+	nf["reserved"] = {"stone": -0.5}
+	negative_float["builds"] = [nf]
+	schema = _gs.validate_save_schema(negative_float)
+	assert_false(schema.valid, "negative reserved.stone float: schema rejects the save")
+	assert_true(String(schema.get("reason", "")).contains("non-negative"),
+		"negative reserved.stone float: the reason names the bound", str(schema.get("reason", "")))
+
 	# Through the full load path: the running colony must survive a malformed
 	# map, and a valid map must load unchanged.
 	var running_tick := int(_main_scene.state.get("tick", -1))
@@ -517,6 +540,14 @@ func flow_malformed_reserved_rejected() -> void:
 	assert_false(_main_scene.load_saved_game(), "numeric reserved: load rejected")
 	assert_eq(int(_main_scene.state.get("tick", -1)), running_tick,
 		"numeric reserved: the running colony is left alone")
+
+	var negative_saved := _delivered_repro_save("hut")
+	negative_saved["tick"] = 99
+	(negative_saved["builds"][0] as Dictionary)["reserved"] = {"wood": -3}
+	_write_save_file(negative_saved)
+	assert_false(_main_scene.load_saved_game(), "negative reserved: load rejected")
+	assert_eq(int(_main_scene.state.get("tick", -1)), running_tick,
+		"negative reserved: the running colony is left alone")
 
 	var preserved := _delivered_repro_save("hut")
 	(preserved["builds"][0] as Dictionary)["reserved"] = {"wood": 1}
