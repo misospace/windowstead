@@ -107,6 +107,10 @@ if [ -f "$GH_STUB_DIR/$key.json" ]; then
   cat "$GH_STUB_DIR/$key.json"
   exit 0
 fi
+if [ -f "$GH_STUB_DIR/$key.err" ]; then
+  head -n1 "$GH_STUB_DIR/$key.err" >&2
+  exit 1
+fi
 if [ -f "$GH_STUB_DIR/$key.http" ]; then
   code="$(head -n1 "$GH_STUB_DIR/$key.http" | awk '{print $2}')"
   echo "gh: simulated failure (HTTP $code)" >&2
@@ -284,7 +288,31 @@ write_event "$WORK/event.fallback-rerun" 777 1 pull_request cancelled
 APPLY=1 run_case "refused failed-jobs rerun falls back to a full rerun" 0 "falling back to a full rerun"
 expect_call_line "fallback rerun" "POST repos/octo/demo/actions/runs/777/rerun"
 
-# case 10: a stale event for an older attempt never reruns the newest attempt
+# case 10: a refusal whose error text carries no HTTP status still falls back
+scenario fallback-statusless
+stub_pulls_open
+stub_run_attempt 778 1
+stub_jobs 778 1 "{\"total_count\":1,\"jobs\":[$(job 101 "macOS validation" cancelled)]}"
+stub_annotations 101 "$(capacity_annotations)"
+printf 'gh: the request could not be completed for reasons beyond a status line\n' \
+  > "$STUB_DIR/$CASE/$(key_of "repos/octo/demo/actions/runs/778/rerun-failed-jobs").err"
+stub_rerun_ok "repos/octo/demo/actions/runs/778/rerun"
+write_event "$WORK/event.fallback-statusless" 778 1 pull_request failure
+APPLY=1 run_case "a status-less refusal still falls back to a full rerun" 0 "falling back to a full rerun"
+expect_call_line "status-less fallback" "POST repos/octo/demo/actions/runs/778/rerun"
+
+# case 11: a failed full-rerun fallback fails closed with exit 1
+scenario fallback-fails
+stub_pulls_open
+stub_run_attempt 779 1
+stub_jobs 779 1 "{\"total_count\":1,\"jobs\":[$(job 101 "macOS validation" cancelled)]}"
+stub_annotations 101 "$(capacity_annotations)"
+printf 'HTTP 422\n' > "$STUB_DIR/$CASE/$(key_of "repos/octo/demo/actions/runs/779/rerun-failed-jobs").http"
+printf 'HTTP 500\n' > "$STUB_DIR/$CASE/$(key_of "repos/octo/demo/actions/runs/779/rerun").http"
+write_event "$WORK/event.fallback-fails" 779 1 pull_request failure
+APPLY=1 run_case "a failed full-rerun fallback fails closed" 1 "rerun failed"
+
+# case 12: a stale event for an older attempt never reruns the newest attempt
 scenario stale-attempt
 stub_pulls_open
 stub_run_attempt 555 2
@@ -294,7 +322,7 @@ write_event "$WORK/event.stale-attempt" 555 1 pull_request failure
 APPLY=1 run_case "a late event for an old attempt does not rerun the current attempt" 0 "decision=skip reason=stale-attempt"
 expect_no_call "stale attempt" "POST"
 
-# case 11: attempt 2 reruns too (the cap is three total attempts)
+# case 13: attempt 2 reruns too (the cap is three total attempts)
 scenario attempt-two-rerun
 stub_pulls_open
 stub_run_attempt 888 2
@@ -305,14 +333,14 @@ write_event "$WORK/event.attempt-two-rerun" 888 2 pull_request failure
 APPLY=1 run_case "capacity-only cancel on attempt 2 reruns" 0 "decision=rerun"
 expect_call_line "attempt 2 rerun" "POST repos/octo/demo/actions/runs/888/rerun-failed-jobs"
 
-# case 12: a failed lookup fails closed with exit 1 and no rerun
+# case 14: a failed lookup fails closed with exit 1 and no rerun
 scenario api-error
 stub_pulls_open
 write_event "$WORK/event.api-error" 999 1 pull_request failure
 APPLY=1 run_case "a failed GET fails closed" 1 "actions/runs/999/attempts/1/jobs?per_page=100&page=1 failed"
 expect_no_call "api error" "POST"
 
-# case 13: without --apply the script decides but never posts
+# case 15: without --apply the script decides but never posts
 CASE=capacity-rerun
 rm -f "$WORK/calls.capacity-rerun"
 APPLY="" run_case "dry run reports the rerun without posting" 0 "decision=rerun"

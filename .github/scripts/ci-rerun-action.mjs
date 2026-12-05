@@ -35,16 +35,14 @@ function ghApi(method, path) {
   if (method !== "GET") args.push("-X", method);
   args.push(path);
   const result = spawnSync("gh", args, { encoding: "utf8", maxBuffer: 16 * 1024 * 1024 });
-  const statusMatch = `${result.stdout ?? ""}${result.stderr ?? ""}`.match(/HTTP (\d{3})/);
-  const status = statusMatch ? Number(statusMatch[1]) : null;
   if (result.error || result.status !== 0) {
-    return { ok: false, status, message: (result.stderr || String(result.error)).trim() };
+    return { ok: false, message: (result.stderr || String(result.error)).trim() };
   }
   if (!(result.stdout ?? "").trim()) return { ok: true, body: null };
   try {
     return { ok: true, body: JSON.parse(result.stdout) };
   } catch {
-    return { ok: false, status, message: `gh api ${path} returned non-JSON output` };
+    return { ok: false, message: `gh api ${path} returned non-JSON output` };
   }
 }
 
@@ -131,11 +129,12 @@ if (!applyMode) {
   process.exit(0);
 }
 
-let res = ghApi("POST", `repos/${repo}/actions/runs/${runId}/rerun-failed-jobs`);
-if (!res.ok && (res.status === 409 || res.status === 422)) {
-  // The failed-jobs endpoint can refuse a run whose only bad jobs were
-  // cancelled; under this gate a full rerun is the same recovery.
-  console.log(`rerun-failed-jobs refused (HTTP ${res.status}); falling back to a full rerun`);
+const targeted = ghApi("POST", `repos/${repo}/actions/runs/${runId}/rerun-failed-jobs`);
+let res = targeted;
+if (!targeted.ok) {
+  // The gate already proved this attempt is a pure capacity cancel, so a full rerun is an
+  // equivalent recovery for any failed-jobs refusal; never trust gh's error text to carry a status.
+  console.log(`rerun-failed-jobs refused (${targeted.message}); falling back to a full rerun`);
   res = ghApi("POST", `repos/${repo}/actions/runs/${runId}/rerun`);
 }
 if (!res.ok) fail(`rerun failed: ${res.message}`);
