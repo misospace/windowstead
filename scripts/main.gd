@@ -93,8 +93,6 @@ var priority_order: Array[String]:
 var tick: int:
 	get:
 		return sim.tick()
-	set(value):
-		sim.state["tick"] = value
 var colony_stance: String:
 	get:
 		return sim.colony_stance()
@@ -104,8 +102,6 @@ var active_goal: Dictionary:
 	get:
 		var goal: Dictionary = sim.state.get("active_goal", {})
 		return goal
-	set(value):
-		sim.state["active_goal"] = value
 
 var tile_views: Array[Dictionary] = []
 var settings: Dictionary = {}
@@ -2214,11 +2210,10 @@ func _drawer_log_signature(events: Array) -> String:
 ## 'tick' and a 'text' key (matching what colony_sim.gd push_event writes and
 ## what validate_save_schema now enforces at load). Used by the renderers to
 ## skip malformed entries rather than crash on int(entry.tick).
+## Numeric is ColonySim.is_numeric — the same single definition the schema
+## gate uses, so the renderer and the validator cannot disagree.
 func _is_valid_event_entry(entry) -> bool:
-	return entry is Dictionary and "tick" in entry and _is_event_tick_numeric(entry.tick)
-
-func _is_event_tick_numeric(tick) -> bool:
-	return typeof(tick) == TYPE_INT or typeof(tick) == TYPE_FLOAT
+	return entry is Dictionary and "tick" in entry and ColonySim.is_numeric(entry.tick)
 
 
 func push_event(text: String) -> bool:
