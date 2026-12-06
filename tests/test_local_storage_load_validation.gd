@@ -13,6 +13,9 @@ extends "res://tests/test_case.gd"
 #   - schema-invalid localStorage save returns {} (fresh start)
 #   - v1 localStorage save is migrated to v2 with spawn_tick backfilled
 #   - valid v2 localStorage save is returned as-is
+#
+# Issue #557: a non-Dictionary value from the _local_storage_reader hook must
+# degrade like an empty read — fresh start on load, "" on backup, no undo.
 # =============================================================================
 
 const GameState := preload("res://scripts/game_state.gd")
@@ -34,6 +37,9 @@ func run_tests() -> void:
 	flow_missing_harvested_backfilled_desktop()
 	flow_non_dictionary_task_target_rejected()
 	flow_dictionary_task_target_still_accepted()
+	flow_non_dictionary_read_loads_as_fresh_start()
+	flow_non_dictionary_live_read_backup_returns_empty()
+	flow_non_dictionary_undo_read_reports_no_undo()
 	teardown()
 
 func setup() -> void:
@@ -269,6 +275,42 @@ func flow_dictionary_task_target_still_accepted() -> void:
 	var loaded: Dictionary = _gs.load_game()
 	assert_true(not loaded.is_empty(), "schema accepts a dictionary task.target")
 	assert_eq(int(loaded.get("save_version", -1)), 2, "dictionary-target save survives the load path")
+
+# 11) Issue #557: a non-Dictionary value from the read hook must not crash the
+#     web load path; it degrades to a fresh start like an empty read.
+func flow_non_dictionary_read_loads_as_fresh_start() -> void:
+	_gs.use_local_storage = true
+	var prior_reader: Callable = _gs._local_storage_reader
+	for garbage in ["garbage", 42, [1, 2], 3.5, null]:
+		# Lambda built per iteration so it captures this iteration's payload.
+		_gs._local_storage_reader = func(_key: String) -> Variant: return garbage
+		assert_eq(_gs.load_game(), {}, "non-Dictionary read %s loads as fresh start" % str(garbage))
+	_gs._local_storage_reader = prior_reader
+
+# 12) Issue #557: backup_save() on the web branch treats a non-Dictionary live
+#     read as "no live save": returns "" without attempting any storage write.
+func flow_non_dictionary_live_read_backup_returns_empty() -> void:
+	_gs.use_local_storage = true
+	var prior_reader: Callable = _gs._local_storage_reader
+	var prior_writer: Callable = _gs._local_storage_writer
+	var writes := []
+	_gs._local_storage_writer = func(key: String, _payload: String) -> bool:
+		writes.append(key)
+		return true
+	_gs._local_storage_reader = func(_key: String) -> Variant: return "garbage"
+	assert_eq(_gs.backup_save(), "", "web backup_save with a non-Dictionary live read returns empty")
+	assert_true(writes.is_empty(), "non-Dictionary live read attempts no storage writes")
+	_gs._local_storage_reader = prior_reader
+	_gs._local_storage_writer = prior_writer
+
+# 13) Issue #557: has_restore_undo() on the web branch reports no undo when the
+#     undo-key read returns a non-Dictionary value.
+func flow_non_dictionary_undo_read_reports_no_undo() -> void:
+	_gs.use_local_storage = true
+	var prior_reader: Callable = _gs._local_storage_reader
+	_gs._local_storage_reader = func(_key: String) -> Variant: return 7
+	assert_false(_gs.has_restore_undo(), "web has_restore_undo with a non-Dictionary read reports no undo")
+	_gs._local_storage_reader = prior_reader
 
 # Helper: remove a temporary save file written by the desktop-branch tests.
 func _remove_save_file(path: String) -> void:

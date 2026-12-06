@@ -42,6 +42,14 @@ extends "res://tests/test_case.gd"
 # 16. backfill zeroes nonnumeric values inside a delivered dictionary
 # 17. backfill replaces missing or nonnumeric build ids with fresh ids above
 #     every persisted id, keeping the build index and counter collision-free
+#
+# Issue #553 extends the schema gate to per-build reserved maps: a
+# non-dictionary reserved, a non-numeric quantity, or a negative quantity is
+# rejected at the shared gate, while a missing key (older saves) and valid
+# reservation maps load.
+#
+# 18. a present-but-malformed reserved map is rejected at the schema gate and
+#     by the shared load path; missing/valid reserved maps are accepted
 # =============================================================================
 
 const GameState := preload("res://scripts/game_state.gd")
@@ -72,6 +80,7 @@ func run_tests() -> void:
 	flow_repro_build_missing_delivered_loads_and_ticks()
 	flow_unknown_build_kind_rejected()
 	flow_malformed_delivered_progress_rejected()
+	flow_malformed_reserved_rejected()
 	flow_backfill_replaces_malformed_build_keys()
 	flow_backfill_drops_unreadable_build_entries()
 	flow_backfill_zeroes_nonnumeric_delivered_values()
@@ -452,6 +461,101 @@ func flow_malformed_delivered_progress_rejected() -> void:
 	assert_false(_main_scene.load_saved_game(), "numeric delivered: load rejected")
 	assert_eq(int(_main_scene.state.get("tick", -1)), running_tick,
 		"numeric delivered: the running colony is left alone")
+
+
+# The schema type-checks reserved when present, so a wrong-typed map is refused
+# at the gate instead of raising on build.get("reserved", {}).get(...) or the
+# `var reserved: Dictionary = build.reserved` cast in _clean_stale_reservations
+# (issue #553). Quantities are bounded non-negative like top-level
+# reserved_resources, because that same cleanup credits them to state.resources.
+# Older saves carry no reserved key, so a missing map stays valid.
+func flow_malformed_reserved_rejected() -> void:
+	print("\n--- malformed reserved rejected (issue #553) ---")
+	var missing_reserved := _base_save()
+	missing_reserved["builds"] = [_build(1)]
+	var schema: Dictionary = _gs.validate_save_schema(missing_reserved)
+	assert_true(schema.valid, "missing reserved: schema accepts the save", str(schema.get("reason", "")))
+
+	var valid_map := _base_save()
+	var ok := _build(1)
+	ok["reserved"] = {"wood": 2, "stone": 0}
+	valid_map["builds"] = [ok]
+	schema = _gs.validate_save_schema(valid_map)
+	assert_true(schema.valid, "numeric reserved map: schema accepts the save", str(schema.get("reason", "")))
+
+	var numeric_reserved := _base_save()
+	var a := _build(1)
+	a["reserved"] = 5
+	numeric_reserved["builds"] = [a]
+	schema = _gs.validate_save_schema(numeric_reserved)
+	assert_false(schema.valid, "numeric reserved: schema rejects the save")
+	assert_true(String(schema.get("reason", "")).contains("reserved"),
+		"numeric reserved: the reason names the key", str(schema.get("reason", "")))
+
+	var string_reserved := _base_save()
+	var s := _build(1)
+	s["reserved"] = "wood:2"
+	string_reserved["builds"] = [s]
+	schema = _gs.validate_save_schema(string_reserved)
+	assert_false(schema.valid, "string reserved: schema rejects the save")
+	assert_true(String(schema.get("reason", "")).contains("reserved"),
+		"string reserved: the reason names the key", str(schema.get("reason", "")))
+
+	var nonnumeric_value := _base_save()
+	var b := _build(1)
+	b["reserved"] = {"wood": "many", "stone": 0}
+	nonnumeric_value["builds"] = [b]
+	schema = _gs.validate_save_schema(nonnumeric_value)
+	assert_false(schema.valid, "non-numeric reserved.wood: schema rejects the save")
+	assert_true(String(schema.get("reason", "")).contains("wood"),
+		"non-numeric reserved.wood: the reason names the resource", str(schema.get("reason", "")))
+
+	# A negative quantity would be credited to state.resources by
+	# _clean_stale_reservations(), so it is refused like reserved_resources.
+	var negative_value := _base_save()
+	var n := _build(1)
+	n["reserved"] = {"wood": -2, "stone": 0}
+	negative_value["builds"] = [n]
+	schema = _gs.validate_save_schema(negative_value)
+	assert_false(schema.valid, "negative reserved.wood: schema rejects the save")
+	assert_eq(String(schema.get("reason", "")), "build[0]: 'reserved.wood' must be non-negative",
+		"negative reserved.wood: the rejection reason is stable")
+
+	var negative_float := _base_save()
+	var nf := _build(1)
+	nf["reserved"] = {"stone": -0.5}
+	negative_float["builds"] = [nf]
+	schema = _gs.validate_save_schema(negative_float)
+	assert_false(schema.valid, "negative reserved.stone float: schema rejects the save")
+	assert_true(String(schema.get("reason", "")).contains("non-negative"),
+		"negative reserved.stone float: the reason names the bound", str(schema.get("reason", "")))
+
+	# Through the full load path: the running colony must survive a malformed
+	# map, and a valid map must load unchanged.
+	var running_tick := int(_main_scene.state.get("tick", -1))
+	var broken := _delivered_repro_save("hut")
+	broken["tick"] = 99
+	(broken["builds"][0] as Dictionary)["reserved"] = 5
+	_write_save_file(broken)
+	assert_false(_main_scene.load_saved_game(), "numeric reserved: load rejected")
+	assert_eq(int(_main_scene.state.get("tick", -1)), running_tick,
+		"numeric reserved: the running colony is left alone")
+
+	var negative_saved := _delivered_repro_save("hut")
+	negative_saved["tick"] = 99
+	(negative_saved["builds"][0] as Dictionary)["reserved"] = {"wood": -3}
+	_write_save_file(negative_saved)
+	assert_false(_main_scene.load_saved_game(), "negative reserved: load rejected")
+	assert_eq(int(_main_scene.state.get("tick", -1)), running_tick,
+		"negative reserved: the running colony is left alone")
+
+	var preserved := _delivered_repro_save("hut")
+	(preserved["builds"][0] as Dictionary)["reserved"] = {"wood": 1}
+	_write_save_file(preserved)
+	assert_true(_main_scene.load_saved_game(), "valid reserved map: load accepted")
+	var loaded_build: Dictionary = (_main_scene.state.get("builds", []) as Array)[0]
+	assert_eq(loaded_build.get("reserved", null), {"wood": 1.0},
+		"valid reserved map: the map survives the load untouched (JSON floats)")
 
 
 # ensure_defaults() also runs on directly assigned state that never passed the
