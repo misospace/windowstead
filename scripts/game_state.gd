@@ -285,7 +285,8 @@ func load_game(path: String = "") -> Dictionary:
 	# of loaded raw.
 	var target_path := path if not path.is_empty() else SAVE_PATH
 	if use_local_storage:
-		var stored: Dictionary = _local_storage_reader.call(local_storage_key_for_path(path))
+		# A non-Dictionary hook read degrades to a fresh start through the shared pipeline (#557).
+		var stored: Variant = _local_storage_reader.call(local_storage_key_for_path(path))
 		return _validate_and_apply_save(stored)
 	var parsed: Variant = _read_json_file(target_path)
 	if not parsed is Dictionary:
@@ -969,8 +970,9 @@ func backup_save() -> String:
 	return backup_path if ok else ""
 
 func _backup_save_local_storage() -> String:
-	var current: Dictionary = _local_storage_reader.call(SAVE_KEY)
-	if current.is_empty():
+	# Same guard as undo_restore_backup(): a non-Dictionary hook read counts as "no live save" (#557).
+	var current: Variant = _local_storage_reader.call(SAVE_KEY)
+	if not current is Dictionary or (current as Dictionary).is_empty():
 		return ""
 	var backups := _load_web_backups()
 	var backup_key := _backup_filename()
@@ -1175,7 +1177,9 @@ func _snapshot_live_save() -> Dictionary:
 func has_restore_undo() -> bool:
 	"""Whether an undo snapshot is available in the undo slot."""
 	if use_local_storage:
-		return not _local_storage_reader.call(UNDO_SAVE_KEY).is_empty()
+		# Same guard as undo_restore_backup(): a non-Dictionary hook read reports "no undo" (#557).
+		var payload: Variant = _local_storage_reader.call(UNDO_SAVE_KEY)
+		return payload is Dictionary and not (payload as Dictionary).is_empty()
 	return FileAccess.file_exists(UNDO_SAVE_PATH)
 
 ## Copies the pre-restore snapshot back over the live save, undoing the
