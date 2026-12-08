@@ -176,6 +176,28 @@ func run_tests() -> void:
 	assert_eq(settings_writes["count"], 1, "focus: settle costs one write")
 	assert_eq(main.settings.get("focus_mode"), false, "focus: final toggle state persisted")
 
+	# ── tick-speed slider drag coalesces writes (#556) ──
+	var tick_label := Label.new()
+	main.tick_speed_value = tick_label
+	var tick_timer := Timer.new()
+	main.tick_timer = tick_timer
+	tick_slider.min_value = 0
+	tick_slider.max_value = float(main.TICK_SPEEDS.size() - 1)
+	tick_slider.step = 1.0
+	tick_slider.value_changed.connect(main._on_tick_speed_changed)
+	settings_writes["count"] = 0
+	for tier in range(main.TICK_SPEEDS.size()):
+		tick_slider.value = float(tier)
+		tick_slider.emit_signal("value_changed", float(tier))
+	assert_eq(settings_writes["count"], 0, "tick drag: no settings write during the drag")
+	assert_true(main._settings_save_pending, "tick drag: write queued, not written")
+	assert_eq(main.settings.get("tick_speed"), 2, "tick drag: in-memory tick_speed stays current")
+	assert_eq(main.tick_speed_value.text, "Fast", "tick drag: label updates synchronously")
+	assert_eq(main.tick_timer.wait_time, main.tick_seconds_for_setting(), "tick drag: tick timer wait_time updates synchronously")
+	assert_true(main.flush_settings_save(), "tick drag: flush reports success")
+	assert_eq(settings_writes["count"], 1, "tick drag: whole drag costs one write")
+	assert_false(main._settings_save_pending, "tick drag: queue drained")
+
 	# Quit paths flush the pending write (issue #544 acceptance): dragging
 	# then immediately exiting must still reach the settings file.
 	# persist(true) inside exit_game skips the write for the empty test state.
@@ -349,6 +371,8 @@ func run_tests() -> void:
 	main_scene.free()
 	dock_option.free()
 	tick_slider.free()
+	tick_label.free()
+	tick_timer.free()
 	autoload_gs.use_local_storage = prior_use_local_storage
 	autoload_gs._local_storage_writer = prior_writer
 	autoload_gs._local_storage_reader = prior_reader

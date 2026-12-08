@@ -1108,7 +1108,7 @@ func _on_tick_speed_changed(value: float) -> void:
 	update_tick_speed_label()
 	if tick_timer:
 		tick_timer.wait_time = tick_seconds_for_setting()
-	save_settings()
+	request_settings_save()
 
 func _unhandled_input(event: InputEvent) -> void:
 	# A pending restore confirmation owns Escape (issue #521 review round 2):
