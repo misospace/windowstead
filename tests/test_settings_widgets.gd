@@ -198,6 +198,19 @@ func run_tests() -> void:
 	assert_eq(settings_writes["count"], 1, "tick drag: whole drag costs one write")
 	assert_false(main._settings_save_pending, "tick drag: queue drained")
 
+	# The desktop branch of GameState.save_settings() (#556 review): with the
+	# localStorage hooks out of play the same coalesced write must reach the
+	# real user:// file. The suite's capture_user_data() restores it.
+	autoload_gs.use_local_storage = false
+	settings_writes["count"] = 0
+	tick_slider.value = 0.0
+	tick_slider.emit_signal("value_changed", 0.0)
+	assert_true(main.flush_settings_save(), "desktop: flush reports success on the file branch")
+	assert_eq(settings_writes["count"], 0, "desktop: write bypassed the localStorage hook")
+	var desktop_settings: Dictionary = autoload_gs.load_settings()
+	assert_eq(desktop_settings.get("tick_speed"), 0, "desktop: tick_speed lands in the user:// settings file")
+	autoload_gs.use_local_storage = true
+
 	# Quit paths flush the pending write (issue #544 acceptance): dragging
 	# then immediately exiting must still reach the settings file.
 	# persist(true) inside exit_game skips the write for the empty test state.
@@ -288,6 +301,21 @@ func run_tests() -> void:
 	assert_eq(settings_writes["count"], 1, "settle: the fired in-tree timer writes exactly once")
 	assert_false(main_scene._settings_save_pending, "settle: timer fire drains the queue")
 	assert_true(live_timer.is_stopped(), "settle: one-shot timer does not re-arm")
+
+	# The same settle observed through the tick-speed handler (#556 review):
+	# dragging the scene's own tick slider arms the in-tree debounce timer,
+	# and its real fire costs one write for the whole drag.
+	var live_tick_slider: HSlider = main_scene.tick_speed_slider
+	settings_writes["count"] = 0
+	for tier in range(main_scene.TICK_SPEEDS.size()):
+		live_tick_slider.value = float(tier)
+		live_tick_slider.emit_signal("value_changed", float(tier))
+	assert_eq(settings_writes["count"], 0, "tick settle: no write during the drag")
+	assert_false(live_timer.is_stopped(), "tick settle: the drag arms the debounce timer")
+	await create_timer(main_scene.SETTINGS_SAVE_DEBOUNCE_SECONDS + 0.2).timeout
+	assert_eq(settings_writes["count"], 1, "tick settle: the fired timer writes the drag once")
+	assert_false(main_scene._settings_save_pending, "tick settle: timer fire drains the queue")
+	assert_eq(main_scene.settings.get("tick_speed"), main_scene.TICK_SPEEDS.size() - 1, "tick settle: final tier persisted")
 
 	# Bounded retry on the same in-tree Main: a failed settle re-arms the
 	# timer on the slower retry interval until the budget is spent, then goes
