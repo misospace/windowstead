@@ -176,6 +176,41 @@ func run_tests() -> void:
 	assert_eq(settings_writes["count"], 1, "focus: settle costs one write")
 	assert_eq(main.settings.get("focus_mode"), false, "focus: final toggle state persisted")
 
+	# ── tick-speed slider drag coalesces writes (#556) ──
+	var tick_label := Label.new()
+	main.tick_speed_value = tick_label
+	var tick_timer := Timer.new()
+	main.tick_timer = tick_timer
+	tick_slider.min_value = 0
+	tick_slider.max_value = float(main.TICK_SPEEDS.size() - 1)
+	tick_slider.step = 1.0
+	tick_slider.value_changed.connect(main._on_tick_speed_changed)
+	settings_writes["count"] = 0
+	for tier in range(main.TICK_SPEEDS.size()):
+		tick_slider.value = float(tier)
+		tick_slider.emit_signal("value_changed", float(tier))
+	assert_eq(settings_writes["count"], 0, "tick drag: no settings write during the drag")
+	assert_true(main._settings_save_pending, "tick drag: write queued, not written")
+	assert_eq(main.settings.get("tick_speed"), 2, "tick drag: in-memory tick_speed stays current")
+	assert_eq(main.tick_speed_value.text, "Fast", "tick drag: label updates synchronously")
+	assert_eq(main.tick_timer.wait_time, main.tick_seconds_for_setting(), "tick drag: tick timer wait_time updates synchronously")
+	assert_true(main.flush_settings_save(), "tick drag: flush reports success")
+	assert_eq(settings_writes["count"], 1, "tick drag: whole drag costs one write")
+	assert_false(main._settings_save_pending, "tick drag: queue drained")
+
+	# The desktop branch of GameState.save_settings() (#556 review): with the
+	# localStorage hooks out of play the same coalesced write must reach the
+	# real user:// file. The suite's capture_user_data() restores it.
+	autoload_gs.use_local_storage = false
+	settings_writes["count"] = 0
+	tick_slider.value = 0.0
+	tick_slider.emit_signal("value_changed", 0.0)
+	assert_true(main.flush_settings_save(), "desktop: flush reports success on the file branch")
+	assert_eq(settings_writes["count"], 0, "desktop: write bypassed the localStorage hook")
+	var desktop_settings: Dictionary = autoload_gs.load_settings()
+	assert_eq(desktop_settings.get("tick_speed"), 0, "desktop: tick_speed lands in the user:// settings file")
+	autoload_gs.use_local_storage = true
+
 	# Quit paths flush the pending write (issue #544 acceptance): dragging
 	# then immediately exiting must still reach the settings file.
 	# persist(true) inside exit_game skips the write for the empty test state.
@@ -267,6 +302,21 @@ func run_tests() -> void:
 	assert_false(main_scene._settings_save_pending, "settle: timer fire drains the queue")
 	assert_true(live_timer.is_stopped(), "settle: one-shot timer does not re-arm")
 
+	# The same settle observed through the tick-speed handler (#556 review):
+	# dragging the scene's own tick slider arms the in-tree debounce timer,
+	# and its real fire costs one write for the whole drag.
+	var live_tick_slider: HSlider = main_scene.tick_speed_slider
+	settings_writes["count"] = 0
+	for tier in range(main_scene.TICK_SPEEDS.size()):
+		live_tick_slider.value = float(tier)
+		live_tick_slider.emit_signal("value_changed", float(tier))
+	assert_eq(settings_writes["count"], 0, "tick settle: no write during the drag")
+	assert_false(live_timer.is_stopped(), "tick settle: the drag arms the debounce timer")
+	await create_timer(main_scene.SETTINGS_SAVE_DEBOUNCE_SECONDS + 0.2).timeout
+	assert_eq(settings_writes["count"], 1, "tick settle: the fired timer writes the drag once")
+	assert_false(main_scene._settings_save_pending, "tick settle: timer fire drains the queue")
+	assert_eq(main_scene.settings.get("tick_speed"), main_scene.TICK_SPEEDS.size() - 1, "tick settle: final tier persisted")
+
 	# Bounded retry on the same in-tree Main: a failed settle re-arms the
 	# timer on the slower retry interval until the budget is spent, then goes
 	# quiet with the value still queued. Driven through the production timeout
@@ -349,6 +399,8 @@ func run_tests() -> void:
 	main_scene.free()
 	dock_option.free()
 	tick_slider.free()
+	tick_label.free()
+	tick_timer.free()
 	autoload_gs.use_local_storage = prior_use_local_storage
 	autoload_gs._local_storage_writer = prior_writer
 	autoload_gs._local_storage_reader = prior_reader
