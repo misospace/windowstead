@@ -222,6 +222,14 @@ static func local_storage_key_for_path(path: String) -> String:
 		return SAVE_KEY
 	return PATH_SAVE_PREFIX + path
 
+## Reads one localStorage payload through the swappable reader hook. The
+## production reader always parses to a Dictionary, but tests inject stubs,
+## so a non-Dictionary read degrades to {} — the "no payload" reading every
+## caller applies (#557) — instead of raising on a typed assignment.
+func _read_storage_payload(key: String) -> Dictionary:
+	var payload: Variant = _local_storage_reader.call(key)
+	return payload if payload is Dictionary else {}
+
 func _local_storage_write(key: String, payload: String) -> bool:
 	var result = JavaScriptBridge.eval(build_local_storage_write_eval(key, payload), true)
 	return local_storage_write_succeeded(result)
@@ -580,16 +588,9 @@ func validate_save_schema(data: Dictionary) -> Dictionary:
 	# non-negative numeric reservations. A non-Dictionary value (e.g. a String
 	# from a hand-edited save) would otherwise crash ColonySim.get_reserved()
 	# on the first sim tick.
-	if data.has("reserved_resources"):
-		var reservations = data["reserved_resources"]
-		if typeof(reservations) != TYPE_DICTIONARY:
-			return {"valid": false, "reason": "'reserved_resources' must be a dictionary"}
-		for rkey in reservations.keys():
-			var rval = reservations[rkey]
-			if not _is_numeric(rval):
-				return {"valid": false, "reason": "reserved_resources['%s'] must be numeric" % String(rkey)}
-			if float(rval) < 0.0:
-				return {"valid": false, "reason": "reserved_resources['%s'] must be non-negative" % String(rkey)}
+	var reservations_err := _validate_numeric_dict(data, "reserved_resources", true)
+	if not reservations_err.is_empty():
+		return {"valid": false, "reason": reservations_err}
 
 	# Validate 'next_build_id' (if present) — must be a non-negative number.
 	# Storing a String or negative value here would let build IDs collide
@@ -981,9 +982,8 @@ func backup_save() -> String:
 	return backup_path if ok else ""
 
 func _backup_save_local_storage() -> String:
-	# Same guard as undo_restore_backup(): a non-Dictionary hook read counts as "no live save" (#557).
-	var current: Variant = _local_storage_reader.call(SAVE_KEY)
-	if not current is Dictionary or (current as Dictionary).is_empty():
+	var current := _read_storage_payload(SAVE_KEY)
+	if current.is_empty():
 		return ""
 	var backups := _load_web_backups()
 	var backup_key := _backup_filename()
@@ -1008,8 +1008,7 @@ func _backup_save_local_storage() -> String:
 	return backup_key
 
 func _load_web_backups() -> Dictionary:
-	var stored: Variant = _local_storage_reader.call(BACKUP_STORAGE_KEY)
-	return stored if stored is Dictionary else {}
+	return _read_storage_payload(BACKUP_STORAGE_KEY)
 
 func _store_web_backups(backups: Dictionary) -> bool:
 	return bool(_local_storage_writer.call(BACKUP_STORAGE_KEY, JSON.stringify(backups)))
@@ -1172,12 +1171,8 @@ func snapshot_for_restore() -> String:
 ## undo slot path/key when the capture succeeded, else ""}.
 func _snapshot_live_save() -> Dictionary:
 	if use_local_storage:
-		# Same guard as undo_restore_backup(): a reader hook that returns a
-		# non-Dictionary (the production _local_storage_read always parses to
-		# Dictionary, but the hook is swappable) must report "no snapshot",
-		# not raise on the typed assignment.
-		var stored: Variant = _local_storage_reader.call(SAVE_KEY)
-		if not stored is Dictionary or (stored as Dictionary).is_empty():
+		var stored := _read_storage_payload(SAVE_KEY)
+		if stored.is_empty():
 			return {"found": false, "snapshot": ""}
 		var ok := bool(_local_storage_writer.call(UNDO_SAVE_KEY, JSON.stringify(stored)))
 		return {"found": true, "snapshot": UNDO_SAVE_KEY if ok else ""}
@@ -1188,9 +1183,7 @@ func _snapshot_live_save() -> Dictionary:
 func has_restore_undo() -> bool:
 	"""Whether an undo snapshot is available in the undo slot."""
 	if use_local_storage:
-		# Same guard as undo_restore_backup(): a non-Dictionary hook read reports "no undo" (#557).
-		var payload: Variant = _local_storage_reader.call(UNDO_SAVE_KEY)
-		return payload is Dictionary and not (payload as Dictionary).is_empty()
+		return not _read_storage_payload(UNDO_SAVE_KEY).is_empty()
 	return FileAccess.file_exists(UNDO_SAVE_PATH)
 
 ## Copies the pre-restore snapshot back over the live save, undoing the
@@ -1204,8 +1197,8 @@ func has_restore_undo() -> bool:
 ## persist overwrites the undo (issue #525).
 func undo_restore_backup() -> String:
 	if use_local_storage:
-		var payload: Variant = _local_storage_reader.call(UNDO_SAVE_KEY)
-		if not payload is Dictionary or (payload as Dictionary).is_empty():
+		var payload := _read_storage_payload(UNDO_SAVE_KEY)
+		if payload.is_empty():
 			return ""
 		if not bool(_local_storage_writer.call(SAVE_KEY, JSON.stringify(payload))):
 			return ""
@@ -1268,8 +1261,6 @@ func save_settings(data: Dictionary) -> bool:
 
 func load_settings() -> Dictionary:
 	if use_local_storage:
-		# A swappable hook returning non-Dictionary must degrade to {} like the undo-slot reader.
-		var payload: Variant = _local_storage_reader.call(SETTINGS_KEY)
-		return payload if payload is Dictionary else {}
+		return _read_storage_payload(SETTINGS_KEY)
 	var parsed: Variant = _read_json_file(SETTINGS_PATH)
 	return parsed if parsed is Dictionary else {}
