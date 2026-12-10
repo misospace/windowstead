@@ -499,8 +499,10 @@ func validate_save_schema(data: Dictionary) -> Dictionary:
 			# malformed delivered/progress is rejected at this gate (every load
 			# path and backup restore runs it), never rewritten here;
 			# backfill_colony_state() heals state that bypassed the gate into
-			# exactly this shape.
-			var bdelivered_err := _validate_numeric_dict(build, "delivered")
+			# exactly this shape. Quantities must be non-negative like per-build
+			# reserved (issue #569): gather_haul_tasks derives the remaining
+			# need from cost - delivered, so a negative value inflates it.
+			var bdelivered_err := _validate_numeric_dict(build, "delivered", true)
 			if not bdelivered_err.is_empty():
 				return {"valid": false, "reason": "build[%d]: %s" % [j, bdelivered_err]}
 			# Validate progress (optional) is numeric — do_build does float(build.progress).

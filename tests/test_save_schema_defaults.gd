@@ -50,6 +50,13 @@ extends "res://tests/test_case.gd"
 #
 # 18. a present-but-malformed reserved map is rejected at the schema gate and
 #     by the shared load path; missing/valid reserved maps are accepted
+#
+# Issue #569 extends the non-negative bound to per-build delivered maps:
+# gather_haul_tasks derives the remaining need from cost - delivered, so a
+# negative quantity would inflate the need past the build cost.
+#
+# 19. a negative delivered quantity is rejected at the schema gate and by the
+#     shared load path; non-negative maps load unchanged
 # =============================================================================
 
 const GameState := preload("res://scripts/game_state.gd")
@@ -81,6 +88,7 @@ func run_tests() -> void:
 	flow_unknown_build_kind_rejected()
 	flow_malformed_delivered_progress_rejected()
 	flow_malformed_reserved_rejected()
+	flow_negative_delivered_rejected()
 	flow_backfill_replaces_malformed_build_keys()
 	flow_backfill_drops_unreadable_build_entries()
 	flow_backfill_zeroes_nonnumeric_delivered_values()
@@ -556,6 +564,49 @@ func flow_malformed_reserved_rejected() -> void:
 	var loaded_build: Dictionary = (_main_scene.state.get("builds", []) as Array)[0]
 	assert_eq(loaded_build.get("reserved", null), {"wood": 1.0},
 		"valid reserved map: the map survives the load untouched (JSON floats)")
+
+
+# gather_haul_tasks derives the remaining need from cost - delivered -
+# reserved, so a negative delivered inflates the need past the build cost
+# (issue #569). The gate refuses it like a negative reserved quantity.
+func flow_negative_delivered_rejected() -> void:
+	print("\n--- negative delivered rejected (issue #569) ---")
+	var negative_value := _base_save()
+	var n := _build(1)
+	n["delivered"] = {"wood": -2, "stone": 0}
+	negative_value["builds"] = [n]
+	var schema: Dictionary = _gs.validate_save_schema(negative_value)
+	assert_false(schema.valid, "negative delivered.wood: schema rejects the save")
+	assert_eq(String(schema.get("reason", "")), "build[0]: 'delivered.wood' must be non-negative",
+		"negative delivered.wood: the rejection reason is stable")
+
+	var negative_float := _base_save()
+	var nf := _build(1)
+	nf["delivered"] = {"stone": -0.5}
+	negative_float["builds"] = [nf]
+	schema = _gs.validate_save_schema(negative_float)
+	assert_false(schema.valid, "negative delivered.stone float: schema rejects the save")
+	assert_true(String(schema.get("reason", "")).contains("non-negative"),
+		"negative delivered.stone float: the reason names the bound", str(schema.get("reason", "")))
+
+	# Through the full load path: the running colony must survive the negative
+	# map, and a non-negative map must load unchanged.
+	var running_tick := int(_main_scene.state.get("tick", -1))
+	var broken := _delivered_repro_save("hut")
+	broken["tick"] = 99
+	(broken["builds"][0] as Dictionary)["delivered"] = {"wood": -3}
+	_write_save_file(broken)
+	assert_false(_main_scene.load_saved_game(), "negative delivered: load rejected")
+	assert_eq(int(_main_scene.state.get("tick", -1)), running_tick,
+		"negative delivered: the running colony is left alone")
+
+	var preserved := _delivered_repro_save("hut")
+	(preserved["builds"][0] as Dictionary)["delivered"] = {"wood": 2}
+	_write_save_file(preserved)
+	assert_true(_main_scene.load_saved_game(), "non-negative delivered: load accepted")
+	var loaded_build: Dictionary = (_main_scene.state.get("builds", []) as Array)[0]
+	assert_eq(loaded_build.get("delivered", null), {"wood": 2.0},
+		"non-negative delivered: the map survives the load untouched (JSON floats)")
 
 
 # ensure_defaults() also runs on directly assigned state that never passed the
