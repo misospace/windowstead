@@ -25,6 +25,7 @@ func run_tests() -> void:
 	test_bounded_event_log(game_state)
 	test_clear_game(game_state)
 	test_save_migration_hardening(game_state)
+	test_save_version_strict_validation(game_state)
 	test_resource_reservations(game_state)
 	test_save_schema_reserved_resources(game_state)
 	test_save_schema_next_build_id(game_state)
@@ -630,6 +631,78 @@ func test_save_migration_hardening(gs: Node) -> void:
 	assert_eq(int(valid_result.get("tick", -1)), 100, "valid_v2: tick preserved")
 	assert_eq(int(valid_result.get("save_version", -1)), 2, "valid_v2: version stays 2")
 	assert_eq(valid_result.get("workers", [])[0].get("name", ""), "Ava", "valid_v2: worker name preserved")
+
+
+# ── Malformed save_version strict validation (issue #567) ────────────────────
+# int() coerced "invalid"/null/true to 0 and truncated 2.5, so a malformed
+# save_version passed validate_save_schema and failed later in migrate_save
+# under the misleading "missing or version 0" message. The gate now type-checks
+# before converting; missing keys stay backward compatible.
+
+func test_save_version_strict_validation(gs: Node) -> void:
+	print("")
+	print("--- malformed save_version strict validation (issue #567) ---")
+
+	var bad_versions := {
+		"string": "invalid",
+		"null": null,
+		"bool": true,
+		"fractional float": 2.5,
+	}
+	for label in bad_versions:
+		var schema: Dictionary = gs.validate_save_schema({"save_version": bad_versions[label]})
+		assert_false(schema.valid, "save_version %s: schema rejects" % label)
+		var reason := String(schema.get("reason", ""))
+		assert_true(reason.contains("save_version"),
+			"save_version %s: the reason names the key" % label, reason)
+
+	# The rejection reason distinguishes the malformed shape.
+	assert_eq(String(gs.validate_save_schema({"save_version": "invalid"}).get("reason", "")),
+		"'save_version' must be numeric", "save_version string: stable numeric reason")
+	assert_eq(String(gs.validate_save_schema({"save_version": 2.5}).get("reason", "")),
+		"'save_version' must be an integer", "save_version fractional: stable integer reason")
+	assert_eq(String(gs.validate_save_schema({"save_version": -1}).get("reason", "")),
+		"save_version is negative", "save_version negative: stable negative reason (existing)")
+
+	# Rejection reaches the load path: the corrupt save never loads.
+	for label in ["string", "null", "bool", "fractional float"]:
+		gs.clear_game()
+		gs.save_game({"tick": 7, "resources": {"wood": 1}, "save_version": bad_versions[label]})
+		assert_empty(gs.load_game(), "save_version %s: load rejects the save" % label)
+
+	# The Restore UI pre-flight (validate_backup) shares the same gate: pin it
+	# directly so a corrupt backup is refused before it can overwrite a good save.
+	gs.clear_game()
+	gs.save_game({"tick": 7, "resources": {"wood": 1}, "save_version": 2})
+	var good_backup := String(gs.backup_save())
+	if assert_not_empty(good_backup, "save_version backup: valid backup created"):
+		assert_not_empty(gs.validate_backup(good_backup),
+			"save_version 2: validate_backup accepts the good backup")
+	gs.save_game({"tick": 7, "resources": {"wood": 1}, "save_version": "invalid"})
+	var bad_backup := String(gs.backup_save())
+	if assert_not_empty(bad_backup, "save_version backup: corrupt backup created"):
+		assert_empty(gs.validate_backup(bad_backup),
+			"save_version string: validate_backup rejects the corrupt backup")
+
+	# Integer-valued floats (JSON shapes like 2.0) are still accepted.
+	var integral: Dictionary = gs.validate_save_schema({"save_version": 2.0})
+	assert_true(integral.valid, "save_version 2.0: schema accepts", str(integral.get("reason", "")))
+
+	# Regression: a missing save_version is the default-to-current path, not a
+	# rejection — at the gate and through a full save/load roundtrip.
+	var absent: Dictionary = gs.validate_save_schema({"tick": 1})
+	assert_true(absent.valid, "save_version absent: schema accepts", str(absent.get("reason", "")))
+	gs.clear_game()
+	var legacy := {"tick": 9, "resources": {"wood": 1}, "harvested": {}, "workers": [], "tiles": [], "builds": []}
+	gs.save_game(legacy)
+	var loaded: Dictionary = gs.load_game()
+	assert_not_empty(loaded, "save_version absent: load defaults to current")
+	assert_eq(int(loaded.get("save_version", -1)), 2, "save_version absent: defaulted to v2")
+
+	# Regression: a future version is still refused by the migration guard.
+	gs.clear_game()
+	gs.save_game({"tick": 1, "resources": {"wood": 1}, "save_version": 99})
+	assert_empty(gs.load_game(), "save_version 99: future version still rejected")
 
 
 # ── Resource reservation tracking tests (issue #122) ────────────────────────

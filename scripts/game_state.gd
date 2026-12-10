@@ -354,10 +354,17 @@ func _validate_numeric_dict(data: Dictionary, key: String, require_non_negative:
 	return ""
 
 func validate_save_schema(data: Dictionary) -> Dictionary:
-	# Validate 'save_version' if present — must be a known version
+	# Validate 'save_version' before converting: int() silently coerces
+	# "invalid"/null/true to 0 and truncates 2.5, so a malformed version used
+	# to pass the gate and die later on the version-0 branch of migrate_save
+	# with a misleading "missing" message (issue #567).
 	if data.has("save_version"):
-		var sv = int(data["save_version"])
-		if sv < 0:
+		var raw_version = data["save_version"]
+		if not _is_numeric(raw_version):
+			return {"valid": false, "reason": "'save_version' must be numeric"}
+		if fmod(float(raw_version), 1.0) != 0.0:
+			return {"valid": false, "reason": "'save_version' must be an integer"}
+		if int(raw_version) < 0:
 			return {"valid": false, "reason": "save_version is negative"}
 
 	# Validate 'resources'/'harvested' are dictionaries with numeric values
