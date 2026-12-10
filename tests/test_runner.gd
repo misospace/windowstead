@@ -670,6 +670,20 @@ func test_save_version_strict_validation(gs: Node) -> void:
 		gs.save_game({"tick": 7, "resources": {"wood": 1}, "save_version": bad_versions[label]})
 		assert_empty(gs.load_game(), "save_version %s: load rejects the save" % label)
 
+	# The Restore UI pre-flight (validate_backup) shares the same gate: pin it
+	# directly so a corrupt backup is refused before it can overwrite a good save.
+	gs.clear_game()
+	gs.save_game({"tick": 7, "resources": {"wood": 1}, "save_version": 2})
+	var good_backup := String(gs.backup_save())
+	if assert_not_empty(good_backup, "save_version backup: valid backup created"):
+		assert_not_empty(gs.validate_backup(good_backup),
+			"save_version 2: validate_backup accepts the good backup")
+	gs.save_game({"tick": 7, "resources": {"wood": 1}, "save_version": "invalid"})
+	var bad_backup := String(gs.backup_save())
+	if assert_not_empty(bad_backup, "save_version backup: corrupt backup created"):
+		assert_empty(gs.validate_backup(bad_backup),
+			"save_version string: validate_backup rejects the corrupt backup")
+
 	# Integer-valued floats (JSON shapes like 2.0) are still accepted.
 	var integral: Dictionary = gs.validate_save_schema({"save_version": 2.0})
 	assert_true(integral.valid, "save_version 2.0: schema accepts", str(integral.get("reason", "")))
