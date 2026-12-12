@@ -22,9 +22,12 @@ The local `just` targets read the same file: they build the expected Linux binar
    base=$(python3 -c 'import json; print(json.load(open("godot-toolchain.json"))["download_base"])')
    curl -fsSL "$base/${version}-${status}/Godot_v${version}-${status}_linux.x86_64.zip" -o /tmp/godot_linux.zip && sha256sum /tmp/godot_linux.zip
    curl -fsSL "$base/${version}-${status}/Godot_v${version}-${status}_export_templates.tpz" -o /tmp/godot_templates.tpz && sha256sum /tmp/godot_templates.tpz
-   curl -fsSL "$base/${version}-${status}/Godot_v${version}-${status}_macos.universal.zip" -o /tmp/godot_macos.zip && sha256sum /tmp/godot_macos.zip
+   curl -fsSL "$base/${version}-${status}/Godot_v${version}-${status}_macos.arm64.zip" -o /tmp/godot_macos.zip && sha256sum /tmp/godot_macos.zip
    curl -fsSL "$base/${version}-${status}/Godot_v${version}-${status}_win64.exe.zip" -o /tmp/godot_win64.zip && sha256sum /tmp/godot_win64.zip
    ```
+
+   Godot 4.8+ ships macOS editor builds per architecture instead of one universal zip; the pin tracks `macos.arm64` to match the `macos-latest` (arm64) runners.
+
 3. **Update `godot-toolchain.json`:**
    - Change `"version"` to the new version found in step 1.
    - Update `"status"` if needed (`stable`, `rc`, etc.).
