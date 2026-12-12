@@ -4,7 +4,9 @@
 # GitHub's hosted macos-latest pool cancelled queued jobs without ever
 # acquiring a runner (zero steps, runner_id 0, failure annotation "not
 # acquired"). The helper reruns such an attempt automatically, and never
-# reruns when a job actually ran steps and failed.
+# reruns when a job actually ran steps and failed. It covers pull request
+# runs and pushes to the default branch, the two events test.yml runs the
+# suite on (#578).
 #
 # Structure checks pin the wiring in .github/workflows/ci-rerun.yml;
 # behavioral checks run .github/scripts/ci-rerun-action.mjs against a stubbed
@@ -144,6 +146,16 @@ write_event() { # file run_id attempt event conclusion
 EOF
 }
 
+write_push_event() { # file run_id attempt conclusion branch head_repository
+  cat > "$1" <<EOF
+{"workflow_run":{"id":$2,"run_attempt":$3,"event":"push","conclusion":"$4","head_branch":"$5","head_repository":{"full_name":"$6","owner":{"login":"octo"}}}}
+EOF
+}
+
+stub_repo() { # json
+  printf '%s' "$1" > "$STUB_DIR/$CASE/$(key_of "repos/octo/demo").json"
+}
+
 stub_pulls_open() {
   printf '[{"number":1}]' > "$STUB_DIR/$CASE/$(key_of "repos/octo/demo/pulls?state=open&head=forkland%3Afeature%2Fx&per_page=100&page=1").json"
 }
@@ -262,10 +274,11 @@ write_event "$WORK/event.closed-pr" 4242 1 pull_request failure
 APPLY=1 run_case "no open pull request means no rerun" 0 "decision=skip reason=no-open-pull-request"
 expect_no_call "closed pr" "POST"
 
-# case 7: non pull_request runs are never rerun
+# case 7: a push run to a branch that is not the default branch is never rerun
 scenario push-run
-write_event "$WORK/event.push-run" 4242 1 push failure
-APPLY=1 run_case "a push run is never rerun" 0 "decision=skip reason=not-a-pull-request-run"
+stub_repo '{"default_branch":"main"}'
+write_push_event "$WORK/event.push-run" 4242 1 failure feature/x octo/demo
+APPLY=1 run_case "a push run to a branch that is not the default branch is never rerun" 0 "decision=skip reason=push-run-not-on-the-default-branch"
 
 # case 8: a dependency-cascaded cancel (notice banner only, no runner) is not rerun
 scenario dependency-cancel
@@ -340,7 +353,33 @@ write_event "$WORK/event.api-error" 999 1 pull_request failure
 APPLY=1 run_case "a failed GET fails closed" 1 "actions/runs/999/attempts/1/jobs?per_page=100&page=1 failed"
 expect_no_call "api error" "POST"
 
-# case 15: without --apply the script decides but never posts
+# case 15: a capacity-cancelled push run to the default branch reruns
+scenario push-capacity-rerun
+stub_repo '{"default_branch":"main"}'
+stub_run_attempt 4243 1
+stub_jobs 4243 1 "{\"total_count\":2,\"jobs\":[$(job 101 "macOS validation" cancelled),$(job 102 "Script test suite" success 4 42 "runner-42")]}"
+stub_annotations 101 "$(capacity_annotations)"
+stub_rerun_ok "repos/octo/demo/actions/runs/4243/rerun-failed-jobs"
+write_push_event "$WORK/event.push-capacity-rerun" 4243 1 failure main octo/demo
+APPLY=1 run_case "a capacity-cancelled push run to the default branch reruns" 0 "decision=rerun"
+expect_call_line "push capacity rerun" "POST repos/octo/demo/actions/runs/4243/rerun-failed-jobs"
+
+# case 16: a push run to the default branch with a real failure never reruns
+scenario push-real-failure
+stub_repo '{"default_branch":"main"}'
+stub_jobs 4244 1 "{\"total_count\":2,\"jobs\":[$(job 101 "macOS validation" cancelled),$(job 102 "Script test suite" failure 6 9 "runner-9")]}"
+stub_annotations 101 "$(capacity_annotations)"
+write_push_event "$WORK/event.push-real-failure" 4244 1 failure main octo/demo
+APPLY=1 run_case "a push run to the default branch with a real failure is never rerun" 0 "decision=skip reason=not-a-capacity-cancel"
+expect_no_call "push real failure" "POST"
+
+# case 17: a push run from another repository is never rerun
+scenario push-other-repo
+stub_repo '{"default_branch":"main"}'
+write_push_event "$WORK/event.push-other-repo" 4245 1 failure main forkland/demo
+APPLY=1 run_case "a push run from another repository is never rerun" 0 "decision=skip reason=push-run-from-another-repository"
+
+# case 18: without --apply the script decides but never posts
 CASE=capacity-rerun
 rm -f "$WORK/calls.capacity-rerun"
 APPLY="" run_case "dry run reports the rerun without posting" 0 "decision=rerun"

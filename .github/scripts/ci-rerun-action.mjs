@@ -6,6 +6,8 @@
 // steps, never had a runner, and carries the per-job failure annotation that
 // the runner was not acquired. One rerun per completed attempt, and never
 // past attempt MAX_TOTAL_ATTEMPTS. Exit 1 fails the helper closed: no rerun.
+// Pull request runs and pushes to the default branch are covered, because
+// test.yml runs the suite on both and the release gate reads the main run.
 
 import { readFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
@@ -91,15 +93,31 @@ const attempt = Number(run.run_attempt ?? 1);
 const conclusion = run.conclusion;
 const headRepoFullName = run.head_repository?.full_name ?? null;
 const headBranch = run.head_branch;
+const isPullRequestRun = run.event === "pull_request";
+const isPushRun = run.event === "push";
 
-if (run.event !== "pull_request") skip("not-a-pull-request-run", `event=${run.event}`);
+if (!isPullRequestRun && !isPushRun) skip("unsupported-run-event", `event=${run.event}`);
 if (conclusion !== "failure" && conclusion !== "cancelled") skip("run-did-not-fail", `conclusion=${conclusion}`);
 if (!(attempt < MAX_TOTAL_ATTEMPTS)) skip("attempt-cap-reached", `attempt=${attempt}`);
-if (!headRepoFullName || !headBranch) skip("missing-head-info");
+if (!headBranch) skip("missing-head-info");
 
-const headUser = run.head_repository?.owner?.login ?? headRepoFullName.split("/")[0];
-const openPrs = ghListItems(`repos/${repo}/pulls?state=open&head=${encodeURIComponent(`${headUser}:${headBranch}`)}`);
-if (openPrs.length === 0) skip("no-open-pull-request", `head=${headUser}:${headBranch}`);
+if (isPushRun) {
+  // test.yml runs the suite on pushes to the default branch only, so that run
+  // is the one the release gate reads. Other push events are not ours.
+  if (headRepoFullName && headRepoFullName !== repo) {
+    skip("push-run-from-another-repository", `head=${headRepoFullName}`);
+  }
+  const defaultBranch = ghGet(`repos/${repo}`)?.default_branch;
+  if (!defaultBranch) skip("no-default-branch");
+  if (headBranch !== defaultBranch) {
+    skip("push-run-not-on-the-default-branch", `branch=${headBranch} default=${defaultBranch}`);
+  }
+} else {
+  if (!headRepoFullName) skip("missing-head-info");
+  const headUser = run.head_repository?.owner?.login ?? headRepoFullName.split("/")[0];
+  const openPrs = ghListItems(`repos/${repo}/pulls?state=open&head=${encodeURIComponent(`${headUser}:${headBranch}`)}`);
+  if (openPrs.length === 0) skip("no-open-pull-request", `head=${headUser}:${headBranch}`);
+}
 
 const jobs = ghListItems(`repos/${repo}/actions/runs/${runId}/attempts/${attempt}/jobs`, "jobs");
 const candidates = jobs.filter((job) => job.conclusion !== "success" && job.conclusion !== "skipped");
