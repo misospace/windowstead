@@ -1,5 +1,33 @@
 # Changelog
 
+## [0.2.1](https://github.com/misospace/windowstead/compare/0.2.0...0.2.1) (2026-12-12)
+
+
+### Bug Fixes
+
+* **ci:** isolate release publish concurrency group ([#549](https://github.com/misospace/windowstead/issues/549)) ([26811b4](https://github.com/misospace/windowstead/commit/26811b48b08869cfb316ba51423e301a85529459))
+* **save:** guard remaining _local_storage_reader call sites against non-Dictionary hook values ([#572](https://github.com/misospace/windowstead/issues/572)) ([82e8ae8](https://github.com/misospace/windowstead/commit/82e8ae855f23f8506f90e13b9786bb7e99952568))
+* **save:** heal per-build delivered/progress, reject unknown build kinds ([#552](https://github.com/misospace/windowstead/issues/552)) ([1b8931e](https://github.com/misospace/windowstead/commit/1b8931e319cca215fec898de2c5e43c9ffca7ee6))
+* **save:** reject malformed save_version before conversion ([#567](https://github.com/misospace/windowstead/issues/567)) ([#575](https://github.com/misospace/windowstead/issues/575)) ([a5de59f](https://github.com/misospace/windowstead/commit/a5de59f3c9c16f289967ad735e381103bc78544f))
+* **save:** reject negative per-build delivered quantities at the schema gate ([#576](https://github.com/misospace/windowstead/issues/576)) ([27f76c2](https://github.com/misospace/windowstead/commit/27f76c264ad2529a068a77204b0d46c5beddc4b9))
+* **save:** route load_settings() web branch through the _local_storage_reader hook ([#554](https://github.com/misospace/windowstead/issues/554)) ([72e375b](https://github.com/misospace/windowstead/commit/72e375b37e835b7bf74ab013ddc95b17eab0d11b))
+* **save:** surface cold-start restore rejections through the startup notice path ([#560](https://github.com/misospace/windowstead/issues/560)) ([e7cbfeb](https://github.com/misospace/windowstead/commit/e7cbfebdbba7754cd97866aa02d51002f04ee5da)), closes [#540](https://github.com/misospace/windowstead/issues/540)
+* **save:** validate per-build reserved maps at the schema gate ([#568](https://github.com/misospace/windowstead/issues/568)) ([ea67e44](https://github.com/misospace/windowstead/commit/ea67e44a6268a1144a64f1283858db7895f58141))
+* **settings:** coalesce zoom/focus settings writes with a debounced save ([#555](https://github.com/misospace/windowstead/issues/555)) ([064fd80](https://github.com/misospace/windowstead/commit/064fd8011fcc9af016c02d8c767c34082cace30d))
+* **settings:** latch save notices on delivery and flush settings before persist on quit ([#559](https://github.com/misospace/windowstead/issues/559)) ([db92deb](https://github.com/misospace/windowstead/commit/db92debb06dc577420e397e8a406de590981590a))
+* **settings:** route tick-speed slider writes through request_settings_save() ([#556](https://github.com/misospace/windowstead/issues/556)) ([#573](https://github.com/misospace/windowstead/issues/573)) ([084e0ea](https://github.com/misospace/windowstead/commit/084e0ea1fdc1ea5620a273dfbc987555a9b42495))
+* **workflows:** gate /ai-review comments on write or triage access ([#548](https://github.com/misospace/windowstead/issues/548)) ([#564](https://github.com/misospace/windowstead/issues/564)) ([ef8f037](https://github.com/misospace/windowstead/commit/ef8f037f52b38fcd313e5e31ca141a79c6cefe2a))
+
+
+### Chores
+
+* **toolchain:** bump Godot pin to 4.8 past affected versions ([#581](https://github.com/misospace/windowstead/issues/581)) ([b9d9748](https://github.com/misospace/windowstead/commit/b9d97487666553f94369d0f47c20e78431a615f8))
+
+
+### Documentation
+
+* add SECURITY.md ([#577](https://github.com/misospace/windowstead/issues/577)) ([f180d81](https://github.com/misospace/windowstead/commit/f180d814e033e0ca45214ca8d2d45f139e8ff41d))
+
 ## [0.2.0](https://github.com/misospace/windowstead/compare/0.1.0...0.2.0) (2026-11-26)
 
 
