@@ -15,21 +15,12 @@ The local `just` targets read the same file: they build the expected Linux binar
 ## How to Update
 
 1. **Determine the new Godot version** from the [Godot releases page](https://github.com/godotengine/godot-builds/releases).
-2. **Verify SHA-256 checksums** for the new release's assets. Set `version` and `status` to the values from step 1; the snippet resolves every asset URL from the `files.*.url` templates in `godot-toolchain.json` (the same substitution the composite action does), so asset-name changes need no edit here. Run it from the repository root; it needs `python3`, `curl`, and `sha256sum`:
+2. **Verify SHA-256 checksums** for the new release's assets. Set `version` and `status` to the values from step 1; the snippet resolves every asset URL from the `files.*.url` templates in `godot-toolchain.json` (the same substitution the composite action does). If the new release renames an asset (as 4.8 did for macOS), edit the `files.*.url` templates in step 3 first, then run this snippet. Run it from the repository root; it needs `python3`, `curl`, and `sha256sum`:
    ```bash
    version="<new version>"   # from step 1
    status="stable"           # stable | rc | beta
    for name in linux templates macos windows; do
-     url=$(python3 - "$name" "$version" "$status" <<'PY'
-   import json, sys
-   name, version, status = sys.argv[1:4]
-   cfg = json.load(open("godot-toolchain.json"))
-   url = cfg["files"][name]["url"]
-   print(url.replace("${download_base}", cfg["download_base"])
-             .replace("${version}", version)
-             .replace("${status}", status))
-   PY
-   )
+     url=$(python3 -c 'import json,sys; c=json.load(open("godot-toolchain.json")); u=c["files"][sys.argv[1]]["url"]; print(u.replace("${download_base}",c["download_base"]).replace("${version}",sys.argv[2]).replace("${status}",sys.argv[3]))' "$name" "$version" "$status")
      curl -fsSL "$url" -o "/tmp/godot_${name}.bin" && sha256sum "/tmp/godot_${name}.bin"
    done
    ```
