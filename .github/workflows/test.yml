@@ -1,7 +1,11 @@
 name: Test
 
+# Push runs give main its own Test result, since a merged commit can differ from the tested PR head (#578).
 on:
   pull_request:
+  push:
+    branches:
+      - main
 
 permissions:
   contents: read
