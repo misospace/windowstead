@@ -15,18 +15,26 @@ The local `just` targets read the same file: they build the expected Linux binar
 ## How to Update
 
 1. **Determine the new Godot version** from the [Godot releases page](https://github.com/godotengine/godot-builds/releases).
-2. **Verify SHA-256 checksums** for the new release's assets. Set `version` and `status` to the values from step 1; the snippet builds each URL from them and reads the unchanged `download_base` from `godot-toolchain.json`. Run it from the repository root; it needs `python3`, `curl`, and `sha256sum`:
+2. **Verify SHA-256 checksums** for the new release's assets. Set `version` and `status` to the values from step 1; the snippet resolves every asset URL from the `files.*.url` templates in `godot-toolchain.json` (the same substitution the composite action does), so asset-name changes need no edit here. Run it from the repository root; it needs `python3`, `curl`, and `sha256sum`:
    ```bash
    version="<new version>"   # from step 1
    status="stable"           # stable | rc | beta
-   base=$(python3 -c 'import json; print(json.load(open("godot-toolchain.json"))["download_base"])')
-   curl -fsSL "$base/${version}-${status}/Godot_v${version}-${status}_linux.x86_64.zip" -o /tmp/godot_linux.zip && sha256sum /tmp/godot_linux.zip
-   curl -fsSL "$base/${version}-${status}/Godot_v${version}-${status}_export_templates.tpz" -o /tmp/godot_templates.tpz && sha256sum /tmp/godot_templates.tpz
-   curl -fsSL "$base/${version}-${status}/Godot_v${version}-${status}_macos.arm64.zip" -o /tmp/godot_macos.zip && sha256sum /tmp/godot_macos.zip
-   curl -fsSL "$base/${version}-${status}/Godot_v${version}-${status}_win64.exe.zip" -o /tmp/godot_win64.zip && sha256sum /tmp/godot_win64.zip
+   for name in linux templates macos windows; do
+     url=$(python3 - "$name" "$version" "$status" <<'PY'
+   import json, sys
+   name, version, status = sys.argv[1:4]
+   cfg = json.load(open("godot-toolchain.json"))
+   url = cfg["files"][name]["url"]
+   print(url.replace("${download_base}", cfg["download_base"])
+             .replace("${version}", version)
+             .replace("${status}", status))
+   PY
+   )
+     curl -fsSL "$url" -o "/tmp/godot_${name}.bin" && sha256sum "/tmp/godot_${name}.bin"
+   done
    ```
 
-   Godot 4.8+ ships macOS editor builds per architecture instead of one universal zip; the pin tracks `macos.arm64` to match the `macos-latest` (arm64) runners.
+   Godot 4.8+ ships macOS editor builds per architecture instead of one universal zip; the pin tracks `macos.arm64` to match the `macos-latest` (arm64) runners. Intel-Mac contributors can run the editor from the `macos.x86_64` build and point `GODOT_BIN` at it.
 
 3. **Update `godot-toolchain.json`:**
    - Change `"version"` to the new version found in step 1.
