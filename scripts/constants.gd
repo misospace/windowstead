@@ -87,6 +87,12 @@ const BUILD_UNLOCKS := {
 	"garden": "workshop",
 }
 
+# Canonical task kinds in default priority order. The bootstrap state, the
+# priority UI's whitelist/fallback, and the sim's own default all derive
+# from this one table; adding a task kind means editing this list, not the
+# parallel literals scattered across callers.
+const DEFAULT_PRIORITY_ORDER: Array[String] = ["build", "haul", "gather"]
+
 # Per-structure presentation: build/world icons and the short label shown on
 # the tile. Adding a structure means adding a row here, not editing matches
 # scattered through main.gd.
