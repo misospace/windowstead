@@ -775,7 +775,7 @@ func bootstrap_state() -> void:
 		"tick": 0,
 		"harvested": {"wood": 0, "stone": 0, "food": 0},
 		"resources": {"wood": 8, "stone": 4, "food": 2},
-		"priority_order": ["build", "haul", "gather"],
+		"priority_order": Constants.DEFAULT_PRIORITY_ORDER,
 		"colony_stance": ColonyStance.STANCE_BALANCED,
 		"dock_anchor": String(settings.get("dock_anchor", "bottom")),
 		"workers": [],
@@ -1354,13 +1354,13 @@ func render_crew_panel() -> void:
 			crew_warning.visible = false
 
 func apply_priority_order() -> void:
-	var loaded_order: Array = state.get("priority_order", ["build", "haul", "gather"])
+	var loaded_order: Array = state.get("priority_order", Constants.DEFAULT_PRIORITY_ORDER)
 	priority_order.clear()
 	for kind in loaded_order:
 		var kind_name := String(kind)
-		if ["build", "haul", "gather"].has(kind_name) and not priority_order.has(kind_name):
+		if Constants.DEFAULT_PRIORITY_ORDER.has(kind_name) and not priority_order.has(kind_name):
 			priority_order.append(kind_name)
-	for fallback in ["build", "haul", "gather"]:
+	for fallback in Constants.DEFAULT_PRIORITY_ORDER:
 		if not priority_order.has(fallback):
 			priority_order.append(fallback)
 	render_priority_controls()
@@ -1886,9 +1886,10 @@ func render_build_buttons() -> void:
 		if child is Button:
 			var kind := String(child.get_meta("kind"))
 			var unlocked := is_structure_unlocked(kind)
-			var costs: Dictionary = Constants.BUILD_COSTS[kind]
 			child.disabled = not unlocked
-			child.text = "+ Place %s  •  %d wood / %d stone" % [cap(kind), int(costs.get("wood", 0)), int(costs.get("stone", 0))]
+			# Same cost rendering as the tooltip (build_preview_text), so the
+			# two cannot drift apart when the cost tables change.
+			child.text = "+ Place %s  •  %s" % [cap(kind), build_cost_text(kind)]
 			child.tooltip_text = build_preview_text(kind)
 	update_build_preview(pending_build_kind if not pending_build_kind.is_empty() else first_visible_build_kind())
 

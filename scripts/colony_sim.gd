@@ -23,7 +23,9 @@ var state: Dictionary = {}
 var grid_w: int = LayoutMath.BOTTOM_GRID_W
 var grid_h: int = LayoutMath.BOTTOM_GRID_H
 var stockpile_pos: Vector2i = LayoutMath.stockpile_pos_for_anchor("bottom")
-var priority_order: Array[String] = ["build", "haul", "gather"]
+# duplicate() so the sim owns a mutable copy — assigning the const directly
+# would share Godot's read-only array and fail on the first clear().
+var priority_order: Array[String] = Constants.DEFAULT_PRIORITY_ORDER.duplicate()
 var rng := RandomNumberGenerator.new()
 ## Set on any state mutation; cleared by the owner when it persists.
 var dirty := false
