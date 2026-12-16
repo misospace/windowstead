@@ -24,6 +24,7 @@ fail() { echo "FAIL: $1" >&2; exit 1; }
 pass() { echo "OK: $1"; }
 
 [ -f "$AI_REVIEW_YAML" ] || fail "review workflow not found at $AI_REVIEW_YAML"
+command -v jq >/dev/null 2>&1 || fail "jq is required to run the resolve step script"
 
 # Print one step block, from its "- name: <step>" line to the next step name.
 extract_step() {
