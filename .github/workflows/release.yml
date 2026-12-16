@@ -62,10 +62,7 @@ jobs:
         with:
           ref: ${{ steps.validate.outputs.tag }}
 
-      # The shared action downloads and verifies the pinned Godot binary and
-      # runs every tests/test_*.gd suite. A failing suite's full log is
-      # printed before the step exits non-zero, so a release gate failure is
-      # diagnosable from the step log (#584).
+      # Keeps failing-suite logs visible before the gate exits non-zero (#584).
       - uses: ./.github/actions/load-godot-toolchain
         with:
           run_tests: "true"
