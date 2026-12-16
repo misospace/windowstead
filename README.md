@@ -13,7 +13,7 @@ Windowstead is a Godot 4 desktop-resident idle colony sim: an ambient, edge-moun
 - 3 buildables with light progression unlocks: hut → workshop → garden
 - random ambient events about every 30 seconds
 - save/load through an autoload (`user://` on desktop, `localStorage` on web)
-- starter export presets for Linux, Windows, and macOS
+- starter export presets for Linux, Windows, macOS, and Web
 
 If transparency is not available on a platform/export template, the game falls back to a compact frameless window positioned near a screen edge.
 
@@ -54,6 +54,7 @@ Directly on macOS:
 - Linux/X11 (`.x86_64`)
 - Windows Desktop (`.exe`)
 - macOS (`.app`)
+- Web (`.html`)
 
 Local export helpers:
 
@@ -61,6 +62,12 @@ Local export helpers:
 mise exec -- just --justfile .justfile build-macos
 mise exec -- just --justfile .justfile build-linux
 mise exec -- just --justfile .justfile build-windows
+```
+
+The Web preset exports to `build/windowstead.html`, and the release workflow builds and packages it. To export the Web build locally, install the export templates for the Godot version pinned in `godot-toolchain.json`, then run:
+
+```bash
+<path-to-godot> --headless --path . --export-release "Web" build/windowstead.html
 ```
 
 To validate and build for the current platform:
