@@ -2,45 +2,57 @@
 
 ## Architecture
 
-Windowstead is a Godot 4 desktop-resident idle colony sim built around a single scene and one main script, with several supporting modules. It is designed as an edge-mounted companion interface, not a conventional game window.
+Windowstead is a Godot 4 desktop-resident idle colony sim built around a single scene: `main.gd` is the UI facade that drives the tick loop and rendering, and `colony_sim.gd` is a scene-free module that owns the colony state and all simulation logic. Pure-logic support modules hold layout, rendering, goal, and capacity code so it can be tested without a scene. It is designed as an edge-mounted companion interface, not a conventional game window.
 
 ### Scene graph
 
 ```
-Control (root)
-├── Backdrop (panel with transparent bg)
-│   └── Margin → Root (HBoxContainer)
-│       ├── Left (VBoxContainer)
-│       │   ├── Title / Subtitle / Activity labels
-│       │   ├── WorldPanel (PanelContainer)
-│       │   │   └── WorldGrid (GridContainer — tile buttons)
-│       │   │   └── WorldOverlay (Control — worker sprites)
-│       │   └── SidebarScroll (ScrollContainer)
-│       │       ├── Build buttons
-│       │       ├── Save / New Game / Settings buttons
-│       │       ├── Priority controls (rank up/down)
-│       │       ├── Tick speed slider (Slow / Normal / Fast)
-│       │       ├── Dock side selector
-│       │       ├── Focus mode toggle
-│       │       └── Zoom slider
-│       └── CrewList (VBoxContainer — worker status labels)
-└── HudMenuButton / HudHint
+Main (Control — root, scripts/main.gd)
+├── Backdrop (Panel, transparent bg)
+│   └── Margin (MarginContainer)
+│       └── Root (BoxContainer, vertical)
+│           ├── Left (VBoxContainer)
+│           │   ├── Title / Subtitle / GoalLabel / ResourceLabel / StatusLabel
+│           │   ├── HudRow (HBoxContainer — Build/Menu buttons, hints, worker cap, food warning)
+│           │   ├── ActivityLabel / WorldLabel
+│           │   └── WorldPanel (PanelContainer)
+│           │       └── WorldMargin (MarginContainer)
+│           │           ├── WorldGrid (GridContainer — tile buttons)
+│           │           └── WorldOverlay (Control — worker sprites)
+│           └── SidebarScroll (ScrollContainer — top-level popup, hidden until opened)
+│               └── Right (VBoxContainer)
+│                   ├── MenuPanel (Close Menu button + New/Save/Load/Restore Backup/Settings/Exit actions)
+│                   └── ManagementPanels (VBoxContainer)
+│                       ├── SettingsPanel (dock anchor, tick speed, focus mode, zoom)
+│                       ├── BuildPanel (build buttons with costs)
+│                       ├── PriorityPanel (gather/haul/build rank up/down controls)
+│                       ├── CrewPanel (worker list, cap info, recruit button)
+│                       ├── EventPanel (settlement log)
+│                       └── ActionPanel (Save / Reset)
+├── EventDrawerLabel (last-event ticker along the bottom edge)
+└── EventDrawerPanel (expandable event log drawer)
 ```
 
-The world grid is dynamically generated at runtime — `build_world()` creates a tile for each grid cell with icon and amount sub-nodes. Workers are rendered as animated pixel-art sprites on `WorldOverlay`, interpolated between tiles each frame.
+Menus are temporary popup overlays, not a persistent sidebar: `SidebarScroll` is a top-level container that stays hidden until opened. The world grid is dynamically generated at runtime — `build_world()` creates a tile for each grid cell with icon and amount sub-nodes. Workers are rendered as animated pixel-art sprites on `WorldOverlay`, interpolated between tiles each frame.
 
 ### Scripts
 
 | Script | Role |
 |--------|------|
-| `scripts/main.gd` | Game loop, rendering, worker AI, UI wiring, state management (2561 lines) |
+| `scripts/main.gd` | UI facade: tick loop, rendering, worker motion, UI wiring; delegates simulation to `ColonySim` |
+| `scripts/colony_sim.gd` | Scene-free colony simulation: game-state dictionary, worker/task/economy logic |
 | `scripts/game_state.gd` | Autoload singleton for save/load (desktop `user://` + web `localStorage`) |
 | `scripts/constants.gd` | Centralised immutable game constants (worker names, tick rate, build costs, thresholds) |
 | `scripts/layout_math.gd` | Pure layout math for dock and tile geometry; grid dimensions per orientation |
-| `scripts/rotating_goal.gd` | Rotating colony goal system — resource targets, build targets, and completion rewards |
-| `scripts/milestone_manager.gd` | Fixed early-game milestone goals (sits above rotating micro-goals) |
+| `scripts/dock_theme.gd` | Dock theme and style construction for the dock control tree |
+| `scripts/tile_render.gd` | Pure tile appearance helpers: per-tile styleboxes and accent colors |
+| `scripts/worker_renderer.gd` | Pure worker sprite rendering: pixel-art texture generation and crowd offsets |
+| `scripts/worker_cap_logic.gd` | Worker capacity and recruit-eligibility logic, free of scene dependencies |
 | `scripts/colony_stance.gd` | Colony stance data model — nudges task selection without micromanagement |
-| `scripts/worker_cap_logic.gd` | Worker capacity calculation logic extracted from main.gd for testability |
+| `scripts/rotating_goal.gd` | Rotating colony goal data model — resource targets, build targets, completion rewards |
+| `scripts/goal_progression.gd` | Goal progression controller — per-tick progress, completion, and rotation |
+| `scripts/goal_reward.gd` | Goal reward system — applies small temporary bonuses on goal completion |
+| `scripts/milestone_manager.gd` | Fixed early-game milestone goals (sits above rotating micro-goals) |
 
 ### Persistence
 
