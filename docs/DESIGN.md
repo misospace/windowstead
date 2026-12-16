@@ -10,7 +10,7 @@ Windowstead is a Godot 4 desktop-resident idle colony sim built around a single 
 Main (Control — root, scripts/main.gd)
 ├── Backdrop (Panel, transparent bg)
 │   └── Margin (MarginContainer)
-│       └── Root (BoxContainer, horizontal)
+│       └── Root (BoxContainer, vertical)
 │           ├── Left (VBoxContainer)
 │           │   ├── Title / Subtitle / GoalLabel / ResourceLabel / StatusLabel
 │           │   ├── HudRow (HBoxContainer — Build/Menu buttons, hints, worker cap, food warning)
