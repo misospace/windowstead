@@ -54,7 +54,7 @@ test-layout:
 test-e2e:
     '{{ godot }}' --headless --path '{{ justfile_dir() }}' --script res://tests/test_e2e.gd
 
-[doc('Run every test suite in tests/ (same matrix as CI)')]
+[doc('Run every GDScript test suite in tests/ (shell workflow suites: test-workflows)')]
 test-all:
     FAILED=0; \
     for suite in '{{ justfile_dir() }}'/tests/test_*.gd; do \
@@ -68,8 +68,18 @@ test-all:
     done; \
     exit $FAILED
 
+[doc('Run the shell workflow test suites (tests/test_*.sh, required CI jobs; needs python3, node, git, and jq on PATH)')]
+test-workflows:
+    FAILED=0; \
+    for suite in '{{ justfile_dir() }}'/tests/test_*.sh; do \
+      name=$(basename "$suite" .sh); \
+      echo "== $name"; \
+      if ! bash "$suite"; then FAILED=1; fi; \
+    done; \
+    exit $FAILED
+
 [doc('Run all local validation checks (canonical matrix)')]
-validate: test-all
+validate: test-all test-workflows
 
 [doc('Export a local macOS app bundle')]
 build-macos:
