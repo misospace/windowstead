@@ -62,54 +62,13 @@ jobs:
         with:
           ref: ${{ steps.validate.outputs.tag }}
 
+      # The shared action downloads and verifies the pinned Godot binary and
+      # runs every tests/test_*.gd suite. A failing suite's full log is
+      # printed before the step exits non-zero, so a release gate failure is
+      # diagnosable from the step log (#584).
       - uses: ./.github/actions/load-godot-toolchain
-        id: godot-config
-
-      - name: Download Godot
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p .tools
-          curl -fsSL "${{ steps.godot-config.outputs.linux_url }}" -o /tmp/godot_linux.zip
-          printf '%s  %s\n' "${{ steps.godot-config.outputs.linux_sha256 }}" /tmp/godot_linux.zip | shasum -a 256 -c -
-          unzip -oq /tmp/godot_linux.zip -d .tools/
-          chmod +x .tools/Godot_v${{ steps.godot-config.outputs.version }}-${{ steps.godot-config.outputs.status }}_linux.x86_64
-
-      - name: Run script tests
-        shell: bash
-        run: |
-          set -euo pipefail
-          ./.tools/Godot_v${{ steps.godot-config.outputs.version }}-${{ steps.godot-config.outputs.status }}_linux.x86_64 --headless --path . --script res://tests/test_runner.gd > tests.log 2>&1
-          SCRIPT_EXIT=$?
-          cat tests.log
-          if [ $SCRIPT_EXIT -ne 0 ]; then
-            echo "::error::Script tests failed — aborting release"
-            exit 1
-          fi
-
-      - name: Run E2E gameplay flow tests
-        shell: bash
-        run: |
-          set -euo pipefail
-          ./.tools/Godot_v${{ steps.godot-config.outputs.version }}-${{ steps.godot-config.outputs.status }}_linux.x86_64 --headless --path . --script res://tests/test_e2e.gd > e2e-tests.log 2>&1
-          E2E_EXIT=$?
-          cat e2e-tests.log
-          if [ $E2E_EXIT -ne 0 ]; then
-            echo "::error::E2E tests failed — aborting release"
-            exit 1
-          fi
-
-      - name: Run layout regression tests
-        shell: bash
-        run: |
-          set -euo pipefail
-          ./.tools/Godot_v${{ steps.godot-config.outputs.version }}-${{ steps.godot-config.outputs.status }}_linux.x86_64 --headless --path . --script res://tests/test_layout_math.gd > layout-tests.log 2>&1
-          LAYOUT_EXIT=$?
-          cat layout-tests.log
-          if [ $LAYOUT_EXIT -ne 0 ]; then
-            echo "::error::Layout regression tests failed — aborting release"
-            exit 1
-          fi
+        with:
+          run_tests: "true"
 
   linux:
     name: Linux export
