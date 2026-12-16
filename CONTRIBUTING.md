@@ -32,7 +32,7 @@ docs/                  # Design, positioning, and workflow documents
 export_presets.cfg     # Linux/Windows/macOS/Web export presets
 ```
 
-The game is modular: one scene, a UI facade, and a scene-free simulation core. `main.gd` drives the tick loop, rendering, worker motion, and UI wiring. `colony_sim.gd` owns the colony state dictionary and all worker/task/economy logic, and runs without any UI nodes. The remaining modules hold pure, testable logic that never touches the scene tree. `game_state.gd` handles persistence (desktop `user://` or web `localStorage`) and is the project's only autoload.
+The game is modular: one scene, a UI facade, and a scene-free simulation core. `main.gd` drives the tick loop, rendering, worker motion, and UI wiring. `colony_sim.gd` owns the colony state dictionary and all worker/task/economy logic, and runs without any UI nodes. The remaining modules hold pure, testable logic. `dock_theme.gd` is the exception: it applies theme overrides to controls it resolves under the dock root node it is given, while holding no scene references of its own. `game_state.gd` handles persistence (desktop `user://` or web `localStorage`) and is the project's only autoload.
 
 | Script | Role |
 |--------|------|
