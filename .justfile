@@ -68,7 +68,7 @@ test-all:
     done; \
     exit $FAILED
 
-[doc('Run the shell workflow test suites (tests/test_*.sh, required CI jobs)')]
+[doc('Run the shell workflow test suites (tests/test_*.sh, required CI jobs; needs python3, node, git, and jq on PATH)')]
 test-workflows:
     FAILED=0; \
     for suite in '{{ justfile_dir() }}'/tests/test_*.sh; do \
