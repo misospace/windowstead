@@ -1,5 +1,7 @@
 extends "res://tests/test_case.gd"
 
+const ColonySim := preload("res://scripts/colony_sim.gd")
+
 # =============================================================================
 # End-to-end gameplay flow tests for Windowstead core colony interactions.
 #
@@ -45,18 +47,7 @@ func flow_boot_and_bootstrap() -> void:
 		"save_version": 1,
 	}
 
-	# Seed tiles (same algorithm as main.gd seed_tile)
-	for y in range(30):
-		for x in range(5):
-			var key := int((x * 13 + y * 7 + x * y) % 14)
-			var tile := {"kind": "ground", "amount": 0, "resource": "", "build_kind": ""}
-			if key == 0 or key == 3:
-				tile = {"kind": "tree", "amount": 6, "resource": "wood", "build_kind": ""}
-			elif key == 6 or key == 8:
-				tile = {"kind": "rock", "amount": 5, "resource": "stone", "build_kind": ""}
-			elif key == 11:
-				tile = {"kind": "berries", "amount": 4, "resource": "food", "build_kind": ""}
-			state.tiles.append(tile)
+	_seed_tiles(state, 5, 30)
 
 	# Stockpile
 	state.tiles[2 * 5 + 1] = {"kind": "stockpile", "amount": 0, "resource": "", "build_kind": ""}
@@ -122,18 +113,7 @@ func flow_save_and_reload() -> void:
 		"save_version": 1,
 	}
 
-	# Seed tiles
-	for y in range(30):
-		for x in range(5):
-			var key := int((x * 13 + y * 7 + x * y) % 14)
-			var tile := {"kind": "ground", "amount": 0, "resource": "", "build_kind": ""}
-			if key == 0 or key == 3:
-				tile = {"kind": "tree", "amount": 6, "resource": "wood", "build_kind": ""}
-			elif key == 6 or key == 8:
-				tile = {"kind": "rock", "amount": 5, "resource": "stone", "build_kind": ""}
-			elif key == 11:
-				tile = {"kind": "berries", "amount": 4, "resource": "food", "build_kind": ""}
-			state.tiles.append(tile)
+	_seed_tiles(state, 5, 30)
 	state.tiles[2 * 5 + 1] = {"kind": "stockpile", "amount": 0, "resource": "", "build_kind": ""}
 
 	# Save
@@ -193,17 +173,7 @@ func flow_tick_simulation() -> void:
 	}
 
 	# Seed tiles with a tree near stockpile for easy gathering
-	for y in range(30):
-		for x in range(5):
-			var key := int((x * 13 + y * 7 + x * y) % 14)
-			var tile := {"kind": "ground", "amount": 0, "resource": "", "build_kind": ""}
-			if key == 0 or key == 3:
-				tile = {"kind": "tree", "amount": 6, "resource": "wood", "build_kind": ""}
-			elif key == 6 or key == 8:
-				tile = {"kind": "rock", "amount": 5, "resource": "stone", "build_kind": ""}
-			elif key == 11:
-				tile = {"kind": "berries", "amount": 4, "resource": "food", "build_kind": ""}
-			state.tiles.append(tile)
+	_seed_tiles(state, 5, 30)
 
 	# Place a tree right next to stockpile for easy access
 	state.tiles[1 * 5 + 1] = {"kind": "tree", "amount": 5, "resource": "wood", "build_kind": ""}
@@ -254,18 +224,7 @@ func flow_build_placement() -> void:
 		"save_version": 1,
 	}
 
-	# Seed tiles
-	for y in range(30):
-		for x in range(5):
-			var key := int((x * 13 + y * 7 + x * y) % 14)
-			var tile := {"kind": "ground", "amount": 0, "resource": "", "build_kind": ""}
-			if key == 0 or key == 3:
-				tile = {"kind": "tree", "amount": 6, "resource": "wood", "build_kind": ""}
-			elif key == 6 or key == 8:
-				tile = {"kind": "rock", "amount": 5, "resource": "stone", "build_kind": ""}
-			elif key == 11:
-				tile = {"kind": "berries", "amount": 4, "resource": "food", "build_kind": ""}
-			state.tiles.append(tile)
+	_seed_tiles(state, 5, 30)
 	state.tiles[2 * 5 + 1] = {"kind": "stockpile", "amount": 0, "resource": "", "build_kind": ""}
 
 	# Queue a hut (costs: 6 wood, 2 stone)
@@ -355,18 +314,7 @@ func flow_anchor_switching() -> void:
 		"save_version": 1,
 	}
 
-	# Seed tiles for bottom anchor (30x5 grid)
-	for y in range(5):
-		for x in range(30):
-			var key := int((x * 13 + y * 7 + x * y) % 14)
-			var tile := {"kind": "ground", "amount": 0, "resource": "", "build_kind": ""}
-			if key == 0 or key == 3:
-				tile = {"kind": "tree", "amount": 6, "resource": "wood", "build_kind": ""}
-			elif key == 6 or key == 8:
-				tile = {"kind": "rock", "amount": 5, "resource": "stone", "build_kind": ""}
-			elif key == 11:
-				tile = {"kind": "berries", "amount": 4, "resource": "food", "build_kind": ""}
-			state.tiles.append(tile)
+	_seed_tiles(state, 5, 30)
 	state.tiles[2 * 5 + 1] = {"kind": "stockpile", "amount": 0, "resource": "", "build_kind": ""}
 
 	gs.save_game(state)
@@ -413,18 +361,7 @@ func flow_priority_order() -> void:
 		"save_version": 1,
 	}
 
-	# Seed tiles
-	for y in range(30):
-		for x in range(5):
-			var key := int((x * 13 + y * 7 + x * y) % 14)
-			var tile := {"kind": "ground", "amount": 0, "resource": "", "build_kind": ""}
-			if key == 0 or key == 3:
-				tile = {"kind": "tree", "amount": 6, "resource": "wood", "build_kind": ""}
-			elif key == 6 or key == 8:
-				tile = {"kind": "rock", "amount": 5, "resource": "stone", "build_kind": ""}
-			elif key == 11:
-				tile = {"kind": "berries", "amount": 4, "resource": "food", "build_kind": ""}
-			state.tiles.append(tile)
+	_seed_tiles(state, 5, 30)
 	state.tiles[2 * 5 + 1] = {"kind": "stockpile", "amount": 0, "resource": "", "build_kind": ""}
 
 	gs.save_game(state)
@@ -535,3 +472,15 @@ func run_tests() -> void:
 func load_game_state() -> Node:
 	var gs_script := load("res://scripts/game_state.gd")
 	return gs_script.new()
+
+
+## Seed state.tiles the way the sim bootstraps them — ColonySim.seed_tile()
+## over a cols x rows strip. One copy of the fixture layout; the flows used
+## to inline the same hash/branch ladder six times.
+func _seed_tiles(state: Dictionary, cols: int, rows: int) -> void:
+	# seed_tile() reads only its argument and Constants, so one bare instance
+	# serves the whole strip.
+	var sim := ColonySim.new()
+	for y in range(rows):
+		for x in range(cols):
+			state.tiles.append(sim.seed_tile(Vector2i(x, y)))
