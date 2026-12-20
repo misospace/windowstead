@@ -18,9 +18,10 @@ extends "res://tests/test_case.gd"
 ## once the #594 gate has blocked a reset (issue #601), and the reveal ends
 ## with the block: confirmed delete, successful New Game, Load Game, or
 ## restore. A confirmed delete also discards the in-memory colony so the
-## quit flush cannot write the deleted save back (PR #604 review); a save
-## removed outside the app while the confirmation is open is never reported
-## as deleted.
+## quit flush cannot write the deleted save back (PR #604 review), and a
+## blocked reset discards it the same way (PR #599 review); a save removed
+## outside the app while the confirmation is open is never reported as
+## deleted.
 ##
 ## Developer data safety (issue #521 review convention): the suite must
 ## never delete the developer's own user:// backups, the only recovery
@@ -65,9 +66,11 @@ func run_tests() -> void:
 	# ready (issue #521 review convention). A run that died mid-suite
 	# leaves them in the stash; setup returns them before stashing again.
 	# If stashing is impossible the suite refuses to run rather than risk
-	# deleting them — the crash-recovery journal from the capture above
-	# keeps the data safe until the next run.
+	# deleting them. The abort changed no player data, so the journal the
+	# capture wrote is dropped instead of left to replay stale data over
+	# later progress (PR #599 review).
 	if not _stash_preexisting_backups():
+		discard_pending_user_data()
 		print("SETUP FAILED: developer backups could not be stashed; refusing to run")
 		quit(1)
 		return
@@ -94,6 +97,7 @@ func run_tests() -> void:
 	await _escape_dismisses_delete_confirm()
 	await _confirm_after_an_external_delete_claims_no_deletion()
 	await _confirm_after_an_external_replace_cancels()
+	await _blocked_reset_discards_colony_against_quit_flush()
 
 	_delete_suite_backups()
 	main.queue_free()
@@ -478,6 +482,45 @@ func _confirm_after_an_external_replace_cancels() -> void:
 		"the cancelled delete creates no backup")
 
 
+## Flow 12 (PR #599 review): a blocked reset leaves the live save on disk,
+## but the in-memory colony must not survive it either. A newer save can land
+## on disk while the menu is up; the quit flush (exit_game, window close, web
+## unload -> persist(true)) would otherwise write the stale colony over it.
+## The blocked reset discards the colony, like a confirmed delete.
+func _blocked_reset_discards_colony_against_quit_flush() -> void:
+	print("")
+	print("--- blocked reset discards the colony against the quit flush (PR #599 review) ---")
+	_reset_session("bottom")
+	game_state.save_game(_previous_colony_save())
+	if not assert_true(main.load_saved_game(),
+			"fixture: the colony loads through the normal path"):
+		return
+	# A newer save lands on disk while the loaded colony stays in memory —
+	# open_startup_menu() clears game_active and leaves state alone.
+	var replacement := _previous_colony_save()
+	replacement["tick"] = PREVIOUS_TICK + 1
+	game_state.save_game(replacement)
+	var live_text := _read_text(SAVE_PATH)
+	main.open_startup_menu()
+
+	var autoload_state := _autoload_game_state()
+	var previous_hook: Callable = autoload_state._copy_write_hook
+	autoload_state._copy_write_hook = func(_tmp_path: String, _content: String) -> bool: return false
+
+	main._on_startup_new_game()
+	autoload_state._copy_write_hook = previous_hook
+
+	if not assert_true(_events_mention("could not be backed up"),
+			"fixture: the gate blocked the reset over the newer save"):
+		return
+	assert_false(main.has_persistable_colony(),
+		"the blocked reset discards the in-memory colony")
+	# The flush exit_game(), window close, and the web unload all run.
+	main.persist(true)
+	assert_eq(_read_text(SAVE_PATH), live_text,
+		"the quit flush does not write the stale colony over the live save")
+
+
 ## Put the session in a known startup state: bottom anchor, no colony in
 ## memory, no save or suite backups on disk (the developer's own backups
 ## stay hidden in the stash directory).
@@ -525,8 +568,9 @@ func _backup_file_names(dir: DirAccess) -> Array[String]:
 ## Move every pre-existing backup into a subdirectory list_backups() cannot
 ## see, instead of deleting it. Also returns the stash left behind by a
 ## previously interrupted run before stashing again. Returns false when a
-## backup could not be stashed: a backup left at the user:// root would be
-## deleted by the suite's own cleanup, so the caller must refuse to run.
+## backup could not be stashed, after rolling any partial moves back so no
+## backup stays hidden: a backup left at the user:// root would be deleted
+## by the suite's own cleanup, so the caller must refuse to run.
 func _stash_preexisting_backups() -> bool:
 	var dir := DirAccess.open("user://")
 	if dir == null:
@@ -540,6 +584,9 @@ func _stash_preexisting_backups() -> bool:
 		var err := dir.rename(backup_name, "%s/%s" % [STASH_DIR_NAME, backup_name])
 		if err != OK:
 			print("STASH FAILED: cannot move %s (%s)" % [backup_name, error_string(err)])
+			# Roll the partial stash back: hidden backups would be invisible
+			# to Restore Backup once the caller drops the journal (PR #599).
+			_return_stashed_backups()
 			return false
 	return true
 

@@ -327,6 +327,8 @@ func _on_startup_new_game() -> void:
 	var had_live_save := GameState.has_live_save()
 	var backup_path: String = GameState.backup_save()
 	if had_live_save and backup_path.is_empty():
+		# Discard the loaded colony like a confirmed delete: the quit flush must not write it over the un-backable live save.
+		state = {}
 		_reveal_delete_save()
 		_push_startup_notice("New Game cancelled: the existing save could not be backed up, so nothing was changed. Free up space or check the save file, then try again — or use Delete Save to clear the un-backable save.")
 		return
