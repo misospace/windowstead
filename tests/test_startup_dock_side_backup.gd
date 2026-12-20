@@ -32,6 +32,10 @@ const STASH_DIR_NAME := "startup_dock_side_backup_suite_stash"
 ## cannot strand a probe that a later capture would adopt as player data.
 const PROBE_STASH_DIR_NAME := "stash_return_probe_suite_stash"
 const PROBE_FILE_NAME := "stash-return-probe.save"
+## Unix permission masks for the blocked-rewrite probe (GDScript has no octal
+## literals): 292 == 0o444 read-only, 420 == 0o644 owner read-write.
+const PERM_READ_ONLY := 292
+const PERM_READ_WRITE := 420
 ## A tick value no bootstrapped colony can produce, so a recovered save is
 ## unmistakably the pre-change colony.
 const PREVIOUS_TICK := 99
@@ -399,10 +403,10 @@ func _stash_return_resolves_root_collision() -> void:
 		return
 	_write_bytes(stash_path, PackedByteArray([0x61, 0xC3, 0x62]))
 	_write_bytes(root_path, PackedByteArray([0x61, 0xEF, 0xBF, 0xBD, 0x62]))
-	var denied := FileAccess.set_unix_permissions(root_path, 0o444) == OK
+	var denied := FileAccess.set_unix_permissions(root_path, PERM_READ_ONLY) == OK
 	var blocked := denied and FileAccess.open(root_path, FileAccess.WRITE) == null
 	if not blocked:
-		FileAccess.set_unix_permissions(root_path, 0o644)
+		FileAccess.set_unix_permissions(root_path, PERM_READ_WRITE)
 		_clear_probe_fixtures()
 		print("--- blocked-rewrite case skipped: this account cannot deny writes ---")
 		return
@@ -411,7 +415,7 @@ func _stash_return_resolves_root_collision() -> void:
 		"a blocked root rewrite leaves the root file untouched")
 	assert_true(_read_file_bytes(stash_path) == PackedByteArray([0x61, 0xC3, 0x62]),
 		"a blocked root rewrite keeps the stashed original")
-	FileAccess.set_unix_permissions(root_path, 0o644)
+	FileAccess.set_unix_permissions(root_path, PERM_READ_WRITE)
 	_clear_probe_fixtures()
 
 
