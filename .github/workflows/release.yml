@@ -515,18 +515,53 @@ jobs:
               exit 1
             fi
           done
-          # Roll back to an asset-free release if an upload fails, so a partial
-          # asset set is never left published (#453). Every expected asset name
-          # is deleted unconditionally — not only the ones this run uploaded and
-          # without consulting the release's asset list first, so a listing
-          # failure cannot skip the sweep — covering assets uploaded earlier in
-          # the loop and pre-existing assets left by an earlier failed publish.
-          # Deleting an asset that is not attached fails harmlessly. The sweep
-          # is then verified against the release's actual asset list: anything
-          # still attached fails the job loudly instead of being ignored.
-          # Re-running this job re-uploads everything with --clobber.
+          # Snapshot what the release already carries before touching it, so a
+          # rollback can tell this attempt's uploads apart from an asset set
+          # published by an earlier run.
+          if ! PRE_EXISTING="$(gh release view "${{ env.RELEASE_TAG }}" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' 2>/dev/null)"; then
+            echo "::error::Could not list the assets already on ${{ env.RELEASE_TAG }} — refusing to upload: a failed rollback could not tell leftovers it must sweep apart from live downloads it must keep"
+            exit 1
+          fi
+          # Roll back to an asset-free release if an upload fails while the
+          # release was not already complete, so a partial asset set is never
+          # left published (#453). Every expected asset name is deleted
+          # unconditionally — not only the ones this run uploaded and without
+          # consulting the release's asset list first, so a listing failure
+          # cannot skip the sweep — covering assets uploaded earlier in the
+          # loop and leftovers from an earlier failed publish. Deleting an
+          # asset that is not attached fails harmlessly, and the sweep is then
+          # verified against the release's actual asset list: anything still
+          # attached fails the job loudly instead of being ignored. A rerun
+          # onto a release that already had the complete verified set keeps
+          # that set in place (#596); its downloads must not go offline just
+          # because this attempt failed. Re-running this job re-uploads
+          # everything with --clobber.
           rollback_uploads() {
-            local asset name listed remaining
+            local asset name listed remaining complete_before=1
+            for asset in "${ASSETS[@]}"; do
+              name="$(basename "$asset")"
+              if ! printf '%s\n' "$PRE_EXISTING" | grep -qxF -e "$name"; then
+                complete_before=0
+              fi
+            done
+            if [ "$complete_before" -eq 1 ]; then
+              echo "::warning::Upload failed, but ${{ env.RELEASE_TAG }} already carried the complete asset set before this run — leaving it in place"
+              # A failed --clobber upload can detach the asset it replaced, so
+              # confirm the set survived and point at the fix if it did not.
+              if listed="$(gh release view "${{ env.RELEASE_TAG }}" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' 2>/dev/null)"; then
+                remaining=0
+                for asset in "${ASSETS[@]}"; do
+                  name="$(basename "$asset")"
+                  if ! printf '%s\n' "$listed" | grep -qxF -e "$name"; then
+                    echo "::error::$name was detached by the failed upload and is missing from ${{ env.RELEASE_TAG }} — re-run this workflow to restore it"
+                    remaining=1
+                  fi
+                done
+                return "$remaining"
+              fi
+              echo "::warning::The assets on ${{ env.RELEASE_TAG }} could not be listed after the failed upload — verify them manually before the next rerun"
+              return 0
+            fi
             for asset in "${ASSETS[@]}"; do
               name="$(basename "$asset")"
               echo "::warning::Upload failed — removing release asset $name from ${{ env.RELEASE_TAG }}"
@@ -550,7 +585,7 @@ jobs:
           }
           for asset in "${ASSETS[@]}"; do
             if ! gh release upload "${{ env.RELEASE_TAG }}" "$asset" --clobber --repo "$GITHUB_REPOSITORY"; then
-              rollback_uploads || echo "::error::Rollback could not confirm an asset-free release — inspect ${{ env.RELEASE_TAG }} manually before re-running"
+              rollback_uploads || echo "::error::Rollback could not confirm a healthy release — inspect ${{ env.RELEASE_TAG }} manually before re-running"
               exit 1
             fi
           done
