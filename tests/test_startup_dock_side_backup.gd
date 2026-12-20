@@ -19,10 +19,14 @@ extends "res://tests/test_case.gd"
 ## recovery path for a real save. Setup MOVES every pre-existing backup
 ## into a subdirectory list_backups() cannot see and teardown moves them
 ## back byte-exactly; the suite only ever deletes backup files it recorded
-## creating itself, an incomplete stash return fails the run rather than
-## passing over hidden originals, its teardown restore skips backups
-## entirely, and setup captures after stashing with the journal flagged
-## stash-owned, so crash replay never touches backups (PR #607 review).
+## creating itself — ownership comes from the action's own event report,
+## never from a directory diff — an incomplete stash return fails the run
+## rather than passing over hidden originals, its teardown restore skips
+## backups entirely, setup captures after stashing with the journal flagged
+## stash-owned so crash replay never touches backups, foreign backups are
+## quarantined out of production pruning's view while a backup-creating
+## action runs, and probe fixtures reserve fresh names instead of writing
+## fixed ones (PR #607 review).
 
 const SAVE_PATH := "user://windowstead.save"
 const SETTINGS_PATH := "user://windowstead.settings"
@@ -31,6 +35,10 @@ const SETTINGS_PATH := "user://windowstead.settings"
 const BACKUP_PREFIX := "windowstead-backup-"
 ## Must NOT start with BACKUP_PREFIX, or list_backups() would still see it.
 const STASH_DIR_NAME := "startup_dock_side_backup_suite_stash"
+## Quarantine for root backups the suite did not record creating, used while
+## a backup-creating action runs so production pruning cannot reach them.
+## Also free of BACKUP_PREFIX, for the same reason as the stash.
+const ISOLATION_DIR_NAME := "backup_prune_isolation_suite_stash"
 ## A scratch stash the return test drives without touching the real one. Its
 ## file name deliberately carries no BACKUP_PREFIX, so an interrupted run
 ## cannot strand a probe that a later capture would adopt as player data.
@@ -109,8 +117,13 @@ func run_tests() -> void:
 	_stash_refusal_rolls_back_partial_moves()
 	_journal_replay_honors_stash_ownership()
 	_cleanup_keeps_backups_the_suite_did_not_create()
+	await _backup_creation_cannot_prune_foreign_backups()
 
 	_delete_suite_backups()
+	# Heal any isolation leftover (an early-returned test or a crashed run)
+	# so the developer's mid-run copies are back at the root before the
+	# stash return merges everything (PR #607 review).
+	_restore_isolated_backups()
 	main.queue_free()
 	game_state.queue_free()
 	# The stash owns the developer's backups: restore the player files without
@@ -166,10 +179,12 @@ func _orientation_change_backs_up_existing_save() -> void:
 		return
 	assert_eq(game_state.list_backups().size(), 0, "fixture: no backups yet")
 
-	var names_before_change := _backup_file_names_at_root()
+	if not assert_true(_isolate_foreign_backups(),
+			"foreign backups are quarantined before the backup-creating action"):
+		return
 	_select_dock_option(DOCK_OPTION_RIGHT)
 	await process_frame
-	_note_backups_created_since(names_before_change)
+	_note_backups_reported_by_events("Backup saved before the change: ")
 
 	var overwritten: Dictionary = game_state.load_game()
 	assert_eq(int(overwritten.get("tick", -1)), 0,
@@ -201,10 +216,12 @@ func _bootstrapped_colony_locks_further_orientation_changes() -> void:
 	_reset_session("bottom")
 	game_state.save_game(_previous_colony_save())
 
-	var names_before_change := _backup_file_names_at_root()
+	if not assert_true(_isolate_foreign_backups(),
+			"foreign backups are quarantined before the backup-creating action"):
+		return
 	_select_dock_option(DOCK_OPTION_RIGHT)
 	await process_frame
-	_note_backups_created_since(names_before_change)
+	_note_backups_reported_by_events("Backup saved before the change: ")
 	if not assert_eq(game_state.list_backups().size(), 1,
 			"fixture: first change took the one backup"):
 		return
@@ -279,10 +296,12 @@ func _new_game_backs_up_and_surfaces_notice() -> void:
 	game_state.save_game(_previous_colony_save())
 
 	main.select_startup_anchor("bottom")
-	var names_before_reset := _backup_file_names_at_root()
+	if not assert_true(_isolate_foreign_backups(),
+			"foreign backups are quarantined before the backup-creating action"):
+		return
 	main._on_startup_new_game()
 	await process_frame
-	_note_backups_created_since(names_before_reset)
+	_note_backups_reported_by_events("Backup saved before reset: ")
 
 	assert_eq(game_state.list_backups().size(), 1,
 		"new game creates exactly one backup")
@@ -304,6 +323,9 @@ func _captured_user_data_restores_verbatim() -> void:
 	print("")
 	print("--- teardown restores the save and backups it captured (PR #518 review) ---")
 	_reset_session("bottom")
+	if not assert_true(_isolate_foreign_backups(),
+			"foreign backups are quarantined before the backup-creating action"):
+		return
 	game_state.save_game(_previous_colony_save())
 	var first_backup: String = String(game_state.backup_save())
 	_note_created_backup(first_backup)
@@ -352,6 +374,9 @@ func _zero_byte_user_files_restore_verbatim() -> void:
 	print("")
 	print("--- zero-byte captures restore, run-created files cleaned up (PR #518 review) ---")
 	_reset_session("bottom")
+	if not assert_true(_isolate_foreign_backups(),
+			"foreign backups are quarantined before the backup-creating action"):
+		return
 	# Absent at capture: a save the run writes there must not survive.
 	var fresh_capture := capture_user_data()
 	game_state.save_game(_previous_colony_save())
@@ -359,9 +384,13 @@ func _zero_byte_user_files_restore_verbatim() -> void:
 	assert_false(FileAccess.file_exists(SAVE_PATH),
 		"save created after an absent capture is cleaned up")
 	_write_text(SAVE_PATH, "")
-	var zero_backup_path := "user://%szero-byte.save" % BACKUP_PREFIX
+	var zero_backup_name := _reserve_probe_backup_name("zero-byte")
+	if not assert_true(not zero_backup_name.is_empty(),
+			"fixture: a free zero-byte probe name was reserved"):
+		return
+	var zero_backup_path := "user://%s" % zero_backup_name
 	_write_text(zero_backup_path, "")
-	_note_created_backup(zero_backup_path)
+	_note_created_backup(zero_backup_name)
 	if not assert_true(FileAccess.file_exists(SAVE_PATH)
 			and FileAccess.file_exists(zero_backup_path),
 			"fixture: zero-byte save and backup on disk"):
@@ -558,7 +587,11 @@ func _journal_replay_honors_stash_ownership() -> void:
 	# developer moved out of the stash after a crash, and no stray probes.
 	_delete_suite_backups()
 	_clear_probe_fixtures()
-	var replay_backup_name := "%sreplay-probe.save" % BACKUP_PREFIX
+	var replay_backup_name := _reserve_probe_backup_name("replay-probe")
+	if not assert_true(not replay_backup_name.is_empty(),
+			"fixture: a free replay probe name was reserved"):
+		_clear_probe_fixtures()
+		return
 	_write_text("user://%s" % replay_backup_name, "moved out of the stash")
 	_note_created_backup(replay_backup_name)
 	if not assert_true(dir.make_dir(PROBE_STASH_DIR_NAME) == OK,
@@ -599,20 +632,78 @@ func _journal_replay_honors_stash_ownership() -> void:
 
 ## Backup-prefixed files the suite cannot prove it created are left alone by
 ## cleanup: a backup copied into user:// during the run must survive every
-## reset and the teardown sweep (PR #607 review). The probe removes its own
-## file explicitly, the way a developer's file would never be removed.
+## reset and the teardown sweep (PR #607 review). The probe reserves a fresh
+## name instead of writing a fixed one, so it can never truncate or delete a
+## backup a developer imported under that name, and it removes its own file
+## only after verifying the bytes are still the probe's.
 func _cleanup_keeps_backups_the_suite_did_not_create() -> void:
 	print("")
 	print("--- cleanup keeps backups the suite did not create (PR #607 review) ---")
 	_delete_suite_backups()
-	var foreign_name := "%sforeign-probe.save" % BACKUP_PREFIX
-	_write_text("user://%s" % foreign_name, "developer backup dropped mid-run")
+	var foreign_name := _reserve_probe_backup_name("foreign-probe")
+	if not assert_true(not foreign_name.is_empty(),
+			"fixture: a free foreign probe name was reserved"):
+		return
+	var foreign_text := "developer backup dropped mid-run"
+	_write_text("user://%s" % foreign_name, foreign_text)
 	_delete_suite_backups()
 	assert_true(FileAccess.file_exists("user://%s" % foreign_name),
 			"an unrecorded backup survives the suite cleanup")
-	var dir := DirAccess.open("user://")
-	if dir != null:
-		dir.remove(foreign_name)
+	_delete_probe_backup_if_mine(foreign_name, foreign_text)
+
+
+## Production pruning isolation (PR #607 review): backup_save() deletes the
+## oldest root backups beyond MAX_BACKUPS, and pruning cannot tell a
+## developer's mid-run copy from the suite's own. Five unrecorded backups sit
+## at the root when a backup-creating action runs: quarantine keeps them out
+## of pruning's view, and only the action's own event report — never a
+## directory diff — may claim a backup for cleanup.
+func _backup_creation_cannot_prune_foreign_backups() -> void:
+	print("")
+	print("--- backup creation cannot prune foreign backups (PR #607 review) ---")
+	_delete_suite_backups()
+	var foreign_text := "foreign backup for the pruning probe"
+	var foreign_names: Array[String] = []
+	for i in range(5):
+		var foreign_name := _reserve_probe_backup_name("prune-probe")
+		if not assert_true(not foreign_name.is_empty(),
+				"fixture: a free foreign probe name was reserved"):
+			return
+		_write_text("user://%s" % foreign_name, foreign_text)
+		foreign_names.append(foreign_name)
+	_reset_session("bottom")
+	game_state.save_game(_previous_colony_save())
+	if not assert_true(_isolate_foreign_backups(),
+			"foreign backups are quarantined before the backup-creating action"):
+		# The probe's own files stay at the root only if they were never
+		# moved; remove them (content-verified) so a failed run leaves no
+		# probe footprint behind.
+		for foreign_name in foreign_names:
+			_delete_probe_backup_if_mine(foreign_name, foreign_text)
+		return
+	_select_dock_option(DOCK_OPTION_RIGHT)
+	await process_frame
+	_note_backups_reported_by_events("Backup saved before the change: ")
+	assert_eq(game_state.list_backups().size(), 1,
+		"the action created one backup and pruning reached nothing else")
+	_restore_isolated_backups()
+	var survivors := 0
+	for foreign_name in foreign_names:
+		if FileAccess.file_exists("user://%s" % foreign_name):
+			survivors += 1
+	assert_eq(survivors, foreign_names.size(),
+		"every foreign backup survived the backup-creating action")
+	# Cleanup claims only what the action's event reported: the action's
+	# backup goes, the foreign files stay.
+	_delete_suite_backups()
+	survivors = 0
+	for foreign_name in foreign_names:
+		if FileAccess.file_exists("user://%s" % foreign_name):
+			survivors += 1
+	assert_eq(survivors, foreign_names.size(),
+		"cleanup never claims a backup it did not create")
+	for foreign_name in foreign_names:
+		_delete_probe_backup_if_mine(foreign_name, foreign_text)
 
 
 ## Remove every probe fixture (root file and probe stash with contents) so an
@@ -640,6 +731,33 @@ func _clear_probe_fixtures() -> void:
 		dir.remove(PROBE_STASH_DIR_NAME)
 
 
+## Reserve a backup-prefixed name that exists neither at the root nor in the
+## suite's creation ledger, so a probe never truncates or deletes a backup a
+## developer imported under a fixed name during the run (PR #607 review).
+## Returns "" when no free name could be reserved.
+func _reserve_probe_backup_name(stem: String) -> String:
+	for attempt in range(64):
+		var candidate := "%s%s.save" % [BACKUP_PREFIX, stem]
+		if attempt > 0:
+			candidate = "%s%s-%d.save" % [BACKUP_PREFIX, stem, attempt + 1]
+		if not FileAccess.file_exists("user://%s" % candidate) \
+				and not _suite_created_backups.has(candidate):
+			return candidate
+	return ""
+
+
+## Delete a probe backup only after verifying it still holds the probe's
+## bytes, so a file swapped in under a reserved name is never deleted
+## (PR #607 review).
+func _delete_probe_backup_if_mine(name: String, expected_text: String) -> void:
+	if _read_text("user://%s" % name) != expected_text:
+		print("probe note: %s no longer holds the probe bytes; leaving it in place" % name)
+		return
+	var dir := DirAccess.open("user://")
+	if dir != null:
+		dir.remove(name)
+
+
 ## Put the session in a known startup state: the given dock anchor applied,
 ## no colony in memory, and no save or suite backups on disk (the developer's
 ## own backups stay hidden in the stash directory).
@@ -662,10 +780,9 @@ func _select_dock_option(index: int) -> void:
 	main.dock_side_option.item_selected.emit(index)
 
 
-## Bare names of backups this suite wrote itself or watched appear directly
-## after one of its own creation triggers. Cleanup deletes only these, so a
-## backup a developer drops into user:// mid-run is never removed (PR #607
-## review).
+## Bare names of backups this suite wrote itself or that its own actions
+## named in their event report. Cleanup deletes only these, so a backup a
+## developer drops into user:// mid-run is never removed (PR #607 review).
 var _suite_created_backups := {}
 
 
@@ -675,17 +792,23 @@ func _note_created_backup(name_or_path: String) -> void:
 		_suite_created_backups[bare_name] = true
 
 
-func _note_backups_created_since(before: Array[String]) -> void:
-	for backup_name in _backup_file_names_at_root():
-		if not before.has(backup_name):
-			_note_created_backup(backup_name)
-
-
-func _backup_file_names_at_root() -> Array[String]:
-	var dir := DirAccess.open("user://")
-	if dir == null:
-		return []
-	return _backup_file_names(dir)
+## Records the exact backup file a production action reported in its event
+## log ("Backup saved before ...: <name>"). Ownership comes from the
+## action's own report, not from a directory diff: a backup a developer
+## copies into user:// during the action window is never claimed (PR #607
+## review).
+func _note_backups_reported_by_events(prefix: String) -> void:
+	var events: Array = main.state.get("events", [])
+	for entry in events:
+		if not (entry is Dictionary):
+			continue
+		var text := String(entry.get("text", ""))
+		if not text.begins_with(prefix):
+			continue
+		var file_name := text.substr(prefix.length()).strip_edges()
+		if not file_name.is_empty():
+			_note_created_backup(file_name)
+			return
 
 
 ## Delete only the backups this suite recorded as its own. The developer's
@@ -711,6 +834,78 @@ func _backup_file_names(dir: DirAccess) -> Array[String]:
 		entry = dir.get_next()
 	dir.list_dir_end()
 	return names
+
+
+## Move every root backup the suite did not record creating into the
+## isolation directory before a backup-creating action runs: backup_save()
+## prunes the oldest root backups beyond MAX_BACKUPS, and pruning cannot
+## tell a developer's mid-run copy from the suite's own (PR #607 review).
+## Isolation lasts until the teardown restore, so isolated files never meet
+## a later test's zero-backup assertion and a crashed run's leftover heals
+## at the next successful teardown. Returns false when the directory is a
+## link, cannot be created, or a move fails — a failed move rolls the
+## partial isolation back, leaving the root inventory untouched, and the
+## caller must then skip the action rather than let pruning reach the root.
+func _isolate_foreign_backups() -> bool:
+	var dir := DirAccess.open("user://")
+	if dir == null:
+		return false
+	if dir.is_link(ISOLATION_DIR_NAME):
+		# Moving through a linked path would file developer data in a
+		# directory the suite does not control (PR #607 review).
+		print("ISOLATION FAILED: %s is a link, not a suite-controlled directory" % ISOLATION_DIR_NAME)
+		return false
+	var mk := dir.make_dir(ISOLATION_DIR_NAME)
+	if mk != OK and mk != ERR_ALREADY_EXISTS:
+		print("ISOLATION FAILED: cannot create %s (%s)" % [ISOLATION_DIR_NAME, error_string(mk)])
+		return false
+	var moved: Array[String] = []
+	for backup_name in _backup_file_names(dir):
+		if _suite_created_backups.has(backup_name):
+			continue
+		var dest := "%s/%s" % [ISOLATION_DIR_NAME, backup_name]
+		if FileAccess.file_exists("user://" + dest):
+			# The directory already holds this name (a leftover from an
+			# interrupted run); moving would overwrite it, so refuse.
+			print("ISOLATION FAILED: %s already sits in the isolation directory" % backup_name)
+			_unstash_moved_backups(moved, ISOLATION_DIR_NAME)
+			return false
+		if dir.rename(backup_name, dest) != OK:
+			print("ISOLATION FAILED: cannot move %s aside" % backup_name)
+			_unstash_moved_backups(moved, ISOLATION_DIR_NAME)
+			return false
+		moved.append(backup_name)
+	return true
+
+
+## Move every isolated backup back to the root and remove the isolation
+## directory. A name that reappeared at the root keeps its file: the
+## isolated copy stays in the directory (reported, never overwritten) —
+## the same collision rule the stash return follows (PR #607 review).
+func _restore_isolated_backups() -> void:
+	var dir := DirAccess.open("user://")
+	if dir == null:
+		return
+	if dir.is_link(ISOLATION_DIR_NAME):
+		# A link stands in for someone else's directory: never enumerate
+		# and move through it (PR #607 review).
+		print("ISOLATION NOTE: %s is a link; leaving it and whatever it points at alone" % ISOLATION_DIR_NAME)
+		return
+	var iso := DirAccess.open("user://" + ISOLATION_DIR_NAME)
+	if iso == null:
+		return
+	iso.list_dir_begin()
+	var entry := iso.get_next()
+	while entry != "":
+		if not iso.current_is_dir():
+			if FileAccess.file_exists("user://%s" % entry):
+				print("ISOLATION NOTE: %s reappeared at the root; keeping the isolated copy" % entry)
+			elif iso.rename(entry, "../%s" % entry) != OK:
+				print("ISOLATION NOTE: could not return %s; keeping it isolated" % entry)
+		entry = iso.get_next()
+	iso.list_dir_end()
+	if dir.remove(ISOLATION_DIR_NAME) != OK:
+		print("ISOLATION NOTE: %s still holds files; a later run returns them" % ISOLATION_DIR_NAME)
 
 
 ## Move every pre-existing backup into a subdirectory list_backups() cannot
