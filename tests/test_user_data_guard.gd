@@ -239,22 +239,29 @@ func _restore_never_writes_through_a_link() -> void:
 	if OS.get_name() == "Windows":
 		print("--- link case skipped: this platform cannot create the fixture ---")
 		return
-	var target_path := OS.get_temp_dir().path_join("windowstead-pin522-absent-target.save")
-	_remove_user_path(target_path)
+	# A fresh directory per run holds the link target, so the target is a
+	# path nothing else can occupy and the probe never deletes a file it did
+	# not create (PR #607 review).
+	var fixture_dir := OS.get_temp_dir().path_join(
+			"windowstead-pin522-link-%d-%d" % [OS.get_process_id(), int(Time.get_unix_time_from_system())])
+	var target_path := fixture_dir.path_join("absent-target.save")
+	if not assert_true(DirAccess.make_dir_recursive_absolute(fixture_dir) == OK,
+			"fixture: fresh link fixture directory created"):
+		return
 	_write_user_text(FIXTURE_BACKUP_LINK, "BACKUP-LINK")
 	var captured := capture_user_data()
 	_remove_user_path(FIXTURE_BACKUP_LINK)
 	if not assert_true(_create_link(FIXTURE_BACKUP_LINK, target_path),
 			"fixture: dangling symlink created at a captured backup path"):
 		_remove_link(FIXTURE_BACKUP_LINK)
-		_remove_user_path(target_path)
+		_remove_dir_recursive(fixture_dir)
 		return
 	# The journal an interrupted run left behind: it holds the captured
 	# backup, and the run left a dangling link at that name.
 	var journal_backups: Dictionary = captured["backups"]
 	journal_backups[FIXTURE_BACKUP_LINK] = "BACKUP-LINK"
 	var probe_journal := OS.get_temp_dir().path_join(
-			"windowstead-test-user-data-guard-link-probe.json")
+			"windowstead-test-user-data-guard-link-probe-%d.json" % OS.get_process_id())
 	var journal_file := FileAccess.open(probe_journal, FileAccess.WRITE)
 	if assert_true(journal_file != null, "probe journal file writable"):
 		journal_file.store_string(JSON.stringify(captured))
@@ -276,7 +283,7 @@ func _restore_never_writes_through_a_link() -> void:
 			"the shared occupancy check rejects a link")
 	_remove_link(FIXTURE_BACKUP_LINK)
 	_remove_user_path(probe_journal)
-	_remove_user_path(target_path)
+	_remove_dir_recursive(fixture_dir)
 
 
 ## A directory at a captured path is not a file: a restore must leave it
@@ -286,7 +293,8 @@ func _restore_never_writes_through_a_link() -> void:
 func _restore_never_writes_into_a_directory() -> void:
 	print("")
 	print("--- a restore never writes into a directory (PR #607 review) ---")
-	var fixture_dir := "user://%sfixtures" % MARKER
+	var fixture_dir := "user://%sfixtures-%d-%d" % [MARKER, OS.get_process_id(),
+			int(Time.get_unix_time_from_system())]
 	var occupied_path := "%s/occupied" % fixture_dir
 	var root := DirAccess.open("user://")
 	if not assert_true(root != null and root.make_dir(fixture_dir.get_file()) == OK,
