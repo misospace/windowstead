@@ -20,8 +20,8 @@ extends "res://tests/test_case.gd"
 ## into a subdirectory list_backups() cannot see and teardown moves them
 ## back byte-exactly; the suite only ever deletes backup files it created
 ## itself, its teardown restore skips backups entirely, and setup captures
-## only after stashing, so the crash journal never holds backup text
-## (PR #607 review).
+## after stashing with the journal flagged stash-owned, so crash replay never
+## touches backups (PR #607 review).
 
 const SAVE_PATH := "user://windowstead.save"
 const SETTINGS_PATH := "user://windowstead.settings"
@@ -35,10 +35,6 @@ const STASH_DIR_NAME := "startup_dock_side_backup_suite_stash"
 ## cannot strand a probe that a later capture would adopt as player data.
 const PROBE_STASH_DIR_NAME := "stash_return_probe_suite_stash"
 const PROBE_FILE_NAME := "stash-return-probe.save"
-## Unix permission masks for the blocked-rewrite probe (GDScript has no octal
-## literals): 292 == 0o444 read-only, 420 == 0o644 owner read-write.
-const PERM_READ_ONLY := 292
-const PERM_READ_WRITE := 420
 ## A tick value no bootstrapped colony can produce, so a recovered save is
 ## unmistakably the pre-change colony.
 const PREVIOUS_TICK := 99
@@ -76,12 +72,12 @@ func run_tests() -> void:
 
 	# Snapshot the player data this suite tramples, before any node is created
 	# that could write, so teardown can put the developer's real data back
-	# verbatim (PR #518 review). Captured AFTER the stash on purpose: the
-	# journal then holds no backup inventory, so a replayed journal can never
-	# rewrite a backup from lossy decoded text — crash recovery honors stash
-	# ownership (PR #607 review). The shared harness guard (issue #522) owns
-	# the save, settings, and undo slot.
-	var previous_user_data := capture_user_data()
+	# verbatim (PR #518 review). Captured AFTER the stash and flagged
+	# stash-owned: the journal holds no backup inventory and crash replay
+	# leaves root backups alone, so recovery never touches what the stash owns
+	# (PR #607 review). The shared harness guard (issue #522) owns the save,
+	# settings, and undo slot.
+	var previous_user_data := capture_user_data(true)
 	assert_true(previous_user_data["backups"].is_empty(),
 			"the owner journal holds no backup inventory: the stash owns them")
 
@@ -345,18 +341,17 @@ func _zero_byte_user_files_restore_verbatim() -> void:
 		"backup created after the capture is cleaned up")
 
 
-## The return can meet a root file of its own name: after an interrupted run,
-## the crash journal recreates captured backups from lossy decoded text while
-## the originals stay stashed. An identical root copy — the realistic case,
-## since the journal read the same file the stash holds — collapses to one root
-## file and the stash duplicate is dropped; a root copy that only differs
-## because the replay rewrote it from lossy decoded text (invalid UTF-8) is
-## replaced by the stashed original, but only after the new bytes read back
-## identically — a blocked write leaves both copies alone; a genuinely
-## different file keeps both copies for a later run instead of being
-## overwritten (PR #607 review). The probe name carries no BACKUP_PREFIX, so
-## no capture/restore path can adopt a stranded probe as player data even if
-## an interrupted run leaves one behind.
+## The return can meet a root file of its own name: a leftover from an
+## interrupted run, or a file put back at user:// in the gap. An identical
+## root copy collapses to one root file and the verified stash duplicate is
+## dropped — root is kept, not delete-then-renamed, so an unwritable stash
+## directory cannot strand the backup. Any byte difference keeps both copies:
+## overwriting root on a decoded-text match alone could destroy a
+## byte-distinct developer file, and lossy text rewrites no longer arise
+## (teardown restores player files only; stash-owned journal replay leaves
+## backups alone). The probe name carries no BACKUP_PREFIX, so no
+## capture/restore path can adopt a stranded probe as player data even if an
+## interrupted run leaves one behind.
 func _stash_return_resolves_root_collision() -> void:
 	print("")
 	print("--- stash return resolves a root-name collision (PR #607 review) ---")
@@ -396,42 +391,19 @@ func _stash_return_resolves_root_collision() -> void:
 	_clear_probe_fixtures()
 
 	# Equal decoded text, different bytes (invalid UTF-8 decodes lossily onto
-	# U+FFFD): root is a lossy rewrite of the stashed original, so the guard puts
-	# the original back at root and drops the duplicate instead of stranding it.
+	# U+FFFD): still both copies — a decoded-text match alone never overwrites
+	# root, because that could destroy a byte-distinct developer file
+	# (PR #607 review).
 	if not assert_true(dir.make_dir(PROBE_STASH_DIR_NAME) == OK,
-			"fixture: probe stash directory recreated for the lossy-rewrite case"):
+			"fixture: probe stash directory recreated for the lossy-decode case"):
 		return
 	_write_bytes(stash_path, PackedByteArray([0x61, 0xC3, 0x62]))
 	_write_bytes(root_path, PackedByteArray([0x61, 0xEF, 0xBF, 0xBD, 0x62]))
-	_return_stashed_backups(PROBE_STASH_DIR_NAME)
-	assert_true(_read_file_bytes(root_path) == PackedByteArray([0x61, 0xC3, 0x62]),
-		"a lossy root rewrite is replaced by the stashed original bytes")
-	assert_eq(_read_file_bytes(stash_path), false,
-		"the stashed duplicate is dropped once root holds the original")
-	_clear_probe_fixtures()
-
-	# A rewrite that cannot complete (read-only root file) keeps the stashed
-	# original and leaves the root file untouched: the duplicate is dropped only
-	# after the new bytes read back identically. Skipped on accounts that cannot
-	# deny themselves writes (root, or platforms without Unix permissions).
-	if not assert_true(dir.make_dir(PROBE_STASH_DIR_NAME) == OK,
-			"fixture: probe stash directory recreated for the blocked-rewrite case"):
-		return
-	_write_bytes(stash_path, PackedByteArray([0x61, 0xC3, 0x62]))
-	_write_bytes(root_path, PackedByteArray([0x61, 0xEF, 0xBF, 0xBD, 0x62]))
-	var denied := FileAccess.set_unix_permissions(root_path, PERM_READ_ONLY) == OK
-	var blocked := denied and FileAccess.open(root_path, FileAccess.WRITE) == null
-	if not blocked:
-		FileAccess.set_unix_permissions(root_path, PERM_READ_WRITE)
-		_clear_probe_fixtures()
-		print("--- blocked-rewrite case skipped: this account cannot deny writes ---")
-		return
 	_return_stashed_backups(PROBE_STASH_DIR_NAME)
 	assert_true(_read_file_bytes(root_path) == PackedByteArray([0x61, 0xEF, 0xBF, 0xBD, 0x62]),
-		"a blocked root rewrite leaves the root file untouched")
+		"a text-only match never overwrites the root file")
 	assert_true(_read_file_bytes(stash_path) == PackedByteArray([0x61, 0xC3, 0x62]),
-		"a blocked root rewrite keeps the stashed original")
-	FileAccess.set_unix_permissions(root_path, PERM_READ_WRITE)
+		"the stashed copy is kept when root differs in bytes")
 	_clear_probe_fixtures()
 
 
@@ -474,25 +446,23 @@ func _stash_refusal_rolls_back_partial_moves() -> void:
 
 
 ## Crash shape the suite must survive (PR #607 review): an interrupted run
-## left a journal and a stash. The journal holds no backup inventory — the
-## stash owns the backups — so replay restores the player files and never
-## rewrites a backup from lossy decoded text, and the stashed original stays
+## left a stash-owned journal and a stash. Replay restores the player files
+## and leaves backups alone — the root file (the stand-in for an original the
+## developer moved out of the stash) survives, and the stashed copy stays
 ## untouched. The probe journal is a file at its own path; the live journal
-## is never touched. The replay deletes the suite's own root backups (the
-## journaled inventory is empty); at this point the run created none.
+## is never touched.
 func _journal_replay_honors_stash_ownership() -> void:
 	print("")
 	print("--- journal replay honors stash ownership (PR #607 review) ---")
 	var dir := DirAccess.open("user://")
 	if not assert_true(dir != null, "fixture: user:// directory openable"):
 		return
-	# Start from a root without backups: the run's own cleanup already
-	# happened, so anything at root after replay would be a file replay
-	# created itself.
+	# Start from a known root: one backup file standing in for an original the
+	# developer moved out of the stash after a crash, and no stray probes.
 	_delete_suite_backups()
-	# The interrupted run had already moved the backup into the stash before
-	# it died; the journal it left holds no backup inventory.
 	_clear_probe_fixtures()
+	var replay_backup_name := "%sreplay-probe.save" % BACKUP_PREFIX
+	_write_text("user://%s" % replay_backup_name, "moved out of the stash")
 	if not assert_true(dir.make_dir(PROBE_STASH_DIR_NAME) == OK,
 			"fixture: probe stash directory created"):
 		return
@@ -510,13 +480,17 @@ func _journal_replay_honors_stash_ownership() -> void:
 		"undo": false,
 		"undo_stage": false,
 		"backups": {},
+		"backups_stashed": true,
 	}))
 	journal_file.close()
 	_recover_pending_user_data(probe_journal)
 	assert_eq(_read_text(SAVE_PATH), "SAVE-TRAMPLED-BY-INTERRUPTED-RUN",
 			"replay restored the journaled player files")
-	assert_true(_backup_file_names(dir).is_empty(),
-			"replay created no backup file at the root")
+	var root_names := _backup_file_names(dir)
+	assert_eq(root_names.size(), 1,
+			"replay neither deleted the root backup nor created another")
+	assert_eq(root_names[0], replay_backup_name,
+			"the root backup survived replay under its own name")
 	assert_eq(_read_text("user://%s/%s" % [PROBE_STASH_DIR_NAME, PROBE_FILE_NAME]),
 			"stashed original bytes",
 			"the stashed backup stayed in the stash, untouched")
@@ -670,27 +644,11 @@ func _return_stashed_backups(stash_dir_name := STASH_DIR_NAME) -> void:
 				if stash.remove(name) != OK:
 					print("STASH NOTE: could not drop duplicate %s; keeping it in the stash" % name)
 				continue
-			# Different bytes, but equal decoded text means root is a lossy rewrite
-			# of the stashed original: a crash-journal replay wrote root from
-			# decoded capture text before this return, so an invalid-UTF-8 backup
-			# decodes identically yet differs in bytes. Put the original back at
-			# root, then drop the duplicate. Only a genuinely different file is
-			# kept side by side, so a decode collision cannot strand the original
-			# or re-collide.
-			if _capture_user_file_text(stash_path) == _capture_user_file_text(root_path):
-				if _write_bytes(root_path, stash_bytes):
-					if stash.remove(name) != OK:
-						print("STASH NOTE: could not drop duplicate %s; keeping it in the stash" % name)
-				elif typeof(root_bytes) == TYPE_PACKED_BYTE_ARRAY:
-					# The failed open may already have truncated root; restore the
-					# prior bytes best-effort, and keep the stashed original either way.
-					if _write_bytes(root_path, root_bytes):
-						print("STASH NOTE: %s root rewrite failed; previous bytes restored, stash copy kept" % name)
-					else:
-						print("STASH NOTE: %s root rewrite failed; keeping the stash original" % name)
-				else:
-					print("STASH NOTE: %s root rewrite failed; keeping the stash original" % name)
-				continue
+			# Any byte difference keeps both copies: overwriting root on a
+			# decoded-text match alone could destroy a byte-distinct developer
+			# file (PR #607 review). Lossy text rewrites no longer arise —
+			# teardown restores player files only, and stash-owned journal
+			# replay leaves backups alone.
 			print("STASH NOTE: %s differs from the root file; keeping it in the stash" % name)
 			continue
 		var err := stash.rename(name, "../" + name)

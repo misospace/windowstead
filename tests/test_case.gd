@@ -139,7 +139,11 @@ const USER_UNDO_STAGE_PATH := "user://windowstead-undo-stage.save"
 ## and pass it to restore_user_data() at teardown. A round-trip test may
 ## capture mid-run without clobbering its own teardown; only the first capture
 ## of the process owns (journals, and later clears) the crash-recovery file.
-func capture_user_data() -> Dictionary:
+## Pass backups_stashed when the suite has moved the backups out of user://
+## for the run: the journal then marks itself stash-owned, and crash replay
+## leaves root backups alone — they may be developer data the stash returned
+## (issue #606, PR #607 review).
+func capture_user_data(backups_stashed := false) -> Dictionary:
 	var is_first_capture := _guard_owner_capture.is_empty()
 	var backups := {}
 	for file_name in _user_backup_file_names():
@@ -152,6 +156,8 @@ func capture_user_data() -> Dictionary:
 		"undo_stage": _capture_user_file_text(USER_UNDO_STAGE_PATH),
 		"backups": backups,
 	}
+	if backups_stashed:
+		snapshot["backups_stashed"] = true
 	if is_first_capture:
 		_guard_owner_capture = snapshot
 		_write_pending_snapshot(snapshot)
@@ -192,6 +198,13 @@ func restore_non_backup_user_data(captured: Dictionary) -> void:
 ## Re-apply one capture_user_data() snapshot (same tri-state contract).
 func _apply_user_data_snapshot(snapshot: Dictionary) -> void:
 	_apply_non_backup_user_data(snapshot)
+	# A stash-owned journal holds no backup inventory: the suite moved the
+	# backups out of user:// for the run, so a root backup may be developer
+	# data the stash returned. Replay must not delete or rewrite it (PR #607
+	# review); the suite's own setup/teardown own the backup inventory.
+	var stash_owned: Variant = snapshot.get("backups_stashed", false)
+	if typeof(stash_owned) == TYPE_BOOL and stash_owned:
+		return
 	var backups: Dictionary = snapshot["backups"]
 	for file_name in _user_backup_file_names():
 		var backup_path := "user://%s" % file_name
