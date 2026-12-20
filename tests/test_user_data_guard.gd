@@ -23,7 +23,6 @@ const MARKER := "pin522-"
 const FIXTURE_BACKUP_A := "user://%s%s-a" % [USER_BACKUP_PREFIX, MARKER]
 const FIXTURE_BACKUP_B := "user://%s%s-b" % [USER_BACKUP_PREFIX, MARKER]
 const FIXTURE_BACKUP_NEW := "user://%s%s-new" % [USER_BACKUP_PREFIX, MARKER]
-const FIXTURE_BACKUP_LINK := "user://%s%s-link" % [USER_BACKUP_PREFIX, MARKER]
 
 
 func run_tests() -> void:
@@ -248,18 +247,29 @@ func _restore_never_writes_through_a_link() -> void:
 	if not assert_true(DirAccess.make_dir_recursive_absolute(fixture_dir) == OK,
 			"fixture: fresh link fixture directory created"):
 		return
-	_write_user_text(FIXTURE_BACKUP_LINK, "BACKUP-LINK")
+	# The fixture name is fresh for this run and checked unoccupied before the
+	# write: a fixed name could already hold a developer symlink, and writing
+	# through it would land the fixture bytes in its target (PR #607 review).
+	var link_backup := "user://%s%s-link-%d-%d" % [USER_BACKUP_PREFIX, MARKER,
+			OS.get_process_id(), int(Time.get_unix_time_from_system())]
+	if FileAccess.file_exists(link_backup) \
+			or DirAccess.dir_exists_absolute(ProjectSettings.globalize_path(link_backup)) \
+			or _is_link(link_backup):
+		print("--- link case skipped: the fresh fixture path is unexpectedly occupied ---")
+		_remove_dir_recursive(fixture_dir)
+		return
+	_write_user_text(link_backup, "BACKUP-LINK")
 	var captured := capture_user_data()
-	_remove_user_path(FIXTURE_BACKUP_LINK)
-	if not assert_true(_create_link(FIXTURE_BACKUP_LINK, target_path),
+	_remove_user_path(link_backup)
+	if not assert_true(_create_link(link_backup, target_path),
 			"fixture: dangling symlink created at a captured backup path"):
-		_remove_link(FIXTURE_BACKUP_LINK)
+		_remove_link(link_backup)
 		_remove_dir_recursive(fixture_dir)
 		return
 	# The journal an interrupted run left behind: it holds the captured
 	# backup, and the run left a dangling link at that name.
 	var journal_backups: Dictionary = captured["backups"]
-	journal_backups[FIXTURE_BACKUP_LINK] = "BACKUP-LINK"
+	journal_backups[link_backup] = "BACKUP-LINK"
 	var probe_journal := OS.get_temp_dir().path_join(
 			"windowstead-test-user-data-guard-link-probe-%d.json" % OS.get_process_id())
 	var journal_file := FileAccess.open(probe_journal, FileAccess.WRITE)
@@ -269,19 +279,19 @@ func _restore_never_writes_through_a_link() -> void:
 		_recover_pending_user_data(probe_journal)
 		assert_false(FileAccess.file_exists(target_path),
 				"the journal replay does not write through the link into its target")
-		assert_true(_is_link(FIXTURE_BACKUP_LINK),
+		assert_true(_is_link(link_backup),
 				"the journal replay leaves the link in place")
 	_apply_missing_backups(captured)
 	assert_false(FileAccess.file_exists(target_path),
 			"the missing-backup rescue does not write through the link")
-	_apply_owned_backups(captured, [FIXTURE_BACKUP_LINK])
+	_apply_owned_backups(captured, [link_backup])
 	assert_false(FileAccess.file_exists(target_path),
 			"the owned restore does not write through the link into its target")
-	assert_true(_is_link(FIXTURE_BACKUP_LINK),
+	assert_true(_is_link(link_backup),
 			"the link is left exactly where it was")
-	assert_true(_restore_path_is_link_or_dir(FIXTURE_BACKUP_LINK),
+	assert_true(_restore_path_is_link_or_dir(link_backup),
 			"the shared occupancy check rejects a link")
-	_remove_link(FIXTURE_BACKUP_LINK)
+	_remove_link(link_backup)
 	_remove_user_path(probe_journal)
 	_remove_dir_recursive(fixture_dir)
 

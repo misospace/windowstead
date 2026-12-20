@@ -43,7 +43,9 @@ extends "res://tests/test_case.gd"
 ## name — every link fixture takes a freshly reserved name so ln -s can never
 ## drop a link inside a developer's directory, ownership also rides on a
 ## claim stamp the suite puts on the file it created so a byte-identical
-## copy is never deleted or trusted past the quarantine, and the probe's
+## copy is never deleted or trusted past the quarantine — the claim rides
+## with the action, before any frame yield, and probe fixtures carry the
+## same stamp as action-created backups — and the probe's
 ## scratch stash moves only the probe's own fixture so a developer's backup
 ## never disappears into a directory startup recovery does not scan
 ## (PR #607 review).
@@ -199,6 +201,7 @@ func run_tests() -> void:
 	_reservations_refuse_links_and_directories()
 	_ownership_never_claims_a_link()
 	_byte_identical_replacement_is_never_claimed()
+	await _claim_lands_before_the_frame_yield()
 	_moves_refuse_occupied_destinations()
 	_probe_stash_moves_only_its_own_fixture()
 	_unreadable_backups_cannot_be_claimed()
@@ -272,11 +275,13 @@ func _orientation_change_backs_up_existing_save() -> void:
 		return
 	# The backup is a byte copy of this save, made synchronously inside the
 	# handler: record the known bytes, never a read taken after the yield.
+	# The claim precedes any frame yield: a byte-identical swap inside the gap
+	# would pass the byte check and receive the suite's stamp (PR #607 review).
 	var expected_backup_bytes: Variant = _read_file_bytes(SAVE_PATH)
 	_select_dock_option(DOCK_OPTION_RIGHT)
-	await process_frame
 	_note_backups_reported_by_events("Backup saved before the change: ",
 			expected_backup_bytes)
+	await process_frame
 
 	var overwritten: Dictionary = game_state.load_game()
 	assert_eq(int(overwritten.get("tick", -1)), 0,
@@ -313,9 +318,9 @@ func _bootstrapped_colony_locks_further_orientation_changes() -> void:
 		return
 	var expected_backup_bytes: Variant = _read_file_bytes(SAVE_PATH)
 	_select_dock_option(DOCK_OPTION_RIGHT)
-	await process_frame
 	_note_backups_reported_by_events("Backup saved before the change: ",
 			expected_backup_bytes)
+	await process_frame
 	if not assert_eq(game_state.list_backups().size(), 1,
 			"fixture: first change took the one backup"):
 		return
@@ -395,9 +400,9 @@ func _new_game_backs_up_and_surfaces_notice() -> void:
 		return
 	var expected_backup_bytes: Variant = _read_file_bytes(SAVE_PATH)
 	main._on_startup_new_game()
-	await process_frame
 	_note_backups_reported_by_events("Backup saved before reset: ",
 			expected_backup_bytes)
+	await process_frame
 
 	assert_eq(game_state.list_backups().size(), 1,
 		"new game creates exactly one backup")
@@ -526,6 +531,7 @@ func _zero_byte_user_files_restore_verbatim() -> void:
 		return
 	var imported_text := "backup imported after the capture"
 	_write_text("user://%s" % imported_name, imported_text)
+	_note_probe_fixture("user://%s" % imported_name)
 
 	restore_owned_user_data(captured, [zero_backup_path])
 	assert_true(FileAccess.file_exists(SAVE_PATH),
@@ -755,7 +761,9 @@ func _stashed_links_are_never_dropped_as_duplicates() -> void:
 	_probe_dirs[probe_stash] = true
 	var duplicate_text := "the same bytes on both sides"
 	_write_text("user://%s" % target_name, duplicate_text)
+	_note_probe_fixture("user://%s" % target_name)
 	_write_text("user://%s" % backup_name, duplicate_text)
+	_note_probe_fixture("user://%s" % backup_name)
 	if OS.get_name() != "Windows":
 		if not assert_true(_create_link("user://%s/%s" % [probe_stash, backup_name],
 				"user://%s" % target_name),
@@ -957,8 +965,11 @@ func _journal_replay_preserves_backups_for_this_suite() -> void:
 			"fixture: free legacy-journal probe names were reserved"):
 		return
 	_write_text("user://%s" % captured_name, "captured backup bytes")
+	_note_probe_fixture("user://%s" % captured_name)
 	_write_text("user://%s" % deleted_name, "captured backup the run deleted")
+	_note_probe_fixture("user://%s" % deleted_name)
 	_write_text("user://%s" % imported_name, "backup imported after the capture")
+	_note_probe_fixture("user://%s" % imported_name)
 	var probe_journal := OS.get_temp_dir().path_join(
 			"windowstead-test-dock-side-legacy-journal-%d.json" % OS.get_process_id())
 	var journal_file := FileAccess.open(probe_journal, FileAccess.WRITE)
@@ -981,8 +992,12 @@ func _journal_replay_preserves_backups_for_this_suite() -> void:
 	# replay that rewrites it from decoded text would corrupt them. The
 	# interrupted run deleted the other captured backup.
 	_write_text("user://%s" % captured_name, "developer bytes after the capture")
+	_note_probe_fixture("user://%s" % captured_name)
 	dir.remove(deleted_name)
 	_recover_pending_user_data(probe_journal)
+	# Replay recreated the deleted backup as a fresh file: re-record the name
+	# so the probe's cleanup removes exactly the file now present.
+	_note_probe_fixture("user://%s" % deleted_name)
 	assert_eq(_read_text(SAVE_PATH), "SAVE-TRAMPLED-BY-INTERRUPTED-RUN",
 			"replay restored the journaled player files")
 	assert_eq(_read_text("user://%s" % captured_name), "developer bytes after the capture",
@@ -1015,6 +1030,7 @@ func _cleanup_keeps_backups_the_suite_did_not_create() -> void:
 		return
 	var foreign_text := "developer backup dropped mid-run"
 	_write_text("user://%s" % foreign_name, foreign_text)
+	_note_probe_fixture("user://%s" % foreign_name)
 	_delete_suite_backups()
 	assert_true(FileAccess.file_exists("user://%s" % foreign_name),
 			"an unrecorded backup survives the suite cleanup")
@@ -1039,6 +1055,7 @@ func _backup_creation_cannot_prune_foreign_backups() -> void:
 				"fixture: a free foreign probe name was reserved"):
 			return
 		_write_text("user://%s" % foreign_name, foreign_text)
+		_note_probe_fixture("user://%s" % foreign_name)
 		foreign_names.append(foreign_name)
 	_reset_session("bottom")
 	game_state.save_game(_previous_colony_save())
@@ -1052,9 +1069,9 @@ func _backup_creation_cannot_prune_foreign_backups() -> void:
 		return
 	var expected_backup_bytes: Variant = _read_file_bytes(SAVE_PATH)
 	_select_dock_option(DOCK_OPTION_RIGHT)
-	await process_frame
 	_note_backups_reported_by_events("Backup saved before the change: ",
 			expected_backup_bytes)
+	await process_frame
 	assert_eq(game_state.list_backups().size(), 1,
 		"the action created one backup and pruning reached nothing else")
 	_restore_isolated_backups()
@@ -1099,6 +1116,7 @@ func _retired_backup_names_are_free_again() -> void:
 	# must not claim it.
 	var replacement_text := "developer copy at the freed name"
 	_write_text("user://%s" % suite_name, replacement_text)
+	_note_probe_fixture("user://%s" % suite_name)
 	_delete_suite_backups()
 	assert_eq(_read_text("user://%s" % suite_name), replacement_text,
 		"a backup dropped at a retired name survives the next sweep")
@@ -1122,6 +1140,9 @@ func _retired_backup_names_are_free_again() -> void:
 	_write_text("user://%s" % swap_name, "original suite bytes")
 	_note_created_backup_with_expected(swap_name, "original suite bytes".to_utf8_buffer())
 	_write_text("user://%s" % swap_name, "developer swap-in bytes")
+	# The rewrite is the probe's own: re-record the name so its cleanup can
+	# remove the file the probe left behind.
+	_note_probe_fixture("user://%s" % swap_name)
 	_delete_suite_backups()
 	assert_eq(_read_text("user://%s" % swap_name), "developer swap-in bytes",
 		"a recorded name whose bytes no longer match is left in place")
@@ -1229,6 +1250,7 @@ func _moves_refuse_occupied_destinations() -> void:
 		return
 	var root_copy_text := "root backup facing an occupied destination"
 	_write_text("user://%s" % occupied_name, root_copy_text)
+	_note_probe_fixture("user://%s" % occupied_name)
 	var links_supported := OS.get_name() != "Windows"
 
 	# Quarantine: a dangling link at the destination inside the isolation
@@ -1334,6 +1356,7 @@ func _moves_refuse_occupied_destinations() -> void:
 			"the rolled-back file stays in the stash behind the directory")
 	dir.remove(occupied_name)
 	_write_text("user://%s" % occupied_name, "a file at the rollback destination")
+	_note_probe_fixture("user://%s" % occupied_name)
 	_unstash_moved_backups([occupied_name], probe_stash)
 	assert_eq(_read_text("user://%s" % occupied_name), "a file at the rollback destination",
 			"rollback never overwrites a root file")
@@ -1368,6 +1391,7 @@ func _ownership_never_claims_a_link() -> void:
 	_write_text("user://%s" % probe_name, probe_text)
 	_note_created_backup_with_expected(probe_name, probe_text.to_utf8_buffer())
 	_write_text("user://%s" % target_name, probe_text)
+	_note_probe_fixture("user://%s" % target_name)
 	# The developer swaps the suite's backup for a link to a byte-identical
 	# copy: the bytes match, but the path is a link.
 	if OS.get_name() != "Windows":
@@ -1420,6 +1444,10 @@ func _byte_identical_replacement_is_never_claimed() -> void:
 	dir.remove(probe_name)
 	_write_text("user://%s" % probe_name, probe_text)
 	_delete_suite_backups()
+	# The replacement is the probe's own fixture: record it so its cleanup can
+	# remove the file the probe leaves behind, without ever trusting it as the
+	# backup the suite created.
+	_note_probe_fixture("user://%s" % probe_name)
 	assert_true(FileAccess.file_exists("user://%s" % probe_name),
 			"a byte-identical replacement is not deleted as suite-owned")
 	assert_eq(_read_text("user://%s" % probe_name), probe_text,
@@ -1432,6 +1460,50 @@ func _byte_identical_replacement_is_never_claimed() -> void:
 			"the replacement is out of production pruning's view")
 	assert_true(_restore_isolated_backups(), "the quarantine return completed")
 	_delete_probe_backup_if_mine(probe_name, probe_text)
+
+
+## The claim lands before the frame yield (PR #607 review): the orientation
+## handler creates the backup synchronously, so the suite stamps the file the
+## action reported before awaiting a frame. A byte-identical swap inside the
+## old gap can no longer receive the stamp: the claim sits on the original,
+## and the cleanup sweep leaves the replacement alone.
+func _claim_lands_before_the_frame_yield() -> void:
+	print("")
+	print("--- the claim lands before the frame yield (PR #607 review) ---")
+	_reset_session("bottom")
+	game_state.save_game(_previous_colony_save())
+	if not assert_true(FileAccess.file_exists(SAVE_PATH), "fixture: save on disk"):
+		return
+	if not assert_true(_isolate_foreign_backups(),
+			"foreign backups are quarantined before the backup-creating action"):
+		return
+	var expected_backup_bytes: Variant = _read_file_bytes(SAVE_PATH)
+	_select_dock_option(DOCK_OPTION_RIGHT)
+	var claimed_name := _note_backups_reported_by_events(
+			"Backup saved before the change: ", expected_backup_bytes)
+	if not assert_false(claimed_name.is_empty(),
+			"the action's backup is claimed"):
+		return
+	assert_true(_still_owns_backup(claimed_name),
+			"the claim is verified before any frame yield")
+	await process_frame
+	var dir := DirAccess.open("user://")
+	if not assert_true(dir != null, "fixture: user:// directory openable"):
+		return
+	# The swap happens after the claim: the stamp stays with the original
+	# file, so the byte-identical replacement is foreign to the sweep.
+	var swap_text := String(expected_backup_bytes.get_string_from_utf8())
+	dir.remove(claimed_name)
+	_write_text("user://%s" % claimed_name, swap_text)
+	assert_false(_still_owns_backup(claimed_name),
+			"a byte-identical swap after the claim is not suite-owned")
+	_delete_suite_backups()
+	assert_eq(_read_text("user://%s" % claimed_name), swap_text,
+			"the swap survives the cleanup sweep")
+	_note_probe_fixture("user://%s" % claimed_name)
+	_delete_probe_backup_if_mine(claimed_name, swap_text)
+	assert_true(_restore_isolated_backups(),
+			"the probe's quarantine return completed")
 
 
 ## The probe's scratch stash is not a hiding place for a developer's backup
@@ -1459,6 +1531,7 @@ func _probe_stash_moves_only_its_own_fixture() -> void:
 	var foreign_text := "a developer backup imported mid-run"
 	var fixture_text := "the probe's own fixture"
 	_write_text("user://%s" % foreign_name, foreign_text)
+	_note_probe_fixture("user://%s" % foreign_name)
 	_write_text("user://%s" % fixture_name, fixture_text)
 	_note_probe_fixture("user://%s" % fixture_name)
 	assert_true(_stash_preexisting_backups(probe_stash, [fixture_name]),
@@ -1493,6 +1566,8 @@ func _unreadable_backups_cannot_be_claimed() -> void:
 	if FileAccess.set_unix_permissions(probe_path, PERM_NONE) != OK \
 			or _read_file_bytes(probe_path) != null:
 		FileAccess.set_unix_permissions(probe_path, PERM_READ_WRITE)
+		# Readable again: record the probe's file so its cleanup can remove it.
+		_note_probe_fixture(probe_path)
 		_delete_probe_backup_if_mine(probe_name, probe_text)
 		print("--- unreadable-claim case skipped: this account cannot deny reads ---")
 		return
@@ -1511,6 +1586,8 @@ func _unreadable_backups_cannot_be_claimed() -> void:
 	# isolation directory: it must not leave the suite mode-000.
 	FileAccess.set_unix_permissions(
 			"user://%s/%s" % [ISOLATION_DIR_NAME, probe_name], PERM_READ_WRITE)
+	# Readable again: record the probe's file so its cleanup can remove it.
+	_note_probe_fixture(probe_path)
 	_delete_probe_backup_if_mine(probe_name, probe_text)
 
 
@@ -1579,6 +1656,8 @@ func _unopenable_suite_directories_fail_recovery() -> void:
 			or DirAccess.open(iso_dir_path) != null:
 		FileAccess.set_unix_permissions(iso_dir_path, PERM_DIR_ACCESS)
 		assert_true(_return_isolated_backups(), "fixture: the quarantine return cleaned up")
+		# The return moved the stranded file to the root: record it there.
+		_note_probe_fixture("user://%s" % stranded)
 		_delete_probe_backup_if_mine(stranded, stranded_text)
 		print("--- unopenable-directory case skipped: this account cannot deny directory reads ---")
 		return
@@ -1589,6 +1668,8 @@ func _unopenable_suite_directories_fail_recovery() -> void:
 			"the quarantine return completes once the directory can be opened again")
 	assert_eq(_read_text("user://%s" % stranded), stranded_text,
 			"the quarantined backup reached the root")
+	# The return moved the stranded file to the root: record it there.
+	_note_probe_fixture("user://%s" % stranded)
 	_delete_probe_backup_if_mine(stranded, stranded_text)
 
 
@@ -1624,6 +1705,7 @@ func _quarantine_recovery_returns_leftovers_and_reports_incomplete() -> void:
 		return
 	_write_text("user://%s/%s" % [ISOLATION_DIR_NAME, leftover_name], leftover_text)
 	_write_text("user://%s" % leftover_name, "a different root file")
+	_note_probe_fixture("user://%s" % leftover_name)
 	assert_false(_return_isolated_backups(),
 		"a reappeared root name makes the quarantine return incomplete")
 	assert_eq(_read_text("user://%s" % leftover_name), "a different root file",
@@ -1656,6 +1738,8 @@ func _quarantine_recovery_returns_leftovers_and_reports_incomplete() -> void:
 		"the isolated leftover is back at the root")
 	assert_true(DirAccess.open("user://%s" % ISOLATION_DIR_NAME) == null,
 		"the isolation directory is freed")
+	# The restore moved the isolated leftover to the root: record it there.
+	_note_probe_fixture("user://%s" % leftover_name)
 	_delete_probe_backup_if_mine(leftover_name, leftover_text)
 
 
@@ -1690,12 +1774,13 @@ func _backup_prefixed_directories_are_refused() -> void:
 	assert_true(_restore_isolated_backups(), "the isolation return completed")
 
 
-## Remove only the probe fixtures this run recorded, each verified to still hold
-## the exact bytes the suite wrote, and free the probe stash directories the
-## suite created once their tracked files are gone. Entries the suite did not
-## create stay exactly where they are, and a directory that still holds them is
-## left in place rather than emptied underneath a foreign file (PR #607 review).
-## Touches only probe-owned paths — never player data or the real stash.
+## Remove only the probe fixtures this run recorded, each verified to still
+## hold the exact bytes and claim stamp the suite recorded, and free the probe
+## stash directories the suite created once their tracked files are gone.
+## Entries the suite did not create stay exactly where they are, and a directory
+## that still holds them is left in place rather than emptied underneath a
+## foreign file (PR #607 review). Touches only probe-owned paths — never player
+## data or the real stash.
 func _clear_probe_fixtures() -> void:
 	var dir := DirAccess.open("user://")
 	if dir == null:
@@ -1707,12 +1792,22 @@ func _clear_probe_fixtures() -> void:
 			# A link resolves to its target, so its bytes are not the probe's (PR #607 review).
 			print("probe note: %s is a link; leaving it in place" % path)
 			continue
+		if typeof(held) != TYPE_DICTIONARY:
+			print("probe note: %s holds no verifiable claim; leaving it in place" % path)
+			continue
+		var held_bytes: Variant = held.get("bytes")
+		var held_claim: Variant = held.get("claim")
 		var present: Variant = _read_file_bytes(path)
 		if typeof(present) == TYPE_BOOL:
 			# Gone: the return moved or dropped it; nothing to remove or warn about.
 			continue
-		if typeof(present) != TYPE_PACKED_BYTE_ARRAY or present != held:
+		if typeof(present) != TYPE_PACKED_BYTE_ARRAY or present != held_bytes:
 			print("probe note: %s no longer holds the fixture bytes; leaving it in place" % path)
+			continue
+		if FileAccess.get_extended_attribute_string(path, CLAIM_ATTRIBUTE) != held_claim:
+			# A byte-identical replacement carries no stamp: it is not the
+			# fixture, so it stays (PR #607 review).
+			print("probe note: %s no longer carries the fixture's claim stamp; leaving it in place" % path)
 			continue
 		DirAccess.remove_absolute(ProjectSettings.globalize_path(path))
 	for dir_name in _probe_dirs.keys():
@@ -1757,9 +1852,10 @@ func _reserve_probe_backup_name(stem: String) -> String:
 
 
 ## Probe fixtures this run created, mapped from full user:// path to the exact
-## bytes the file held at creation. Cleanup deletes a fixture only while the
-## file still present matches those bytes; entries the suite did not create are
-## never touched (PR #607 review).
+## bytes the file held at creation and the claim stamp it carries. Cleanup
+## deletes a fixture only while the file still present matches both; a
+## byte-identical replacement carries no stamp, and entries the suite did not
+## create are never touched (PR #607 review).
 var _probe_fixtures := {}
 ## Probe stash directories this run created, by bare name. Cleanup frees each
 ## once it is empty; one still holding entries the suite did not create stays
@@ -1803,9 +1899,11 @@ func _reserve_probe_dir(stem: String) -> String:
 	return ""
 
 
-## Record a probe fixture the suite just wrote at its full path, holding the
-## exact bytes. Only a successful read of a real file records ownership, so
-## cleanup can never delete a link or a file whose bytes it could not verify
+## Record a probe fixture the suite just wrote at its full path: the exact
+## bytes it holds and the claim stamp now on the file. Only a successful read
+## of a real file records ownership, so cleanup can never delete a link or a
+## file whose bytes it could not verify; the stamp is the identity proof
+## content cannot give, so a byte-identical replacement is never deleted
 ## (PR #607 review).
 func _note_probe_fixture(path: String) -> void:
 	if _path_is_link(path):
@@ -1815,24 +1913,46 @@ func _note_probe_fixture(path: String) -> void:
 	if typeof(bytes) != TYPE_PACKED_BYTE_ARRAY:
 		print("OWNERSHIP NOTE: %s could not be read; the suite cannot claim it" % path)
 		return
-	_probe_fixtures[path] = bytes
+	var claim := _stamp_claim(path)
+	if claim.is_empty():
+		print("OWNERSHIP NOTE: %s could not carry the claim stamp; the suite cannot claim it" % path)
+		return
+	_probe_fixtures[path] = {"bytes": bytes, "claim": claim}
 
 
-## Delete a probe backup only after verifying it still holds the probe's
-## bytes, so a file swapped in under a reserved name is never deleted. A link
-## is never deleted: it resolves to its target, so the bytes may match while
+## Delete a probe backup only when the file still present is the one the suite
+## recorded and stamped: the ledger's bytes, the claim stamp, and the caller's
+## expected text must all match. A byte-identical replacement carries neither
+## the recorded bytes nor the stamp, so it is never deleted; a link is never
+## deleted either — it resolves to its target, so the bytes may match while
 ## the path is someone else's (PR #607 review).
 func _delete_probe_backup_if_mine(name: String, expected_text: String) -> void:
 	var path := "user://%s" % name
+	var held: Variant = _probe_fixtures.get(path)
+	if typeof(held) != TYPE_DICTIONARY:
+		held = _suite_created_backups.get(name)
+	if typeof(held) != TYPE_DICTIONARY:
+		print("probe note: %s has no recorded ownership; leaving it in place" % name)
+		return
 	if _path_is_link(path):
 		print("probe note: %s is a link; leaving it in place" % path)
 		return
-	if _read_text(path) != expected_text:
+	var held_bytes: Variant = held.get("bytes")
+	var held_claim: Variant = held.get("claim")
+	if typeof(held_bytes) != TYPE_PACKED_BYTE_ARRAY or _read_file_bytes(path) != held_bytes:
 		print("probe note: %s no longer holds the probe bytes; leaving it in place" % name)
 		return
+	if FileAccess.get_extended_attribute_string(path, CLAIM_ATTRIBUTE) != held_claim:
+		print("probe note: %s no longer carries the probe's claim stamp; leaving it in place" % name)
+		return
+	if _read_text(path) != expected_text:
+		print("probe note: %s no longer holds the probe text; leaving it in place" % name)
+		return
 	var dir := DirAccess.open("user://")
-	if dir != null:
-		dir.remove(name)
+	if dir != null and dir.remove(name) == OK:
+		# Ownership retires with the file: the name is free again.
+		_probe_fixtures.erase(path)
+		_suite_created_backups.erase(name)
 
 
 ## Put the session in a known startup state: the given dock anchor applied,
@@ -1971,11 +2091,11 @@ func _still_owns_backup(backup_name: String) -> bool:
 ## log ("Backup saved before ...: <name>"), holding the save bytes the action
 ## copied rather than a later read: backup_save() is a byte copy of SAVE_PATH
 ## made inside the synchronous handler, so the suite knows the created
-## content before it yields. Ownership comes from the action's own report and
-## that known content, never from a directory diff or bytes read after the
-## gap — a backup a developer copies or swaps in during the yield is never
-## claimed (PR #607 review).
-func _note_backups_reported_by_events(prefix: String, expected_bytes: Variant) -> void:
+## content before it yields. Call sites claim before any frame yield, so a
+## swap inside the gap can never receive the suite's stamp (PR #607 review).
+## Returns the reported bare name ("" when no event reported a backup); the
+## claim itself may still be refused by _note_created_backup_with_expected.
+func _note_backups_reported_by_events(prefix: String, expected_bytes: Variant) -> String:
 	var events: Array = main.state.get("events", [])
 	for entry in events:
 		if not (entry is Dictionary):
@@ -1986,7 +2106,8 @@ func _note_backups_reported_by_events(prefix: String, expected_bytes: Variant) -
 		var file_name := text.substr(prefix.length()).strip_edges()
 		if not file_name.is_empty():
 			_note_created_backup_with_expected(file_name, expected_bytes)
-			return
+			return file_name
+	return ""
 
 
 ## Delete only the backups this suite recorded as its own, and only while
