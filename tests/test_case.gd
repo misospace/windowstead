@@ -192,6 +192,15 @@ func capture_is_restorable(captured: Dictionary) -> bool:
 	return true
 
 
+## Drop the crash-recovery journal without replaying it — for a setup that
+## aborts BEFORE any mutation. The journaled snapshot describes the pre-run
+## state, so replaying it after the player has made progress would overwrite
+## that progress with stale data (PR #599 review). Only safe while the run
+## knows it changed nothing.
+func discard_pending_user_data() -> void:
+	_remove_pending_snapshot()
+
+
 ## Re-apply one capture_user_data() snapshot (same tri-state contract).
 func _apply_user_data_snapshot(snapshot: Dictionary) -> void:
 	for key in ["save", "settings", "undo", "undo_stage"]:

@@ -1034,6 +1034,23 @@ static func _web_save_payload_absent(payload: Variant) -> bool:
 		return raw.is_empty() or raw == "null"
 	return false
 
+## Identity of the live save: "" when no live save exists, else a value that
+## changes with the save's content. The #601 Delete Save confirmation deletes
+## only the save the gate warned about, so it compares this against what the
+## slot held at block time and cancels when the slot now holds something else
+## (PR #599 review). Desktop: MD5 of the save file — "" also for a file that
+## exists but cannot be read, which still differs from any readable
+## replacement. Web: the payload itself, raw String when it cannot be parsed.
+func live_save_fingerprint() -> String:
+	if use_local_storage:
+		var payload: Variant = _local_storage_reader.call(SAVE_KEY)
+		if _web_save_payload_absent(payload):
+			return ""
+		return payload if payload is String else JSON.stringify(payload)
+	if not FileAccess.file_exists(SAVE_PATH):
+		return ""
+	return FileAccess.get_md5(SAVE_PATH)
+
 func backup_save() -> String:
 	"""Create a timestamped backup of the current save.
 	Returns the backup path (desktop) or localStorage key (web) on success,

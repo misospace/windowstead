@@ -153,6 +153,11 @@ var delete_confirm_panel: PanelContainer
 var startup_selected_anchor := "bottom"
 ## Issue #601: Delete Save appears only after the #594 gate blocks a reset, never beside a normal flow.
 var _delete_save_revealed := false
+## The live-save identity the gate blocked on. The Delete confirmation deletes
+## only that save; if the slot holds something else at confirm time (a
+## replacement written while the dialog was open, say), it cancels instead
+## (PR #599 review).
+var _delete_save_fingerprint := ""
 var side_header_row: HBoxContainer
 var side_button_row: HBoxContainer
 var side_status_column: VBoxContainer
@@ -326,6 +331,7 @@ func _on_startup_new_game() -> void:
 		_push_startup_notice("New Game cancelled: the existing save could not be backed up, so nothing was changed. Free up space or check the save file, then try again — or use Delete Save to clear the un-backable save.")
 		return
 	_delete_save_revealed = false
+	_delete_save_fingerprint = ""
 	var chosen_anchor := startup_selected_anchor
 	settings["dock_anchor"] = chosen_anchor
 	sync_dock_option(chosen_anchor)
@@ -434,9 +440,11 @@ func refresh_save_action_buttons() -> void:
 		startup_delete_button.visible = _delete_save_revealed and GameState.has_live_save()
 
 ## Issue #601: the #594 gate's block verdict is the only thing that reveals
-## the Delete Save escape, so a normal flow never sees it.
+## the Delete Save escape, so a normal flow never sees it. The fingerprint
+## binds the escape to the save the block warned about (PR #599 review).
 func _reveal_delete_save() -> void:
 	_delete_save_revealed = true
+	_delete_save_fingerprint = GameState.live_save_fingerprint()
 	refresh_save_action_buttons()
 
 ## Ask before overwriting the active save; a missing backup is reported
@@ -527,6 +535,15 @@ func _on_delete_save_pressed() -> void:
 
 func _confirm_delete_save() -> void:
 	_close_delete_confirm()
+	# Bind the confirmation to the save the gate warned about: a slot holding a
+	# different save (a replacement written while the dialog was open) cancels
+	# untouched. The reveal check skips the never-bound case, unreachable in
+	# production — the button is hidden until the gate blocks (PR #599 review).
+	var live_fingerprint := GameState.live_save_fingerprint()
+	if _delete_save_revealed and not live_fingerprint.is_empty() \
+			and live_fingerprint != _delete_save_fingerprint:
+		_push_startup_notice("The save changed since this warning, so nothing was deleted. Try New Game again to re-check it.")
+		return
 	var had_live_save := GameState.has_live_save()
 	if not GameState.delete_live_save():
 		_push_startup_notice("Delete failed: the save could not be removed. Nothing was changed.")
@@ -537,6 +554,7 @@ func _confirm_delete_save() -> void:
 	# fails has_persistable_colony(), so those flushes stay skipped (#513).
 	state = {}
 	_delete_save_revealed = false
+	_delete_save_fingerprint = ""
 	refresh_save_action_buttons()
 	if had_live_save:
 		_push_startup_notice("Save deleted. Backups stay on disk if you want Restore Backup.")
@@ -1166,6 +1184,7 @@ func load_saved_game() -> bool:
 	# block is no longer current: the Delete Save escape must not resurface
 	# from a stale reveal (PR #604 review).
 	_delete_save_revealed = false
+	_delete_save_fingerprint = ""
 	game_active = true
 	# Goals, rewards, milestones, and stance live in state; just backfill
 	# any keys missing from legacy saves.
@@ -1267,6 +1286,7 @@ func _on_dock_side_selected(index: int) -> void:
 			set_menu_mode(previous_mode)
 			return
 		_delete_save_revealed = false
+		_delete_save_fingerprint = ""
 		save_settings()
 		apply_dock_position()
 		build_world()

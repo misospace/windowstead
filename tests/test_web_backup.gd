@@ -483,10 +483,14 @@ func flow_delete_live_save_removal_failure_keeps_everything() -> void:
 func flow_corrupt_payload_counts_as_live_save_web() -> void:
 	_ls.clear()
 	assert_false(_gs.has_live_save(), "an absent web slot is not a live save")
+	assert_eq(_gs.live_save_fingerprint(), "", "an absent web slot has no fingerprint")
 	_gs.save_game(_valid_state(1))
 	assert_true(_gs.has_live_save(), "a valid web save counts as a live save")
+	assert_false(_gs.live_save_fingerprint().is_empty(), "a valid web save has a fingerprint")
 	_ls[GameState.SAVE_KEY] = "{not json"
 	assert_true(_gs.has_live_save(), "an unparseable web payload counts as a live save")
+	assert_eq(_gs.live_save_fingerprint(), "{not json",
+		"the fingerprint of an unparseable payload is the raw payload")
 	assert_eq(_gs.backup_save(), "", "an unparseable web payload cannot be snapshotted")
 	assert_false(_ls.has(GameState.BACKUP_STORAGE_KEY), "the refused snapshot writes no backup entry")
 	assert_eq(String(_ls[GameState.SAVE_KEY]), "{not json",
@@ -494,6 +498,7 @@ func flow_corrupt_payload_counts_as_live_save_web() -> void:
 	assert_true(_gs.delete_live_save(), "Delete Save clears an unparseable web payload")
 	assert_false(_ls.has(GameState.SAVE_KEY), "the unparseable slot is gone after the delete")
 	assert_false(_gs.has_live_save(), "the deleted slot reads as absent")
+	assert_eq(_gs.live_save_fingerprint(), "", "the deleted slot has no fingerprint")
 	# An empty-Dictionary payload holds no colony and keeps reading as absent.
 	_ls[GameState.SAVE_KEY] = "{}"
 	assert_false(_gs.has_live_save(), "an empty-Dictionary web payload reads as absent")

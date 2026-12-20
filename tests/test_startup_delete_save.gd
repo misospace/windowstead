@@ -51,8 +51,11 @@ func run_tests() -> void:
 	# A captured null means the file exists but could not be read, so
 	# restore_user_data() can never put it back: the reset below would
 	# delete it for good. Refuse to run rather than risk developer data
-	# (PR #599 review).
+	# (PR #599 review). Drop the journal instead of leaving it for the
+	# next run to replay: this run mutates nothing, and replaying a
+	# pre-mutation snapshot over later player progress would clobber it.
 	if not capture_is_restorable(previous_user_data):
+		discard_pending_user_data()
 		print("SETUP FAILED: a user:// file exists but could not be captured; refusing to run")
 		quit(1)
 		return
@@ -90,6 +93,7 @@ func run_tests() -> void:
 	await _load_game_after_a_blocked_gate_rehides_the_escape()
 	await _escape_dismisses_delete_confirm()
 	await _confirm_after_an_external_delete_claims_no_deletion()
+	await _confirm_after_an_external_replace_cancels()
 
 	_delete_suite_backups()
 	main.queue_free()
@@ -424,6 +428,54 @@ func _confirm_after_an_external_delete_claims_no_deletion() -> void:
 		"the notice does not claim a deletion that removed nothing")
 	assert_true(_events_mention("No save to delete"),
 		"the notice says there was nothing to delete")
+
+
+## Flow 11 (PR #599 review): the confirmation deletes the save the gate
+## warned about, not whatever the slot holds at confirm time. A replacement
+## written while the dialog is open must not be deleted: the handler cancels,
+## the replacement stays on disk byte-for-byte, and the notice says nothing
+## was deleted. A later gate block re-binds the escape to the current save.
+func _confirm_after_an_external_replace_cancels() -> void:
+	print("")
+	print("--- confirm after an external replace cancels (PR #599 review) ---")
+	_reset_session("bottom")
+	game_state.save_game(_previous_colony_save())
+	var autoload_state := _autoload_game_state()
+	var previous_hook: Callable = autoload_state._copy_write_hook
+	autoload_state._copy_write_hook = func(_tmp_path: String, _content: String) -> bool: return false
+	main.show_startup_menu()
+	main.select_startup_anchor("bottom")
+	main._on_startup_new_game()
+	await process_frame
+	if not assert_true(main.startup_delete_button.visible,
+			"fixture: the gate blocked and revealed the delete escape"):
+		autoload_state._copy_write_hook = previous_hook
+		return
+	main._on_delete_save_pressed()
+	var delete_button: Button = main.delete_confirm_panel.find_child(
+		"DeleteConfirmDelete", true, false) as Button
+	if not assert_not_null(delete_button,
+			"fixture: the confirmation opens over the warned save"):
+		autoload_state._copy_write_hook = previous_hook
+		return
+
+	# The slot is replaced with a different save while the dialog is open.
+	var replacement := _previous_colony_save()
+	replacement["tick"] = PREVIOUS_TICK + 1
+	game_state.save_game(replacement)
+	var replacement_text := _read_text(SAVE_PATH)
+
+	delete_button.pressed.emit()
+	autoload_state._copy_write_hook = previous_hook
+
+	assert_eq(_read_text(SAVE_PATH), replacement_text,
+		"the replacement save is untouched by the cancelled delete")
+	assert_true(_events_mention("The save changed since this warning"),
+		"the notice says the save changed and nothing was deleted")
+	assert_false(_events_mention("Save deleted"),
+		"the notice does not claim a deletion of the replacement")
+	assert_eq(autoload_state.list_backups().size(), 0,
+		"the cancelled delete creates no backup")
 
 
 ## Put the session in a known startup state: bottom anchor, no colony in

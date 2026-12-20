@@ -44,8 +44,11 @@ func run_tests() -> void:
 	# A captured null means the file exists but could not be read, so
 	# restore_user_data() can never put it back: the reset below would
 	# delete it for good. Refuse to run rather than risk developer data
-	# (PR #599 review).
+	# (PR #599 review). Drop the journal instead of leaving it for the
+	# next run to replay: this run mutates nothing, and replaying a
+	# pre-mutation snapshot over later player progress would clobber it.
 	if not capture_is_restorable(previous_user_data):
+		discard_pending_user_data()
 		print("SETUP FAILED: a user:// file exists but could not be captured; refusing to run")
 		quit(1)
 		return
