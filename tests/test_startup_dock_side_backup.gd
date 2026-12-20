@@ -468,32 +468,51 @@ func _stash_return_resolves_root_collision() -> void:
 	var dir := DirAccess.open("user://")
 	if not assert_true(dir != null, "fixture: user:// directory openable"):
 		return
-	var root_path := "user://%s" % PROBE_FILE_NAME
-	var stash_path := "user://%s/%s" % [PROBE_STASH_DIR_NAME, PROBE_FILE_NAME]
+	_clear_probe_fixtures()
 
 	# Identical bytes: the root copy is already correct, so the stash duplicate
 	# is dropped and the stash consumed — without deleting root first, which
 	# would strand the backup if the stash directory is not writable.
-	_clear_probe_fixtures()
-	if not assert_true(dir.make_dir(PROBE_STASH_DIR_NAME) == OK,
+	var stash_dir := _reserve_probe_dir(PROBE_STASH_DIR_NAME)
+	var probe_name := _reserve_probe_name(PROBE_FILE_NAME.get_basename())
+	if not assert_true(not stash_dir.is_empty() and not probe_name.is_empty(),
+			"fixture: fresh probe stash and name reserved"):
+		return
+	if not assert_true(dir.make_dir(stash_dir) == OK,
 			"fixture: probe stash directory created"):
 		return
+	_probe_dirs[stash_dir] = true
+	var root_path := "user://%s" % probe_name
+	var stash_path := "user://%s/%s" % [stash_dir, probe_name]
 	_write_text(stash_path, "identical bytes")
+	_note_probe_fixture(stash_path)
 	_write_text(root_path, "identical bytes")
-	_return_stashed_backups(PROBE_STASH_DIR_NAME)
+	_note_probe_fixture(root_path)
+	_return_stashed_backups(stash_dir)
 	assert_eq(_read_text(root_path), "identical bytes",
 		"an identical root copy collapses to a single root file")
-	assert_true(DirAccess.open("user://%s" % PROBE_STASH_DIR_NAME) == null,
+	assert_true(DirAccess.open("user://%s" % stash_dir) == null,
 		"the emptied probe stash directory is removed")
+	_clear_probe_fixtures()
 
 	# Different bytes: both survive — the root file is untouched and the
 	# stashed copy stays in the stash for a later run to retry.
-	if not assert_true(dir.make_dir(PROBE_STASH_DIR_NAME) == OK,
+	stash_dir = _reserve_probe_dir(PROBE_STASH_DIR_NAME)
+	probe_name = _reserve_probe_name(PROBE_FILE_NAME.get_basename())
+	if not assert_true(not stash_dir.is_empty() and not probe_name.is_empty(),
+			"fixture: fresh probe stash and name reserved"):
+		return
+	if not assert_true(dir.make_dir(stash_dir) == OK,
 			"fixture: probe stash directory recreated"):
 		return
+	_probe_dirs[stash_dir] = true
+	root_path = "user://%s" % probe_name
+	stash_path = "user://%s/%s" % [stash_dir, probe_name]
 	_write_text(stash_path, "stashed original")
+	_note_probe_fixture(stash_path)
 	_write_text(root_path, "a different root file")
-	_return_stashed_backups(PROBE_STASH_DIR_NAME)
+	_note_probe_fixture(root_path)
+	_return_stashed_backups(stash_dir)
 	assert_eq(_read_text(root_path), "a different root file",
 		"a differing root file is not overwritten")
 	assert_eq(_read_text(stash_path), "stashed original",
@@ -504,12 +523,22 @@ func _stash_return_resolves_root_collision() -> void:
 	# U+FFFD): still both copies — a decoded-text match alone never overwrites
 	# root, because that could destroy a byte-distinct developer file
 	# (PR #607 review).
-	if not assert_true(dir.make_dir(PROBE_STASH_DIR_NAME) == OK,
+	stash_dir = _reserve_probe_dir(PROBE_STASH_DIR_NAME)
+	probe_name = _reserve_probe_name(PROBE_FILE_NAME.get_basename())
+	if not assert_true(not stash_dir.is_empty() and not probe_name.is_empty(),
+			"fixture: fresh probe stash and name reserved"):
+		return
+	if not assert_true(dir.make_dir(stash_dir) == OK,
 			"fixture: probe stash directory recreated for the lossy-decode case"):
 		return
+	_probe_dirs[stash_dir] = true
+	root_path = "user://%s" % probe_name
+	stash_path = "user://%s/%s" % [stash_dir, probe_name]
 	_write_bytes(stash_path, PackedByteArray([0x61, 0xC3, 0x62]))
+	_note_probe_fixture(stash_path)
 	_write_bytes(root_path, PackedByteArray([0x61, 0xEF, 0xBF, 0xBD, 0x62]))
-	_return_stashed_backups(PROBE_STASH_DIR_NAME)
+	_note_probe_fixture(root_path)
+	_return_stashed_backups(stash_dir)
 	assert_true(_read_file_bytes(root_path) == PackedByteArray([0x61, 0xEF, 0xBF, 0xBD, 0x62]),
 		"a text-only match never overwrites the root file")
 	assert_true(_read_file_bytes(stash_path) == PackedByteArray([0x61, 0xC3, 0x62]),
@@ -520,10 +549,19 @@ func _stash_return_resolves_root_collision() -> void:
 	# dropping the stash copy would dangle the link: the return keeps both
 	# files and reports itself incomplete (PR #607 review).
 	if OS.get_name() != "Windows":
-		if not assert_true(dir.make_dir(PROBE_STASH_DIR_NAME) == OK,
+		stash_dir = _reserve_probe_dir(PROBE_STASH_DIR_NAME)
+		probe_name = _reserve_probe_name(PROBE_FILE_NAME.get_basename())
+		if not assert_true(not stash_dir.is_empty() and not probe_name.is_empty(),
+				"fixture: fresh probe stash and name reserved"):
+			return
+		if not assert_true(dir.make_dir(stash_dir) == OK,
 				"fixture: probe stash directory created for the symlink case"):
 			return
+		_probe_dirs[stash_dir] = true
+		root_path = "user://%s" % probe_name
+		stash_path = "user://%s/%s" % [stash_dir, probe_name]
 		_write_text(stash_path, "the only copy")
+		_note_probe_fixture(stash_path)
 		var link_output: Array = []
 		var link_code := OS.execute("ln",
 				["-s", ProjectSettings.globalize_path(stash_path),
@@ -532,31 +570,44 @@ func _stash_return_resolves_root_collision() -> void:
 				"fixture: root symlink to the stash file created", str(link_output)):
 			_clear_probe_fixtures()
 			return
-		assert_false(_return_stashed_backups(PROBE_STASH_DIR_NAME),
+		assert_false(_return_stashed_backups(stash_dir),
 				"a symlinked root file makes the return incomplete")
 		assert_eq(_read_text(stash_path), "the only copy",
 				"a symlinked root never costs the stash its only copy")
 		assert_eq(_read_text(root_path), "the only copy",
 				"the root link still resolves to the stashed backup")
+		# Unlink the root fixture before the stash fixture: it points at the
+		# stash copy, so removing the stash first would leave it dangling.
+		dir.remove(probe_name)
 		_clear_probe_fixtures()
 
 		# The stash path itself linked to another directory: the return must
 		# not relocate the unrelated files it points at (PR #607 review).
-		var link_target_dir := "stash_link_target_suite_stash"
+		var link_target_dir := _reserve_probe_dir("stash_link_target_suite_stash")
+		if not assert_true(not link_target_dir.is_empty(),
+				"fixture: a fresh link target name was reserved"):
+			return
 		if not assert_true(dir.make_dir(link_target_dir) == OK,
 				"fixture: link target directory created"):
 			return
 		_write_text("user://%s/foreign.txt" % link_target_dir, "unrelated file")
+		stash_dir = _reserve_probe_dir(PROBE_STASH_DIR_NAME)
+		if not assert_true(not stash_dir.is_empty(),
+				"fixture: a fresh linked-stash name was reserved"):
+			return
+		# Recorded so cleanup unlinks the link itself and never enumerates
+		# through it into the target directory (PR #607 review).
+		_probe_dirs[stash_dir] = true
 		var dir_link_output: Array = []
 		var dir_link_code := OS.execute("ln",
 				["-s", ProjectSettings.globalize_path("user://" + link_target_dir),
-						ProjectSettings.globalize_path("user://" + PROBE_STASH_DIR_NAME)],
+						ProjectSettings.globalize_path("user://" + stash_dir)],
 				dir_link_output)
 		if not assert_true(dir_link_code == 0,
 				"fixture: stash path symlinked to another directory", str(dir_link_output)):
 			_clear_probe_fixtures()
 			return
-		assert_false(_return_stashed_backups(PROBE_STASH_DIR_NAME),
+		assert_false(_return_stashed_backups(stash_dir),
 				"a symlinked stash path is refused")
 		assert_eq(_read_text("user://%s/foreign.txt" % link_target_dir), "unrelated file",
 				"files behind a linked stash path are never relocated")
@@ -565,6 +616,39 @@ func _stash_return_resolves_root_collision() -> void:
 		if link_target != null:
 			link_target.remove("foreign.txt")
 			dir.remove(link_target_dir)
+
+		# A dangling root symlink resolves to nothing, so file_exists misses
+		# it; the return must still see the link and keep the stash copy rather
+		# than renaming over it (PR #607 review).
+		stash_dir = _reserve_probe_dir(PROBE_STASH_DIR_NAME)
+		probe_name = _reserve_probe_name(PROBE_FILE_NAME.get_basename())
+		if not assert_true(not stash_dir.is_empty() and not probe_name.is_empty(),
+				"fixture: fresh probe stash and name reserved"):
+			return
+		if not assert_true(dir.make_dir(stash_dir) == OK,
+				"fixture: probe stash directory created for the dangling-link case"):
+			return
+		_probe_dirs[stash_dir] = true
+		root_path = "user://%s" % probe_name
+		stash_path = "user://%s/%s" % [stash_dir, probe_name]
+		_write_text(stash_path, "the stashed copy")
+		_note_probe_fixture(stash_path)
+		var dangling_output: Array = []
+		var dangling_code := OS.execute("ln",
+				["-s", ProjectSettings.globalize_path("user://absent-dangling-link-target"),
+						ProjectSettings.globalize_path(root_path)], dangling_output)
+		if not assert_true(dangling_code == 0,
+				"fixture: dangling root symlink created", str(dangling_output)):
+			_clear_probe_fixtures()
+			return
+		assert_false(_return_stashed_backups(stash_dir),
+				"a dangling root link makes the return incomplete")
+		assert_eq(_read_text(stash_path), "the stashed copy",
+				"a dangling root link never costs the stash its copy")
+		assert_true(dir.is_link(probe_name),
+				"the dangling root link is left in place, not renamed over")
+		dir.remove(probe_name)
+		_clear_probe_fixtures()
 
 
 ## A refused stash must leave the root inventory exactly as the capture
@@ -580,27 +664,36 @@ func _stash_refusal_rolls_back_partial_moves() -> void:
 	if not assert_true(dir != null, "fixture: user:// directory openable"):
 		return
 	_clear_probe_fixtures()
-	if not assert_true(dir.make_dir(PROBE_STASH_DIR_NAME) == OK,
+	var probe_stash := _reserve_probe_dir(PROBE_STASH_DIR_NAME)
+	var probe_name := _reserve_probe_name(PROBE_FILE_NAME.get_basename())
+	if not assert_true(not probe_stash.is_empty() and not probe_name.is_empty(),
+			"fixture: fresh probe stash and name reserved"):
+		return
+	if not assert_true(dir.make_dir(probe_stash) == OK,
 			"fixture: probe stash directory created"):
 		return
+	_probe_dirs[probe_stash] = true
 	# The failed attempt moved this file into the stash before hitting the
 	# collision; the rollback must put it back with its content.
-	_write_text("user://%s" % PROBE_FILE_NAME, "moved before the collision")
-	dir.rename(PROBE_FILE_NAME, "%s/%s" % [PROBE_STASH_DIR_NAME, PROBE_FILE_NAME])
-	_unstash_moved_backups([PROBE_FILE_NAME], PROBE_STASH_DIR_NAME)
-	assert_eq(_read_text("user://%s" % PROBE_FILE_NAME), "moved before the collision",
+	_write_text("user://%s" % probe_name, "moved before the collision")
+	_note_probe_fixture("user://%s" % probe_name)
+	dir.rename(probe_name, "%s/%s" % [probe_stash, probe_name])
+	_unstash_moved_backups([probe_name], probe_stash)
+	assert_eq(_read_text("user://%s" % probe_name), "moved before the collision",
 		"a moved backup is rolled back to the root with its content")
-	assert_false(FileAccess.file_exists("user://%s/%s" % [PROBE_STASH_DIR_NAME, PROBE_FILE_NAME]),
+	assert_false(FileAccess.file_exists("user://%s/%s" % [probe_stash, probe_name]),
 		"the rolled-back file leaves the stash")
 
 	# A root name that reappeared keeps its file: the stashed copy is the safe
 	# leftover, never an overwrite of what now sits at the root.
-	_write_text("user://%s/%s" % [PROBE_STASH_DIR_NAME, PROBE_FILE_NAME], "stashed original")
-	_write_text("user://%s" % PROBE_FILE_NAME, "a different root file")
-	_unstash_moved_backups([PROBE_FILE_NAME], PROBE_STASH_DIR_NAME)
-	assert_eq(_read_text("user://%s" % PROBE_FILE_NAME), "a different root file",
+	_write_text("user://%s/%s" % [probe_stash, probe_name], "stashed original")
+	_note_probe_fixture("user://%s/%s" % [probe_stash, probe_name])
+	_write_text("user://%s" % probe_name, "a different root file")
+	_note_probe_fixture("user://%s" % probe_name)
+	_unstash_moved_backups([probe_name], probe_stash)
+	assert_eq(_read_text("user://%s" % probe_name), "a different root file",
 		"a reappeared root file is not overwritten by the rollback")
-	assert_eq(_read_text("user://%s/%s" % [PROBE_STASH_DIR_NAME, PROBE_FILE_NAME]), "stashed original",
+	assert_eq(_read_text("user://%s/%s" % [probe_stash, probe_name]), "stashed original",
 			"the stashed copy stays in the stash when the root file reappeared")
 	_clear_probe_fixtures()
 
@@ -615,26 +708,34 @@ func _probe_cleanup_leaves_foreign_entries_alone() -> void:
 	if not assert_true(dir != null, "fixture: user:// directory openable"):
 		return
 	_clear_probe_fixtures()
-	if not assert_true(dir.make_dir(PROBE_STASH_DIR_NAME) == OK,
+	var probe_stash := _reserve_probe_dir(PROBE_STASH_DIR_NAME)
+	var probe_name := _reserve_probe_name(PROBE_FILE_NAME.get_basename())
+	if not assert_true(not probe_stash.is_empty() and not probe_name.is_empty(),
+			"fixture: fresh probe stash and name reserved"):
+		return
+	if not assert_true(dir.make_dir(probe_stash) == OK,
 			"fixture: probe stash directory created"):
 		return
+	_probe_dirs[probe_stash] = true
 	var foreign_entry := "foreign stash entry.txt"
-	_write_text("user://%s/%s" % [PROBE_STASH_DIR_NAME, foreign_entry], "not the suite's")
-	_write_text("user://%s/%s" % [PROBE_STASH_DIR_NAME, PROBE_FILE_NAME], "the suite's own")
-	_write_text("user://%s" % PROBE_FILE_NAME, "the suite's own at the root")
+	_write_text("user://%s/%s" % [probe_stash, foreign_entry], "not the suite's")
+	_write_text("user://%s/%s" % [probe_stash, probe_name], "the suite's own")
+	_note_probe_fixture("user://%s/%s" % [probe_stash, probe_name])
+	_write_text("user://%s" % probe_name, "the suite's own at the root")
+	_note_probe_fixture("user://%s" % probe_name)
 	_clear_probe_fixtures()
-	assert_eq(_read_text("user://%s/%s" % [PROBE_STASH_DIR_NAME, foreign_entry]), "not the suite's",
+	assert_eq(_read_text("user://%s/%s" % [probe_stash, foreign_entry]), "not the suite's",
 			"a foreign probe stash entry survives the fixture cleanup")
-	assert_false(FileAccess.file_exists("user://%s" % PROBE_FILE_NAME),
+	assert_false(FileAccess.file_exists("user://%s" % probe_name),
 			"the suite's own root fixture is removed")
-	assert_false(FileAccess.file_exists("user://%s/%s" % [PROBE_STASH_DIR_NAME, PROBE_FILE_NAME]),
+	assert_false(FileAccess.file_exists("user://%s/%s" % [probe_stash, probe_name]),
 			"the suite's own stash fixture is removed")
-	assert_true(DirAccess.open("user://%s" % PROBE_STASH_DIR_NAME) != null,
+	assert_true(DirAccess.open("user://%s" % probe_stash) != null,
 			"a directory still holding a foreign entry is left in place")
-	var stash := DirAccess.open("user://%s" % PROBE_STASH_DIR_NAME)
+	var stash := DirAccess.open("user://%s" % probe_stash)
 	if stash != null:
 		stash.remove(foreign_entry)
-	dir.remove(PROBE_STASH_DIR_NAME)
+	dir.remove(probe_stash)
 
 
 ## Crash shape the suite must survive (PR #607 review): an interrupted run
@@ -660,11 +761,19 @@ func _journal_replay_honors_stash_ownership() -> void:
 		return
 	_write_text("user://%s" % replay_backup_name, "moved out of the stash")
 	_note_created_backup(replay_backup_name)
-	if not assert_true(dir.make_dir(PROBE_STASH_DIR_NAME) == OK,
+	var probe_stash := _reserve_probe_dir(PROBE_STASH_DIR_NAME)
+	var stashed_name := _reserve_probe_name(PROBE_FILE_NAME.get_basename())
+	if not assert_true(not probe_stash.is_empty() and not stashed_name.is_empty(),
+			"fixture: fresh probe stash and name reserved"):
+		_clear_probe_fixtures()
+		return
+	if not assert_true(dir.make_dir(probe_stash) == OK,
 			"fixture: probe stash directory created"):
 		return
-	_write_text("user://%s/%s" % [PROBE_STASH_DIR_NAME, PROBE_FILE_NAME],
+	_probe_dirs[probe_stash] = true
+	_write_text("user://%s/%s" % [probe_stash, stashed_name],
 			"stashed original bytes")
+	_note_probe_fixture("user://%s/%s" % [probe_stash, stashed_name])
 	var probe_journal := OS.get_temp_dir().path_join(
 			"windowstead-test-dock-side-replay-probe.json")
 	var journal_file := FileAccess.open(probe_journal, FileAccess.WRITE)
@@ -688,7 +797,7 @@ func _journal_replay_honors_stash_ownership() -> void:
 			"replay neither deleted the root backup nor created another")
 	assert_eq(root_names[0], replay_backup_name,
 			"the root backup survived replay under its own name")
-	assert_eq(_read_text("user://%s/%s" % [PROBE_STASH_DIR_NAME, PROBE_FILE_NAME]),
+	assert_eq(_read_text("user://%s/%s" % [probe_stash, stashed_name]),
 			"stashed original bytes",
 			"the stashed backup stayed in the stash, untouched")
 	assert_false(FileAccess.file_exists(probe_journal),
@@ -875,31 +984,42 @@ func _unopenable_suite_directories_fail_recovery() -> void:
 	if not assert_true(dir != null, "fixture: user:// directory openable"):
 		return
 	_clear_probe_fixtures()
+	var probe_stash := _reserve_probe_dir(PROBE_STASH_DIR_NAME)
+	var probe_name := _reserve_probe_name(PROBE_FILE_NAME.get_basename())
+	if not assert_true(not probe_stash.is_empty() and not probe_name.is_empty(),
+			"fixture: fresh probe stash and name reserved"):
+		return
 	# The no-op claim is only honest on a genuinely absent path: a leftover
 	# directory (foreign entries keep it through cleanup) would be relocated
 	# instead, so refuse the probe rather than assert through it.
-	if not assert_true(DirAccess.open("user://" + PROBE_STASH_DIR_NAME) == null,
+	if not assert_true(DirAccess.open("user://" + probe_stash) == null,
 			"fixture: probe stash path is absent before the no-op check"):
 		return
-	assert_true(_return_stashed_backups(PROBE_STASH_DIR_NAME),
+	assert_true(_return_stashed_backups(probe_stash),
 			"a missing probe stash is a completed no-op")
-	if not assert_true(dir.make_dir(PROBE_STASH_DIR_NAME) == OK,
+	if not assert_true(dir.make_dir(probe_stash) == OK,
 			"fixture: probe stash directory created"):
 		return
-	_write_text("user://%s/%s" % [PROBE_STASH_DIR_NAME, PROBE_FILE_NAME], "hidden backup bytes")
-	var stash_dir_path := "user://" + PROBE_STASH_DIR_NAME
+	_probe_dirs[probe_stash] = true
+	_write_text("user://%s/%s" % [probe_stash, probe_name], "hidden backup bytes")
+	_note_probe_fixture("user://%s/%s" % [probe_stash, probe_name])
+	var stash_dir_path := "user://" + probe_stash
 	if FileAccess.set_unix_permissions(stash_dir_path, PERM_NONE) != OK \
 			or DirAccess.open(stash_dir_path) != null:
 		FileAccess.set_unix_permissions(stash_dir_path, PERM_DIR_ACCESS)
 		_clear_probe_fixtures()
 		print("--- unopenable-directory case skipped: this account cannot deny directory reads ---")
 		return
-	assert_false(_return_stashed_backups(PROBE_STASH_DIR_NAME),
+	assert_false(_return_stashed_backups(probe_stash),
 			"an existing stash that cannot be opened fails recovery instead of a silent no-op")
 	FileAccess.set_unix_permissions(stash_dir_path, PERM_DIR_ACCESS)
-	assert_true(_return_stashed_backups(PROBE_STASH_DIR_NAME),
+	assert_true(_return_stashed_backups(probe_stash),
 			"the stash returns completely once it can be opened again")
-	assert_eq(_read_text("user://%s" % PROBE_FILE_NAME), "hidden backup bytes",
+	# The hidden backup now sits at the root: retire its stash ledger entry and
+	# record the root copy so cleanup removes exactly the file now present.
+	_probe_fixtures.erase("user://%s/%s" % [probe_stash, probe_name])
+	_note_probe_fixture("user://%s" % probe_name)
+	assert_eq(_read_text("user://%s" % probe_name), "hidden backup bytes",
 			"the hidden backup reached the root once the stash was readable")
 	_clear_probe_fixtures()
 	# The quarantine return follows the same rule.
@@ -998,28 +1118,38 @@ func _quarantine_recovery_returns_leftovers_and_reports_incomplete() -> void:
 	_delete_probe_backup_if_mine(leftover_name, leftover_text)
 
 
-## Remove the suite's probe fixtures (the root probe file and its own file
-## inside the probe stash) so an interrupted run cannot strand them. Entries
-## the suite did not create stay exactly where they are, and a directory that
-## still holds them is left in place rather than emptied underneath a foreign
-## file (PR #607 review). Touches only probe-owned paths — never player data
-## or the real stash.
+## Remove only the probe fixtures this run recorded, each verified to still hold
+## the exact bytes the suite wrote, and free the probe stash directories the
+## suite created once their tracked files are gone. Entries the suite did not
+## create stay exactly where they are, and a directory that still holds them is
+## left in place rather than emptied underneath a foreign file (PR #607 review).
+## Touches only probe-owned paths — never player data or the real stash.
 func _clear_probe_fixtures() -> void:
 	var dir := DirAccess.open("user://")
 	if dir == null:
 		return
-	DirAccess.remove_absolute(ProjectSettings.globalize_path("user://%s" % PROBE_FILE_NAME))
-	if dir.is_link(PROBE_STASH_DIR_NAME):
-		# A link stands in for someone else's directory: unlink it, never
-		# enumerate and remove through it (PR #607 review).
-		dir.remove(PROBE_STASH_DIR_NAME)
-		return
-	var stash := DirAccess.open("user://%s" % PROBE_STASH_DIR_NAME)
-	if stash == null:
-		return
-	stash.remove(PROBE_FILE_NAME)
-	if dir.remove(PROBE_STASH_DIR_NAME) != OK:
-		print("probe note: %s holds entries the suite did not create; leaving the directory in place" % PROBE_STASH_DIR_NAME)
+	for path in _probe_fixtures.keys():
+		var held: Variant = _probe_fixtures.get(path)
+		_probe_fixtures.erase(path)
+		var present: Variant = _read_file_bytes(path)
+		if typeof(present) == TYPE_BOOL:
+			# Gone: the return moved or dropped it; nothing to remove or warn about.
+			continue
+		if typeof(present) != TYPE_PACKED_BYTE_ARRAY or present != held:
+			print("probe note: %s no longer holds the fixture bytes; leaving it in place" % path)
+			continue
+		DirAccess.remove_absolute(ProjectSettings.globalize_path(path))
+	for dir_name in _probe_dirs.keys():
+		_probe_dirs.erase(dir_name)
+		if not DirAccess.dir_exists_absolute("user://" + dir_name):
+			continue
+		if dir.is_link(dir_name):
+			# A link stands in for someone else's directory: unlink it, never
+			# enumerate and remove through it (PR #607 review).
+			dir.remove(dir_name)
+			continue
+		if dir.remove(dir_name) != OK:
+			print("probe note: %s holds entries the suite did not create; leaving the directory in place" % dir_name)
 
 
 ## Reserve a backup-prefixed name that exists neither at the root nor in the
@@ -1035,6 +1165,62 @@ func _reserve_probe_backup_name(stem: String) -> String:
 				and not _suite_created_backups.has(candidate):
 			return candidate
 	return ""
+
+
+## Probe fixtures this run created, mapped from full user:// path to the exact
+## bytes the file held at creation. Cleanup deletes a fixture only while the
+## file still present matches those bytes; entries the suite did not create are
+## never touched (PR #607 review).
+var _probe_fixtures := {}
+## Probe stash directories this run created, by bare name. Cleanup frees each
+## once it is empty; one still holding entries the suite did not create stays
+## in place (PR #607 review).
+var _probe_dirs := {}
+
+
+## Reserve a fresh root name that exists neither at the root nor in the backup
+## or probe ledgers, so a probe never truncates a file a developer placed under
+## a fixed name. The name carries no BACKUP_PREFIX, so a stranded probe is
+## never adopted as player data. Returns "" when no free name could be reserved.
+func _reserve_probe_name(stem: String) -> String:
+	for attempt in range(64):
+		var candidate := "%s.save" % stem
+		if attempt > 0:
+			candidate = "%s-%d.save" % [stem, attempt + 1]
+		if not FileAccess.file_exists("user://%s" % candidate) \
+				and not _suite_created_backups.has(candidate) \
+				and not _probe_fixtures.has("user://%s" % candidate):
+			return candidate
+	return ""
+
+
+## Reserve a fresh probe stash directory name that is neither a link, a
+## directory, nor a file at the root, so make_dir never collides with a crashed
+## run's leftover or a developer entry. Returns "" when none is free.
+func _reserve_probe_dir(stem: String) -> String:
+	var root := DirAccess.open("user://")
+	if root == null:
+		return ""
+	for attempt in range(64):
+		var candidate := stem
+		if attempt > 0:
+			candidate = "%s-%d" % [stem, attempt + 1]
+		if not root.is_link(candidate) \
+				and not DirAccess.dir_exists_absolute("user://" + candidate) \
+				and not FileAccess.file_exists("user://" + candidate):
+			return candidate
+	return ""
+
+
+## Record a probe fixture the suite just wrote at its full path, holding the
+## exact bytes. Only a successful read records ownership, so cleanup can never
+## delete a file whose bytes it could not verify (PR #607 review).
+func _note_probe_fixture(path: String) -> void:
+	var bytes: Variant = _read_file_bytes(path)
+	if typeof(bytes) != TYPE_PACKED_BYTE_ARRAY:
+		print("OWNERSHIP NOTE: %s could not be read; the suite cannot claim it" % path)
+		return
+	_probe_fixtures[path] = bytes
 
 
 ## Delete a probe backup only after verifying it still holds the probe's
@@ -1247,6 +1433,10 @@ func _restore_isolated_backups() -> bool:
 				# place and the return reports incomplete (PR #607 review).
 				print("ISOLATION NOTE: unexpected entry %s; leaving it in place" % entry)
 				complete = false
+			elif dir.is_link(entry):
+				# Dangling links pass file_exists, but a rename would replace them.
+				print("ISOLATION NOTE: %s exists at the root as a link; keeping the isolated copy" % entry)
+				complete = false
 			elif FileAccess.file_exists("user://%s" % entry):
 				print("ISOLATION NOTE: %s reappeared at the root; keeping the isolated copy" % entry)
 				complete = false
@@ -1289,6 +1479,10 @@ func _return_isolated_backups() -> bool:
 		if not iso.current_is_dir():
 			if not entry.begins_with(BACKUP_PREFIX):
 				print("QUARANTINE RETURN FAILED: unexpected entry %s; leaving it in place" % entry)
+				complete = false
+			elif dir.is_link(entry):
+				# Dangling links pass file_exists, but a rename would replace them.
+				print("QUARANTINE RETURN FAILED: %s exists at the root as a link; keeping the isolated copy" % entry)
 				complete = false
 			elif FileAccess.file_exists("user://%s" % entry):
 				print("QUARANTINE RETURN FAILED: %s reappeared at the root; keeping the isolated copy" % entry)
@@ -1398,6 +1592,13 @@ func _return_stashed_backups(stash_dir_name := STASH_DIR_NAME) -> bool:
 			complete = false
 			continue
 		var root_path := "user://" + name
+		if root_dir.is_link(name):
+			# Checked before file_exists so a dangling link is caught too: it
+			# resolves to nothing, yet a rename would replace it, and a live link
+			# may point at the stash's only copy (PR #607 review).
+			print("STASH NOTE: %s exists at the root as a link; keeping it in the stash" % name)
+			complete = false
+			continue
 		if FileAccess.file_exists(root_path):
 			var stash_path := "user://%s/%s" % [stash_dir_name, name]
 			var stash_bytes: Variant = _read_file_bytes(stash_path)
@@ -1407,12 +1608,6 @@ func _return_stashed_backups(stash_dir_name := STASH_DIR_NAME) -> bool:
 				complete = false
 				continue
 			var root_bytes: Variant = _read_file_bytes(root_path)
-			if root_dir.is_link(name):
-				# A root symlink may point at the stashed file itself: matching
-				# bytes would then mean removing the only copy. Keep the stash.
-				print("STASH NOTE: %s exists at the root as a link; keeping it in the stash" % name)
-				complete = false
-				continue
 			if root_bytes != null and stash_bytes == root_bytes:
 				# Identical: root already holds the correct bytes. Drop the stash
 				# duplicate instead of delete-then-rename, which would strand the
