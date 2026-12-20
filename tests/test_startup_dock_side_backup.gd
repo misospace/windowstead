@@ -27,11 +27,12 @@ extends "res://tests/test_case.gd"
 ## after stashing with the journal flagged stash-owned so crash replay never
 ## touches backups, foreign backups are quarantined out of production
 ## pruning's view while a backup-creating action runs (with their leftovers
-## returned at startup), probe fixtures reserve fresh names instead of
-## writing fixed ones, cleanup touches only suite-owned files, ownership is
-## recorded and verified only from successful byte reads, and an existing
-## directory that cannot be opened fails recovery instead of passing as a
-## no-op (PR #607 review).
+## returned at startup), probe fixtures reserve fresh names that no link,
+## directory, or file occupies instead of writing fixed ones, and the replay
+## probe journals at a per-run temp path, cleanup touches only suite-owned
+## files, ownership is recorded and verified only from successful byte
+## reads, and an existing directory that cannot be opened fails recovery
+## instead of passing as a no-op (PR #607 review).
 
 const SAVE_PATH := "user://windowstead.save"
 const SETTINGS_PATH := "user://windowstead.settings"
@@ -143,6 +144,7 @@ func run_tests() -> void:
 	_cleanup_keeps_backups_the_suite_did_not_create()
 	await _backup_creation_cannot_prune_foreign_backups()
 	_retired_backup_names_are_free_again()
+	_reservations_refuse_links_and_directories()
 	_unreadable_backups_cannot_be_claimed()
 	_unopenable_suite_directories_fail_recovery()
 	_quarantine_recovery_returns_leftovers_and_reports_incomplete()
@@ -742,8 +744,9 @@ func _probe_cleanup_leaves_foreign_entries_alone() -> void:
 ## left a stash-owned journal and a stash. Replay restores the player files
 ## and leaves backups alone — the root file (the stand-in for an original the
 ## developer moved out of the stash) survives, and the stashed copy stays
-## untouched. The probe journal is a file at its own path; the live journal
-## is never touched.
+## untouched. The probe journal is a file at its own per-run (pid-suffixed)
+## path, so parallel runs never truncate or consume each other's; the live
+## journal is never touched.
 func _journal_replay_honors_stash_ownership() -> void:
 	print("")
 	print("--- journal replay honors stash ownership (PR #607 review) ---")
@@ -775,7 +778,7 @@ func _journal_replay_honors_stash_ownership() -> void:
 			"stashed original bytes")
 	_note_probe_fixture("user://%s/%s" % [probe_stash, stashed_name])
 	var probe_journal := OS.get_temp_dir().path_join(
-			"windowstead-test-dock-side-replay-probe.json")
+			"windowstead-test-dock-side-replay-probe-%d.json" % OS.get_process_id())
 	var journal_file := FileAccess.open(probe_journal, FileAccess.WRITE)
 	if not assert_true(journal_file != null, "probe journal file writable"):
 		_clear_probe_fixtures()
@@ -931,6 +934,61 @@ func _retired_backup_names_are_free_again() -> void:
 		"a recorded name whose bytes no longer match is left in place")
 	_delete_probe_backup_if_mine(swap_name, "developer swap-in bytes")
 	_delete_probe_backup_if_mine(suite_name, replacement_text)
+
+
+## A dangling symlink or a directory sitting at a probe name is occupied, not
+## free: reservations must skip it, so a probe write can never follow a
+## developer's link and cleanup can never unlink it (PR #607 review).
+func _reservations_refuse_links_and_directories() -> void:
+	print("")
+	print("--- reservations refuse links and directories (PR #607 review) ---")
+	var dir := DirAccess.open("user://")
+	if not assert_true(dir != null, "fixture: user:// directory openable"):
+		return
+	var plain_name := "reserve-probe.save"
+	var backup_name := "%sreserve-probe.save" % BACKUP_PREFIX
+	if OS.get_name() != "Windows":
+		var link_output: Array = []
+		var link_code := OS.execute("ln",
+				["-s", ProjectSettings.globalize_path("user://absent-reservation-target"),
+						ProjectSettings.globalize_path("user://" + plain_name)],
+				link_output)
+		if not assert_true(link_code == 0,
+				"fixture: dangling link created at the plain probe name", str(link_output)):
+			return
+		assert_eq(_reserve_probe_name("reserve-probe"), "reserve-probe-2.save",
+				"a dangling link is skipped instead of reserved as free")
+		assert_true(dir.is_link(plain_name), "the link is left exactly where it was")
+		dir.remove(plain_name)
+	if not assert_true(dir.make_dir(plain_name) == OK,
+			"fixture: directory created at the plain probe name"):
+		return
+	assert_eq(_reserve_probe_name("reserve-probe"), "reserve-probe-2.save",
+			"a directory is skipped instead of reserved as free")
+	assert_true(DirAccess.dir_exists_absolute("user://" + plain_name),
+			"the directory is left exactly where it was")
+	dir.remove(plain_name)
+	if OS.get_name() != "Windows":
+		var backup_link_output: Array = []
+		var backup_link_code := OS.execute("ln",
+				["-s", ProjectSettings.globalize_path("user://absent-reservation-target"),
+						ProjectSettings.globalize_path("user://" + backup_name)],
+				backup_link_output)
+		if not assert_true(backup_link_code == 0,
+				"fixture: dangling link created at the backup probe name",
+				str(backup_link_output)):
+			return
+		assert_eq(_reserve_probe_backup_name("reserve-probe"),
+				"%sreserve-probe-2.save" % BACKUP_PREFIX,
+				"backup-name reservation skips a dangling link too")
+		dir.remove(backup_name)
+	if not assert_true(dir.make_dir(backup_name) == OK,
+			"fixture: directory created at the backup probe name"):
+		return
+	assert_eq(_reserve_probe_backup_name("reserve-probe"),
+			"%sreserve-probe-2.save" % BACKUP_PREFIX,
+			"backup-name reservation skips a directory too")
+	dir.remove(backup_name)
 
 
 ## Ownership proof comes only from successful byte reads (PR #607 review): a
@@ -1152,16 +1210,29 @@ func _clear_probe_fixtures() -> void:
 			print("probe note: %s holds entries the suite did not create; leaving the directory in place" % dir_name)
 
 
-## Reserve a backup-prefixed name that exists neither at the root nor in the
-## suite's creation ledger, so a probe never truncates or deletes a backup a
-## developer imported under a fixed name during the run (PR #607 review).
+## A root name is free only when it is neither a link, a directory, nor a
+## file: a dangling link passes file_exists, yet a probe write would follow
+## it and cleanup could then unlink the developer's link (PR #607 review).
+func _root_name_is_free(root: DirAccess, entry_name: String) -> bool:
+	return not root.is_link(entry_name) \
+			and not DirAccess.dir_exists_absolute("user://" + entry_name) \
+			and not FileAccess.file_exists("user://" + entry_name)
+
+
+## Reserve a backup-prefixed name that occupies nothing at the root — no
+## file, directory, or link — and sits in none of the suite's ledgers, so a
+## probe never truncates, follows, or deletes what a developer placed under
+## a fixed name during the run (PR #607 review).
 ## Returns "" when no free name could be reserved.
 func _reserve_probe_backup_name(stem: String) -> String:
+	var root := DirAccess.open("user://")
+	if root == null:
+		return ""
 	for attempt in range(64):
 		var candidate := "%s%s.save" % [BACKUP_PREFIX, stem]
 		if attempt > 0:
 			candidate = "%s%s-%d.save" % [BACKUP_PREFIX, stem, attempt + 1]
-		if not FileAccess.file_exists("user://%s" % candidate) \
+		if _root_name_is_free(root, candidate) \
 				and not _suite_created_backups.has(candidate):
 			return candidate
 	return ""
@@ -1178,25 +1249,29 @@ var _probe_fixtures := {}
 var _probe_dirs := {}
 
 
-## Reserve a fresh root name that exists neither at the root nor in the backup
-## or probe ledgers, so a probe never truncates a file a developer placed under
-## a fixed name. The name carries no BACKUP_PREFIX, so a stranded probe is
+## Reserve a fresh root name that occupies nothing at the root — no file,
+## directory, or link — and sits in none of the backup or probe ledgers, so
+## a probe never truncates or follows a file a developer placed under a
+## fixed name. The name carries no BACKUP_PREFIX, so a stranded probe is
 ## never adopted as player data. Returns "" when no free name could be reserved.
 func _reserve_probe_name(stem: String) -> String:
+	var root := DirAccess.open("user://")
+	if root == null:
+		return ""
 	for attempt in range(64):
 		var candidate := "%s.save" % stem
 		if attempt > 0:
 			candidate = "%s-%d.save" % [stem, attempt + 1]
-		if not FileAccess.file_exists("user://%s" % candidate) \
+		if _root_name_is_free(root, candidate) \
 				and not _suite_created_backups.has(candidate) \
 				and not _probe_fixtures.has("user://%s" % candidate):
 			return candidate
 	return ""
 
 
-## Reserve a fresh probe stash directory name that is neither a link, a
-## directory, nor a file at the root, so make_dir never collides with a crashed
-## run's leftover or a developer entry. Returns "" when none is free.
+## Reserve a fresh probe stash directory name that is free by the same rule
+## as file names, so make_dir never collides with a crashed run's leftover or
+## a developer entry. Returns "" when none is free.
 func _reserve_probe_dir(stem: String) -> String:
 	var root := DirAccess.open("user://")
 	if root == null:
@@ -1205,9 +1280,7 @@ func _reserve_probe_dir(stem: String) -> String:
 		var candidate := stem
 		if attempt > 0:
 			candidate = "%s-%d" % [stem, attempt + 1]
-		if not root.is_link(candidate) \
-				and not DirAccess.dir_exists_absolute("user://" + candidate) \
-				and not FileAccess.file_exists("user://" + candidate):
+		if _root_name_is_free(root, candidate):
 			return candidate
 	return ""
 
