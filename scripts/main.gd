@@ -305,12 +305,19 @@ func position_startup_panel() -> void:
 		_center_overlay(startup_panel, 280.0)
 
 func _on_startup_new_game() -> void:
+	# New Game force-persists a fresh colony over SAVE_PATH (bootstrap_state).
+	# Back the current save up first (issue #178), and never erase a live colony
+	# whose snapshot never landed: empty backup_save() also means "no prior
+	# save", so gate on has_live_save() taken before the copy (issue #594).
+	var had_live_save := GameState.has_live_save()
+	var backup_path: String = GameState.backup_save()
+	if had_live_save and backup_path.is_empty():
+		_push_startup_notice("New Game cancelled: the existing save could not be backed up, so nothing was changed. Free up space, then try again.")
+		return
 	var chosen_anchor := startup_selected_anchor
 	settings["dock_anchor"] = chosen_anchor
 	sync_dock_option(chosen_anchor)
 	save_settings()
-	# Backup current save before destructive reset (issue #178)
-	var backup_path: String = GameState.backup_save()
 	apply_dock_position()
 	build_world()
 	bootstrap_state()
@@ -1140,15 +1147,24 @@ func _on_dock_side_selected(index: int) -> void:
 		return
 	var previous_family := anchor_family
 	var previous_mode := menu_mode
-	settings["dock_anchor"] = dock_anchor_from_option(index)
-	save_settings()
-	apply_dock_position()
-	if previous_family != anchor_family:
-		# bootstrap_state() force-persists a fresh colony over SAVE_PATH;
-		# back up the previous colony first so a stray orientation nudge at
-		# the startup menu stays restorable, mirroring _on_startup_new_game
-		# (issue #178, issue #515).
+	var chosen_anchor := dock_anchor_from_option(index)
+	var crossing_family := previous_family != LayoutMath.anchor_family_from_dock_anchor(chosen_anchor)
+	if crossing_family:
+		# A cross-family change rebuilds the world and force-persists a fresh
+		# colony over SAVE_PATH, so back the previous colony up first so a stray
+		# nudge stays restorable (issue #178, issue #515), and refuse to erase a
+		# live colony whose snapshot never landed: empty backup_save() also means
+		# "no prior save", hence the has_live_save() gate (issue #594).
+		var had_live_save := GameState.has_live_save()
 		var backup_path: String = GameState.backup_save()
+		if had_live_save and backup_path.is_empty():
+			sync_dock_option(String(settings.get("dock_anchor", "bottom")))
+			_push_startup_notice("Dock change cancelled: the existing save could not be backed up, so nothing was changed. Free up space, then try again.")
+			set_menu_mode(previous_mode)
+			return
+		settings["dock_anchor"] = chosen_anchor
+		save_settings()
+		apply_dock_position()
 		build_world()
 		bootstrap_state()
 		push_event("Dock orientation changed. The colony replanned itself for the new strip.")
@@ -1159,6 +1175,10 @@ func _on_dock_side_selected(index: int) -> void:
 		if not backup_path.is_empty():
 			push_event("Backup saved before the change: %s" % backup_path.get_file())
 		render_all()
+	else:
+		settings["dock_anchor"] = chosen_anchor
+		save_settings()
+		apply_dock_position()
 	# Restore whatever popup mode was active before the dock change.
 	set_menu_mode(previous_mode)
 

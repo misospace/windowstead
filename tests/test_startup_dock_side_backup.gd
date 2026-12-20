@@ -57,6 +57,9 @@ func run_tests() -> void:
 	await _orientation_change_without_prior_save_bootstraps_anyway()
 	await _same_family_change_leaves_save_alone()
 	await _new_game_backs_up_and_surfaces_notice()
+	await _new_game_blocked_when_backup_fails()
+	await _orientation_change_blocked_when_backup_fails()
+	await _new_game_without_prior_save_bootstraps_anyway()
 	await _captured_user_data_restores_verbatim()
 	await _zero_byte_user_files_restore_verbatim()
 
@@ -199,6 +202,104 @@ func _new_game_backs_up_and_surfaces_notice() -> void:
 		"new-game backup restores the previous colony")
 	assert_true(_events_mention("Backup saved before reset"),
 		"new game surfaces the backup notice")
+
+
+## main.gd calls the GameState autoload, not this suite's own game_state node;
+## the two share user:// files but not hook overrides, so a failing-copy probe
+## must be installed on the autoload to reach the real reset paths (issue #594).
+func _autoload_game_state() -> Node:
+	return root.get_node("GameState")
+
+
+## Issue #594: when a live save exists but its snapshot fails, New Game must
+## not erase the colony. Forces the copy hook to fail so backup_save() returns
+## "" even though a save is on disk, then pins that the live save is untouched,
+## no backup or fresh colony appears, and the player is told why.
+func _new_game_blocked_when_backup_fails() -> void:
+	print("")
+	print("--- new game blocked when the existing save cannot be backed up (issue #594) ---")
+	_reset_session("bottom")
+	game_state.save_game(_previous_colony_save())
+	var save_before := _read_text(SAVE_PATH)
+	var autoload_state := _autoload_game_state()
+	var previous_hook: Callable = autoload_state._copy_write_hook
+	autoload_state._copy_write_hook = func(_tmp_path: String, _content: String) -> bool: return false
+
+	main.select_startup_anchor("bottom")
+	main._on_startup_new_game()
+	await process_frame
+	autoload_state._copy_write_hook = previous_hook
+
+	assert_eq(_read_text(SAVE_PATH), save_before,
+		"blocked new game leaves the live save byte-identical")
+	assert_eq(int(game_state.load_game().get("tick", -1)), PREVIOUS_TICK,
+		"blocked new game keeps the previous colony on disk")
+	assert_eq(game_state.list_backups().size(), 0,
+		"blocked new game creates no backup")
+	assert_false(main.game_active,
+		"blocked new game does not activate a colony")
+	assert_true(_events_mention("could not be backed up"),
+		"blocked new game surfaces the actionable failure notice")
+
+
+## The startup orientation change force-persists over SAVE_PATH just like New
+## Game, so a failed snapshot must block it too, and the dock nudge must be
+## reverted rather than left pointing at a family with no colony behind it.
+func _orientation_change_blocked_when_backup_fails() -> void:
+	print("")
+	print("--- startup orientation change blocked when backup fails (issue #594) ---")
+	_reset_session("bottom")
+	game_state.save_game(_previous_colony_save())
+	var save_before := _read_text(SAVE_PATH)
+	var autoload_state := _autoload_game_state()
+	var previous_hook: Callable = autoload_state._copy_write_hook
+	autoload_state._copy_write_hook = func(_tmp_path: String, _content: String) -> bool: return false
+
+	_select_dock_option(DOCK_OPTION_RIGHT)
+	await process_frame
+	autoload_state._copy_write_hook = previous_hook
+
+	assert_eq(_read_text(SAVE_PATH), save_before,
+		"blocked orientation change leaves the live save byte-identical")
+	assert_eq(int(game_state.load_game().get("tick", -1)), PREVIOUS_TICK,
+		"blocked orientation change keeps the previous colony on disk")
+	assert_eq(game_state.list_backups().size(), 0,
+		"blocked orientation change creates no backup")
+	assert_false(main.game_active,
+		"blocked orientation change does not bootstrap a colony")
+	assert_null(main.state.get("resources", null),
+		"blocked orientation change leaves no in-memory colony")
+	assert_eq(String(main.settings.get("dock_anchor", "")), "bottom",
+		"blocked orientation change does not persist the new dock anchor")
+	assert_eq(main.dock_side_option.selected, DOCK_OPTION_BOTTOM,
+		"blocked orientation change reverts the dropdown to the live colony's style")
+	assert_true(_events_mention("could not be backed up"),
+		"blocked orientation change surfaces the actionable failure notice")
+
+
+## First run through the New Game entry point (no save on disk): a failed copy
+## is irrelevant because there is nothing to back up, so the fresh colony must
+## still bootstrap exactly as before (issue #594 acceptance case 2).
+func _new_game_without_prior_save_bootstraps_anyway() -> void:
+	print("")
+	print("--- new game on a fresh install still bootstraps (issue #594) ---")
+	_reset_session("bottom")
+	if not assert_false(FileAccess.file_exists(SAVE_PATH),
+			"fixture: no save on disk"):
+		return
+
+	main.select_startup_anchor("bottom")
+	main._on_startup_new_game()
+	await process_frame
+
+	assert_true(FileAccess.file_exists(SAVE_PATH),
+		"first-run new game bootstraps a colony to disk")
+	assert_eq(game_state.list_backups().size(), 0,
+		"first-run new game creates no backup")
+	assert_true(main.game_active,
+		"first-run new game activates the colony")
+	assert_false(_events_mention("could not be backed up"),
+		"first-run new game shows no backup-failure notice")
 
 
 ## The suite's teardown promise (PR #518 review): a developer's own save and

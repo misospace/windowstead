@@ -967,6 +967,16 @@ static func _remove_if_exists(path: String) -> void:
 	if FileAccess.file_exists(path):
 		DirAccess.remove_absolute(ProjectSettings.globalize_path(path))
 
+## True when a save exists that a destructive reset would overwrite. backup_save()
+## returns "" both when there is nothing to back up and when the snapshot fails,
+## so callers that must not erase a live colony check this before the copy
+## (issue #594). Mirrors the existence gate inside backup_save()/
+## _backup_save_local_storage().
+func has_live_save() -> bool:
+	if use_local_storage:
+		return not _read_storage_payload(SAVE_KEY).is_empty()
+	return FileAccess.file_exists(SAVE_PATH)
+
 func backup_save() -> String:
 	"""Create a timestamped backup of the current save.
 	Returns the backup path (desktop) or localStorage key (web) on success,
