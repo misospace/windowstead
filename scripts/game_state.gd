@@ -1209,11 +1209,12 @@ func restore_backup(path: String = "") -> String:
 		# shape that produces a kept capture, since the promotion failure
 		# cleared it — so it survives in-app without the failed restore
 		# replacing or removing the previous undo snapshot (issue #595). An
-		# occupied undo slot wins instead: the kept capture is dropped, its
-		# overwritten staging bytes surviving in the Windows staging .old
-		# sibling until superseded. The move is additive — this restore's
-		# capture stays in the staging slot either way — so a failed move
-		# costs only the kept capture, never the newest colony.
+		# occupied undo slot wins instead and the kept capture is lost with
+		# no copy surviving anywhere: the successful staging write already
+		# replaced its bytes and _replace_file() removes the staged sibling
+		# it moved aside. The move is additive — this restore's capture
+		# stays in the staging slot either way — so a failed move costs only
+		# the kept capture, never the newest colony.
 		if staged and not kept_stage.is_empty() and _undo_slot_empty():
 			_write_undo_payload(kept_stage)
 		_restore_pending = false
