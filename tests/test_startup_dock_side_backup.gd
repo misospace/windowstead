@@ -15,39 +15,32 @@ extends "res://tests/test_case.gd"
 ## before the GameState autoload is registered in --script mode.
 ##
 ## Developer data safety (issue #521 review convention, issue #606): the
-## suite must never delete the developer's own user:// backups, the only
-## recovery path for a real save. Setup MOVES every pre-existing backup
-## into a subdirectory list_backups() cannot see and teardown moves them
-## back byte-exactly; the suite only ever deletes backup files it recorded
-## creating itself — ownership comes from the action's own event report and
-## the exact bytes that creation produced (the save backup_save() copies),
-## verified by a fresh read, never from a directory diff or whatever bytes a
-## read after a frame yield happens to find; the ledger retires a name with
-## its file and verifies its bytes before deleting or trusting — an incomplete
-## stash or quarantine return fails the run rather than passing over hidden
-## originals, its teardown restore skips backups entirely, setup captures
-## after stashing with the journal flagged stash-owned so crash replay never
-## touches backups, foreign backups are quarantined out of production
-## pruning's view while a backup-creating action runs (with their leftovers
-## returned at startup), probe fixtures reserve fresh names that no link,
-## directory, or file occupies instead of writing fixed ones — and no move
-## ever renames onto a destination a file, directory, or link occupies —
-## while the replay probe journals at a per-run temp path, cleanup touches
-## only suite-owned files, ownership is recorded and verified only from
-## successful byte reads of a real file (never a link), an existing directory
-## that cannot be opened fails recovery instead of passing as a no-op,
-## setup refuses a root holding backup-prefixed directories because no stash
-## can hide them from production pruning, startup replay recovers the player
-## files and keeps the backups that are on disk, and the nested round-trips
-## restore only the backups the suite owns, never overwriting an occupied
-## name — every link fixture takes a freshly reserved name so ln -s can never
-## drop a link inside a developer's directory, ownership also rides on a
-## claim stamp the suite puts on the file it created so a byte-identical
-## copy is never deleted or trusted past the quarantine — the claim rides
-## with the action, before any frame yield, and probe fixtures carry the
-## same stamp as action-created backups — and the probe's
-## scratch stash moves only the probe's own fixture so a developer's backup
-## never disappears into a directory startup recovery does not scan
+## suite never writes to the developer's live user data. It creates a
+## per-run user data directory exclusively under the OS data directory,
+## redirects user:// to it before touching anything, and refuses the run
+## when the redirect cannot be proven — so every destructive cleanup only
+## ever reaches files this run created, and even a metadata-preserving copy
+## of a suite backup can never stand in for the original in the developer's
+## directory (PR #607 review). The stash, quarantine, and claim machinery
+## below remains as defense in depth, kept honest by its probes: setup
+## MOVES every pre-existing backup into a subdirectory list_backups()
+## cannot see and teardown moves them back byte-exactly; the suite only
+## ever deletes backup files it recorded creating itself — ownership comes
+## from the action's own event report and the exact bytes that creation
+## produced, claimed before any frame yield and proven by a fresh byte read
+## plus the run's claim stamp, never from a directory diff or copyable
+## metadata alone; the ledger retires a name with its file and verifies it
+## before deleting or trusting; an incomplete stash or quarantine return
+## fails the run rather than passing over hidden originals; foreign backups
+## are quarantined out of production pruning's view while a backup-creating
+## action runs; probe fixtures reserve fresh names that no link, directory,
+## or file occupies; no move ever renames onto a destination a file,
+## directory, or link occupies — dangling included; an existing directory
+## that cannot be opened fails recovery; setup refuses a root holding
+## backup-prefixed directories because no stash can hide them from
+## production pruning; startup replay recovers the player files and keeps
+## the backups that are on disk; and the nested round-trips restore only
+## the backups the suite owns, never overwriting an occupied name
 ## (PR #607 review).
 
 const SAVE_PATH := "user://windowstead.save"
@@ -66,6 +59,11 @@ const STASH_DIR_NAME := "startup_dock_side_backup_suite_stash"
 ## a backup-creating action runs so production pruning cannot reach them.
 ## Also free of BACKUP_PREFIX, for the same reason as the stash.
 const ISOLATION_DIR_NAME := "backup_prune_isolation_suite_stash"
+## Namespace under the OS data directory holding each run's isolated user
+## data directory: the suite redirects user:// into it before touching
+## anything, so destructive cleanup never reaches the developer's live
+## directory (PR #607 review).
+const USER_DATA_ISOLATION_ROOT := "windowstead-suite-isolated"
 ## A scratch stash the return test drives without touching the real one. Its
 ## file name deliberately carries no BACKUP_PREFIX, so an interrupted run
 ## cannot strand a probe that a later capture would adopt as player data.
@@ -88,6 +86,12 @@ const DOCK_OPTION_BOTTOM := 2
 
 var game_state: Node
 var main: Node
+## The developer's live user data directory and this run's isolated one,
+## both absolute. The run refuses itself when user:// does not resolve to
+## the isolated directory, so it never falls back to the live one
+## (PR #607 review).
+var _live_user_data_dir := ""
+var _isolated_user_data_dir := ""
 
 
 ## Startup replay must keep the backups that are on disk for this suite: it
@@ -99,7 +103,23 @@ func _journal_replay_keeps_existing_backups() -> bool:
 	return true
 
 
+## Every exit path — refusal, failure, or success — frees the run's
+## isolated user data directory. It was created exclusively, so everything
+## inside it belongs to this run (PR #607 review).
+func _finalize() -> void:
+	_discard_isolated_user_data()
+
+
 func run_tests() -> void:
+	# The run's every write, move, and delete happens inside its isolated
+	# user data directory; the developer's live directory is never opened for
+	# writing, and a run that cannot prove the redirect refuses itself rather
+	# than fall back to it (PR #607 review).
+	if not _enter_isolated_user_data():
+		print("SETUP FAILED: the isolated user data directory is unavailable; refusing to run")
+		quit(1)
+		return
+
 	# The suite deletes only the backups it can identify as its own, and it
 	# identifies them by a stamp it puts on the file it created: content
 	# alone cannot tell the original from a byte-identical copy. A user
@@ -2070,7 +2090,10 @@ func _note_created_backup_with_expected(name_or_path: String, expected_bytes: Va
 ## the suite's own, so only it may be deleted or trusted past the
 ## quarantine. Content alone cannot tell a byte-identical copy from the
 ## original, and a link resolves to its target, so neither may let the suite
-## claim a developer's file (PR #607 review).
+## claim a developer's file (PR #607 review). The stamp is still copyable
+## metadata; what makes the check safe is that the run writes only inside
+## its isolated user data directory, so a passing claim can never reach a
+## developer's file (PR #607 review).
 func _still_owns_backup(backup_name: String) -> bool:
 	var entry: Variant = _suite_created_backups.get(backup_name)
 	if typeof(entry) != TYPE_DICTIONARY:
@@ -2599,5 +2622,85 @@ func _read_file_bytes(path: String) -> Variant:
 	if bytes.size() != length:
 		return null
 	return bytes
+
+
+## Create this run's isolated user data directory and point user:// at it,
+## so every write, move, and delete below happens inside a directory the run
+## created exclusively: a fresh random leaf under the suite's namespace in
+## the OS data directory, with a non-recursive make_dir that fails on a taken
+## name, so nothing pre-existing can be inside it. user:// resolution re-reads
+## the custom-directory settings on every access, and the run verifies the
+## redirect took effect rather than assuming it. Returns false when the
+## directory cannot be created or the redirect cannot be proven; the caller
+## must then refuse the run rather than touch the developer's live directory
+## (PR #607 review).
+func _enter_isolated_user_data() -> bool:
+	_live_user_data_dir = OS.get_user_data_dir()
+	var data_dir := OS.get_data_dir()
+	if not data_dir.is_absolute_path():
+		print("ISOLATION FAILED: the OS data directory is not absolute: %s" % data_dir)
+		return false
+	var namespace_dir := data_dir.path_join(USER_DATA_ISOLATION_ROOT)
+	if DirAccess.make_dir_recursive_absolute(namespace_dir) != OK:
+		print("ISOLATION FAILED: cannot create %s" % namespace_dir)
+		return false
+	var rng := RandomNumberGenerator.new()
+	rng.randomize()
+	for attempt in range(64):
+		var candidate := namespace_dir.path_join("dock-side-%d-%08x-%d" % [
+				OS.get_process_id(), rng.randi(), attempt])
+		var err := DirAccess.make_dir_absolute(candidate)
+		if err == OK:
+			_isolated_user_data_dir = candidate.replace("\\", "/")
+			break
+		if err != ERR_ALREADY_EXISTS:
+			print("ISOLATION FAILED: cannot create %s (%s)" % [candidate, error_string(err)])
+			return false
+	if _isolated_user_data_dir.is_empty():
+		print("ISOLATION FAILED: no free isolated directory name")
+		return false
+	ProjectSettings.set_setting("application/config/use_custom_user_dir", true)
+	ProjectSettings.set_setting("application/config/custom_user_dir_name",
+			"%s/%s" % [USER_DATA_ISOLATION_ROOT, _isolated_user_data_dir.get_file()])
+	if OS.get_user_data_dir() != _isolated_user_data_dir:
+		print("ISOLATION FAILED: user:// resolves to %s, not the isolated directory %s (live was %s)" % [
+				OS.get_user_data_dir(), _isolated_user_data_dir, _live_user_data_dir])
+		return false
+	print("note: user:// now resolves to the isolated directory %s" % _isolated_user_data_dir)
+	return true
+
+
+## Free this run's isolated user data directory. It was created exclusively,
+## so every entry inside it belongs to this run: links are unlinked rather
+## than followed, and a directory that cannot be freed is reported, never
+## forced (PR #607 review).
+func _discard_isolated_user_data() -> void:
+	if _isolated_user_data_dir.is_empty():
+		return
+	_remove_dir_tree(_isolated_user_data_dir)
+	if DirAccess.dir_exists_absolute(_isolated_user_data_dir):
+		print("ISOLATION NOTE: could not free %s; it holds only this run's files" % _isolated_user_data_dir)
+	_isolated_user_data_dir = ""
+	# Free the namespace directory too when this run was its only tenant; a
+	# concurrent run's leaf makes the removal fail, which is fine to ignore.
+	DirAccess.remove_absolute(OS.get_data_dir().path_join(USER_DATA_ISOLATION_ROOT))
+
+
+func _remove_dir_tree(path: String) -> void:
+	var dir := DirAccess.open(path)
+	if dir == null:
+		return
+	dir.list_dir_begin()
+	var entry := dir.get_next()
+	while entry != "":
+		if dir.is_link(entry):
+			dir.remove(entry)
+		elif dir.current_is_dir():
+			_remove_dir_tree("%s/%s" % [path, entry])
+		else:
+			dir.remove(entry)
+		entry = dir.get_next()
+	dir.list_dir_end()
+	DirAccess.remove_absolute(path)
 
 

@@ -238,15 +238,15 @@ func _restore_never_writes_through_a_link() -> void:
 	if OS.get_name() == "Windows":
 		print("--- link case skipped: this platform cannot create the fixture ---")
 		return
-	# A fresh directory per run holds the link target, so the target is a
-	# path nothing else can occupy and the probe never deletes a file it did
-	# not create (PR #607 review).
-	var fixture_dir := OS.get_temp_dir().path_join(
-			"windowstead-pin522-link-%d-%d" % [OS.get_process_id(), int(Time.get_unix_time_from_system())])
-	var target_path := fixture_dir.path_join("absent-target.save")
-	if not assert_true(DirAccess.make_dir_recursive_absolute(fixture_dir) == OK,
+	# The fixture directory is created exclusively: a fresh random leaf and a
+	# non-recursive make_dir, which fails on a taken name, so the directory
+	# provably belongs to this run, its child is a path nothing else can
+	# occupy, and cleanup frees only what the run created (PR #607 review).
+	var fixture_dir := _make_exclusive_temp_dir("windowstead-pin522-link")
+	if not assert_true(not fixture_dir.is_empty(),
 			"fixture: fresh link fixture directory created"):
 		return
+	var target_path := fixture_dir.path_join("absent-target.save")
 	# The fixture name is fresh for this run and checked unoccupied before the
 	# write: a fixed name could already hold a developer symlink, and writing
 	# through it would land the fixture bytes in its target (PR #607 review).
@@ -256,7 +256,7 @@ func _restore_never_writes_through_a_link() -> void:
 			or DirAccess.dir_exists_absolute(ProjectSettings.globalize_path(link_backup)) \
 			or _is_link(link_backup):
 		print("--- link case skipped: the fresh fixture path is unexpectedly occupied ---")
-		_remove_dir_recursive(fixture_dir)
+		_remove_fixture_dir(fixture_dir)
 		return
 	_write_user_text(link_backup, "BACKUP-LINK")
 	var captured := capture_user_data()
@@ -264,7 +264,7 @@ func _restore_never_writes_through_a_link() -> void:
 	if not assert_true(_create_link(link_backup, target_path),
 			"fixture: dangling symlink created at a captured backup path"):
 		_remove_link(link_backup)
-		_remove_dir_recursive(fixture_dir)
+		_remove_fixture_dir(fixture_dir)
 		return
 	# The journal an interrupted run left behind: it holds the captured
 	# backup, and the run left a dangling link at that name.
@@ -293,7 +293,7 @@ func _restore_never_writes_through_a_link() -> void:
 			"the shared occupancy check rejects a link")
 	_remove_link(link_backup)
 	_remove_user_path(probe_journal)
-	_remove_dir_recursive(fixture_dir)
+	_remove_fixture_dir(fixture_dir)
 
 
 ## A directory at a captured path is not a file: a restore must leave it
@@ -331,7 +331,11 @@ func _restore_never_writes_into_a_directory() -> void:
 			"the directory survives the restore")
 	assert_true(_restore_path_is_link_or_dir(occupied_path),
 			"the shared occupancy check rejects a directory")
-	_remove_dir_recursive(fixture_dir)
+	# Free only the entry the probe created, then the directory itself; a
+	# fixture directory that is not empty is left in place (PR #607 review).
+	if inside != null:
+		inside.remove("occupied")
+	_remove_fixture_dir(fixture_dir)
 
 
 ## A stash-owned journal holds no backup inventory: the replay leaves every
@@ -529,19 +533,34 @@ func _first_entry(path: String) -> String:
 	return first
 
 
-## Remove a directory and everything in it, so a fixture never outlives the
-## suite (PR #607 review).
-func _remove_dir_recursive(path: String) -> void:
-	var dir := DirAccess.open(path)
+## Create a directory exclusively under the OS temp dir: a fresh random leaf
+## and a non-recursive make_dir, which fails on a taken name, so the returned
+## directory provably belongs to this run (PR #607 review). "" when no free
+## name was found or the parent cannot take the directory.
+func _make_exclusive_temp_dir(stem: String) -> String:
+	var rng := RandomNumberGenerator.new()
+	rng.randomize()
+	for attempt in range(64):
+		var candidate := OS.get_temp_dir().path_join("%s-%d-%08x" % [
+				stem, OS.get_process_id(), rng.randi()])
+		var err := DirAccess.make_dir_absolute(candidate)
+		if err == OK:
+			return candidate
+		if err != ERR_ALREADY_EXISTS:
+			print("fixture note: cannot create %s (%s)" % [candidate, error_string(err)])
+			return ""
+	return ""
+
+
+## Free an exclusively created fixture directory. The probes create no
+## entries inside it, so a plain remove frees it; a directory that is not
+## empty holds entries the run did not create and stays in place rather
+## than being emptied underneath them (PR #607 review).
+func _remove_fixture_dir(path: String) -> void:
+	if path.is_empty():
+		return
+	var dir := DirAccess.open(path.get_base_dir())
 	if dir == null:
 		return
-	dir.list_dir_begin()
-	var entry := dir.get_next()
-	while entry != "":
-		if dir.current_is_dir():
-			_remove_dir_recursive("%s/%s" % [path, entry])
-		else:
-			dir.remove(entry)
-		entry = dir.get_next()
-	dir.list_dir_end()
-	DirAccess.remove_absolute(ProjectSettings.globalize_path(path))
+	if dir.remove(path.get_file()) != OK:
+		print("fixture note: %s is not empty or cannot be freed; leaving it in place" % path)
