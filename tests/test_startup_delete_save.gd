@@ -18,11 +18,21 @@ extends "res://tests/test_case.gd"
 ## once the #594 gate has blocked a reset (issue #601), and a confirmed
 ## delete also discards the in-memory colony so the quit flush cannot write
 ## the deleted save back (PR #604 review).
+##
+## Developer data safety (issue #521 review convention): the suite must
+## never delete the developer's own user:// backups, the only recovery
+## path for a real save. Setup MOVES every pre-existing backup into a
+## subdirectory list_backups() cannot see and teardown moves them back;
+## the suite only ever deletes backup files it created itself (PR #604
+## review).
 
 const SAVE_PATH := "user://windowstead.save"
 const SETTINGS_PATH := "user://windowstead.settings"
 ## Mirrors GameState.BACKUP_PREFIX (scripts/game_state.gd).
 const BACKUP_PREFIX := "windowstead-backup-"
+## Must NOT start with BACKUP_PREFIX, or list_backups() would still see it.
+const STASH_DIR_NAME := "startup_delete_save_suite_stash"
+const STASH_DIR := "user://" + STASH_DIR_NAME
 ## A tick value no bootstrapped colony can produce.
 const PREVIOUS_TICK := 99
 
@@ -34,6 +44,18 @@ func run_tests() -> void:
 	# Snapshot the player data this suite tramples FIRST, before any node is
 	# created that could write (issue #522 harness rule).
 	var previous_user_data := capture_user_data()
+
+	# Hide (never delete) the developer's backups before anything in this
+	# suite writes or removes one, including anything main.tscn does on
+	# ready (issue #521 review convention). A run that died mid-suite
+	# leaves them in the stash; setup returns them before stashing again.
+	# If stashing is impossible the suite refuses to run rather than risk
+	# deleting them — the crash-recovery journal from the capture above
+	# keeps the data safe until the next run.
+	if not _stash_preexisting_backups():
+		print("SETUP FAILED: developer backups could not be stashed; refusing to run")
+		quit(1)
+		return
 
 	game_state = load("res://scripts/game_state.gd").new()
 	root.add_child(game_state)
@@ -54,9 +76,14 @@ func run_tests() -> void:
 	await _confirmed_delete_discards_the_loaded_colony()
 	await _startup_menu_dismisses_delete_confirm()
 
+	_delete_suite_backups()
 	main.queue_free()
 	game_state.queue_free()
 	restore_user_data(previous_user_data)
+	# After the restore on purpose: a stash leftover from an interrupted run
+	# was not in this run's capture, and the restore deletes root backups it
+	# did not capture — returning first would let it delete the leftover.
+	_return_stashed_backups()
 
 
 ## Flow 1: the startup menu carries Delete Save, but it never appears beside
@@ -269,7 +296,8 @@ func _startup_menu_dismisses_delete_confirm() -> void:
 
 
 ## Put the session in a known startup state: bottom anchor, no colony in
-## memory, no save or backups on disk.
+## memory, no save or suite backups on disk (the developer's own backups
+## stay hidden in the stash directory).
 func _reset_session(anchor: String) -> void:
 	main.settings["dock_anchor"] = anchor
 	main.sync_dock_option(anchor)
@@ -278,7 +306,7 @@ func _reset_session(anchor: String) -> void:
 	main.game_active = false
 	main._delete_save_revealed = false
 	game_state.clear_game()
-	_clear_backups()
+	_delete_suite_backups()
 	main.refresh_save_action_buttons()
 
 
@@ -288,9 +316,71 @@ func _autoload_game_state() -> Node:
 	return root.get_node("GameState")
 
 
-func _clear_backups() -> void:
-	for backup_path in game_state.list_backups():
-		DirAccess.remove_absolute(ProjectSettings.globalize_path(String(backup_path)))
+## Delete only the backup files the suite itself wrote. The developer's
+## pre-existing backups are hidden in the stash directory for the whole run
+## and are never listed here (issue #521 review convention, PR #604 review).
+func _delete_suite_backups() -> void:
+	var dir := DirAccess.open("user://")
+	if dir == null:
+		return
+	for backup_name in _backup_file_names(dir):
+		dir.remove(backup_name)
+
+
+func _backup_file_names(dir: DirAccess) -> Array[String]:
+	var names: Array[String] = []
+	dir.list_dir_begin()
+	var entry := dir.get_next()
+	while entry != "":
+		if entry.begins_with(BACKUP_PREFIX) and not dir.current_is_dir():
+			names.append(entry)
+		entry = dir.get_next()
+	dir.list_dir_end()
+	return names
+
+
+## Move every pre-existing backup into a subdirectory list_backups() cannot
+## see, instead of deleting it. Also returns the stash left behind by a
+## previously interrupted run before stashing again. Returns false when a
+## backup could not be stashed: a backup left at the user:// root would be
+## deleted by the suite's own cleanup, so the caller must refuse to run.
+func _stash_preexisting_backups() -> bool:
+	var dir := DirAccess.open("user://")
+	if dir == null:
+		return false
+	_return_stashed_backups()
+	var mk := dir.make_dir(STASH_DIR_NAME)
+	if mk != OK and mk != ERR_ALREADY_EXISTS:
+		print("STASH FAILED: cannot create %s (%s)" % [STASH_DIR_NAME, error_string(mk)])
+		return false
+	for backup_name in _backup_file_names(dir):
+		var err := dir.rename(backup_name, "%s/%s" % [STASH_DIR_NAME, backup_name])
+		if err != OK:
+			print("STASH FAILED: cannot move %s (%s)" % [backup_name, error_string(err)])
+			return false
+	return true
+
+
+func _return_stashed_backups() -> void:
+	var stash := DirAccess.open(STASH_DIR)
+	if stash == null:
+		return
+	var names: Array[String] = []
+	stash.list_dir_begin()
+	var entry := stash.get_next()
+	while entry != "":
+		if not stash.current_is_dir():
+			names.append(entry)
+		entry = stash.get_next()
+	stash.list_dir_end()
+	for name in names:
+		if stash.rename(name, "../" + name) != OK:
+			# Safe-by-design leftover: the file stays in the stash where a
+			# later run's setup retries the return.
+			print("STASH NOTE: could not return %s yet; keeping it in the stash" % name)
+	var dir := DirAccess.open("user://")
+	if dir != null:
+		dir.remove(STASH_DIR_NAME)
 
 
 func _previous_colony_save() -> Dictionary:
