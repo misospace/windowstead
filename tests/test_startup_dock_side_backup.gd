@@ -857,6 +857,10 @@ func _unreadable_backups_cannot_be_claimed() -> void:
 		assert_true(_restore_isolated_backups(),
 				"the quarantine return brought the unreadable file back")
 	FileAccess.set_unix_permissions(probe_path, PERM_READ_WRITE)
+	# If the restore above failed, the unreadable copy is still in the
+	# isolation directory: it must not leave the suite mode-000.
+	FileAccess.set_unix_permissions(
+			"user://%s/%s" % [ISOLATION_DIR_NAME, probe_name], PERM_READ_WRITE)
 	_delete_probe_backup_if_mine(probe_name, probe_text)
 
 
@@ -871,6 +875,12 @@ func _unopenable_suite_directories_fail_recovery() -> void:
 	if not assert_true(dir != null, "fixture: user:// directory openable"):
 		return
 	_clear_probe_fixtures()
+	# The no-op claim is only honest on a genuinely absent path: a leftover
+	# directory (foreign entries keep it through cleanup) would be relocated
+	# instead, so refuse the probe rather than assert through it.
+	if not assert_true(DirAccess.open("user://" + PROBE_STASH_DIR_NAME) == null,
+			"fixture: probe stash path is absent before the no-op check"):
+		return
 	assert_true(_return_stashed_backups(PROBE_STASH_DIR_NAME),
 			"a missing probe stash is a completed no-op")
 	if not assert_true(dir.make_dir(PROBE_STASH_DIR_NAME) == OK,
