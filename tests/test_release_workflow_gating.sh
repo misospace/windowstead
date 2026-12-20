@@ -97,8 +97,10 @@ steps_with() {
 
 # Print the non-comment lines of YAML/shell text read from stdin (comments
 # cannot satisfy a check on their own, and must not be able to break one).
+# A "#" opens a comment only at line start or after whitespace, so trailing
+# comments are stripped too.
 strip_comments() {
-  grep -v -E '^[[:space:]]*#' || true
+  sed -E 's/(^|[[:space:]])#.*$/\1/'
 }
 
 # Print the non-comment lines of a step block.
@@ -181,9 +183,19 @@ minted_token_secrets() {
 PUBLISH_BLOCK="$(extract_job publish)"
 [ -n "$PUBLISH_BLOCK" ] || fail "release.yml has no publish job"
 
+# Regression: a commented mention of the upload command — whole-line or
+# trailing — must not reach check 1's counts, and real code must survive.
+if printf 'run: ./build.sh # gh release upload\n# gh release upload\n' | strip_comments | grep -qF 'gh release upload'; then
+  fail "strip_comments still counts a commented mention of 'gh release upload'"
+fi
+if ! printf 'gh release upload "$TAG" "$asset"\n' | strip_comments | grep -qF 'gh release upload'; then
+  fail "strip_comments removed a real 'gh release upload' code line"
+fi
+
 # 1. Every "gh release upload" in the whole file is inside publish: only the
-#    publish job may upload to the release. Both counts skip comment lines, so
-#    prose about the command can neither satisfy the check nor break it.
+#    publish job may upload to the release. Both counts skip comments —
+#    whole-line or trailing — so prose about the command can neither satisfy
+#    the check nor break it.
 UPLOAD_COUNT="$(strip_comments < "$RELEASE_YML" | grep -o -F 'gh release upload' | wc -l || true)"
 [ "$UPLOAD_COUNT" -ge 1 ] \
   || fail "release.yml has no 'gh release upload' — the publish job cannot publish"
