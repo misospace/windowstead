@@ -37,13 +37,11 @@
 #    PR (PR #459 failed its review check with "Native approval failed." for
 #    exactly this reason).
 # 10. Behavioral publish simulation (#596 + #603): the upload and verification
-#     steps' extracted run scripts are executed against a stubbed gh backed by
-#     a mock asset state of "name + digest" lines, asserting that a failed
-#     rerun onto a complete release leaves that set intact, a failed first
-#     publication leaves no partial set, a normal publication attaches all
-#     four archives matching their staged digests, and a mixed-build release
-#     (an asset keeping another build's bytes) fails verification unless the
-#     release was already complete before the run.
+#     steps' extracted run scripts are executed against a stubbed gh backed by a
+#     mock asset state of "name + digest + backing file" lines, so attached
+#     archives carry content digests, serve downloadable bytes, and a
+#     mixed-build release is reachable. An asset the listing exposes no digest
+#     for must be verified by hashing the downloaded archive.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -312,6 +310,9 @@ fi
 if ! printf '%s\n' "$VERIFY_CODE" | grep -q -F 'sha256sum'; then
   fail "the verification step does not hash this run's staged archives"
 fi
+if ! printf '%s\n' "$VERIFY_CODE" | grep -q -F 'gh release download'; then
+  fail "the verification step has no download fallback for assets the listing exposes no digest for"
+fi
 for platform in "${PLATFORMS[@]}"; do
   if ! printf '%s\n' "$VERIFY_CODE" | grep -q -F "build/assets/$platform/windowstead-$platform.zip"; then
     fail "the verification step does not compare the release against build/assets/$platform/windowstead-$platform.zip"
@@ -477,7 +478,8 @@ done
 cat > "$SIM/gh" <<'STUB'
 #!/usr/bin/env bash
 # Fake GitHub CLI: attached assets live one per line in $FAKE_GH_STATE as
-# "name<TAB>digest", every call is journaled to $FAKE_GH_LOG, and the
+# "name<TAB>digest<TAB>backing-file" (the backing file holds the bytes a
+# download would serve), every call is journaled to $FAKE_GH_LOG, and the
 # FAKE_GH_* knobs inject failures.
 set -u
 printf '%s\n' "$*" >> "$FAKE_GH_LOG"
@@ -533,8 +535,26 @@ case "$action" in
     fi
     digest="sha256:$(sha256sum "$file" | cut -d' ' -f1)"
     { [ -f "$FAKE_GH_STATE" ] && awk -F '\t' -v n="$name" '$1 != n' "$FAKE_GH_STATE"
-      printf '%s\t%s\n' "$name" "$digest"; } > "$FAKE_GH_STATE.tmp"
+      printf '%s\t%s\t%s\n' "$name" "$digest" "$file"; } > "$FAKE_GH_STATE.tmp"
     mv "$FAKE_GH_STATE.tmp" "$FAKE_GH_STATE"
+    ;;
+  download)
+    # Remaining args: TAG --repo REPO --pattern NAME --dir DIR --clobber
+    pattern="" dir=""
+    while [ "$#" -gt 0 ]; do
+      case "$1" in
+        --pattern) pattern="${2:-}"; shift 2 ;;
+        --dir) dir="${2:-}"; shift 2 ;;
+        *) shift ;;
+      esac
+    done
+    backing="$(awk -F '\t' -v n="$pattern" '$1 == n { print $3; exit }' \
+      "${FAKE_GH_STATE:-/dev/null}" 2>/dev/null || true)"
+    if [ -z "$backing" ] || [ ! -s "$backing" ]; then
+      echo "stub gh: no asset found matching $pattern" >&2
+      exit 1
+    fi
+    cp "$backing" "$dir/$pattern"
     ;;
   delete-asset)
     # Remaining args: TAG NAME --yes --repo REPO
@@ -564,21 +584,29 @@ ALL_ASSETS=(
 # Stands for an archive an earlier build attached and this run did not
 # replace: its bytes differ from every staged stub archive.
 OLD_DIGEST="sha256:1111111111111111111111111111111111111111111111111111111111111111"
+for name in "${ALL_ASSETS[@]}"; do
+  printf 'stale archive from an earlier build: %s\n' "$name" > "$SIM/old-$name"
+done
 
 # Seed the mock release state. Each argument is "NAME" (attached with
-# OLD_DIGEST) or "NAME=DIGEST" (an empty DIGEST models an asset the API
-# reports no digest for).
+# OLD_DIGEST and served from an earlier-build backing file), "NAME=DIGEST"
+# (an empty DIGEST models an asset the listing reports no digest for), or
+# "NAME=DIGEST=FILE" to serve specific bytes on download.
 seed_state() {
   : > "$SIM/state"
-  local entry name digest
+  local entry name rest digest backing
   for entry in "$@"; do
     name="${entry%%=*}"
+    rest="${entry#*=}"
     if [ "$name" = "$entry" ]; then
       digest="$OLD_DIGEST"
+      backing="$SIM/old-$name"
     else
-      digest="${entry#*=}"
+      digest="${rest%%=*}"
+      backing="${rest#*=}"
+      if [ "$digest" = "$rest" ]; then backing="$SIM/old-$name"; fi
     fi
-    printf '%s\t%s\n' "$name" "$digest" >> "$SIM/state"
+    printf '%s\t%s\t%s\n' "$name" "$digest" "$backing" >> "$SIM/state"
   done
 }
 
@@ -746,14 +774,34 @@ grep -qF "does not serve this run's staged builds" "$SIM/stdout" \
   || fail "a mixed-build release the run could have produced did not abort the publish"
 echo "OK: an attached archive from another build fails verification"
 
-# An asset whose listing carries no digest cannot be verified: when this run
-# could have produced the state, that is a hard failure, not a pass.
+# An asset whose listing carries no digest is verified by hashing the
+# downloaded archive: when the download serves another build's bytes and this
+# run could have produced the state, that is a hard failure, not a pass.
 seed_state "windowstead-web.zip="
 export FAKE_GH_UPLOAD_FAIL="" FAKE_GH_DETACH_ON_FAIL=0 FAKE_GH_VIEW_FAIL=0 FAKE_GH_STALE_SUCCESS="windowstead-web.zip"
-run_publish_case "asset without a content digest" nonzero
-grep -qF 'windowstead-web.zip carries no content digest' "$SIM/stdout" \
-  || fail "an asset without a content digest did not fail verification"
-echo "OK: an asset without a content digest fails verification explicitly"
+run_publish_case "asset without a digest serving earlier bytes" nonzero
+grep -qF 'windowstead-web.zip serves different bytes than this run staged' "$SIM/stdout" \
+  || fail "an asset without a digest was not verified against its downloaded bytes"
+echo "OK: a digest-free asset serving another build's bytes fails verification"
+
+# The digest-listing schema gap the fallback exists for: the listing exposes
+# no digest anywhere, yet the attached bytes are this run's — verification
+# hashes the download and passes instead of aborting a healthy publish.
+seed_state "windowstead-web.zip==$SIM/build/assets/web/windowstead-web.zip"
+export FAKE_GH_UPLOAD_FAIL="" FAKE_GH_DETACH_ON_FAIL=0 FAKE_GH_VIEW_FAIL=0 FAKE_GH_STALE_SUCCESS="windowstead-web.zip"
+run_publish_case "asset without a digest but matching bytes" zero
+grep -qF 'verified by content digest' "$SIM/stdout" \
+  || fail "a digest-free listing with matching bytes did not report verification"
+echo "OK: a digest-free asset is verified by hashing the downloaded archive"
+
+# An asset with no digest that cannot even be downloaded is unverifiable and
+# must fail the publish loudly, not pass.
+seed_state "windowstead-web.zip==$SIM/no-such-archive"
+export FAKE_GH_UPLOAD_FAIL="" FAKE_GH_DETACH_ON_FAIL=0 FAKE_GH_VIEW_FAIL=0 FAKE_GH_STALE_SUCCESS="windowstead-web.zip"
+run_publish_case "asset without a digest and not downloadable" nonzero
+grep -qF 'windowstead-web.zip exposes no content digest and could not be downloaded' "$SIM/stdout" \
+  || fail "an undownloadable digest-free asset did not fail verification"
+echo "OK: an undownloadable digest-free asset fails verification explicitly"
 
 # When the pre-upload snapshot cannot be listed, the step must refuse to
 # upload at all instead of sweeping blind over a possibly-live release.

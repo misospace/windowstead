@@ -621,6 +621,19 @@ jobs:
             "build/assets/web/windowstead-web.zip"
           )
           RELEASE_NAMES="$(printf '%s\n' "$RELEASE_ROWS" | cut -f1)"
+          # Compatibility: the listing's digest exists only if the runner's
+          # preinstalled gh exposes it; hash the downloaded asset when it
+          # does not, so a schema gap cannot fail every publish.
+          download_release_digest() {
+            local name="$1" dir digest=""
+            dir="$(mktemp -d)"
+            if gh release download "${{ env.RELEASE_TAG }}" --repo "$GITHUB_REPOSITORY" \
+              --pattern "$name" --dir "$dir" --clobber >/dev/null 2>&1 && [ -s "$dir/$name" ]; then
+              digest="$(sha256sum "$dir/$name" | cut -d' ' -f1)"
+            fi
+            rm -rf "$dir"
+            printf '%s' "$digest"
+          }
           # An asset can be attached yet serve another build's bytes: a
           # --clobber rerun that failed part-way left this run's archives next
           # to an earlier build's untouched ones, and names alone cannot see
@@ -637,12 +650,17 @@ jobs:
             release_digest="${release_digest#sha256:}"
             if [ ! -s "$staged" ]; then
               MISMATCHES+=("$expected cannot be verified against this run's build: staged archive $staged is missing or empty")
-            elif [ -z "$release_digest" ]; then
-              MISMATCHES+=("$expected carries no content digest on the release — its bytes cannot be verified against $staged")
             else
-              staged_digest="$(sha256sum "$staged" | cut -d' ' -f1)"
-              if [ "$release_digest" != "$staged_digest" ]; then
-                MISMATCHES+=("$expected serves different bytes than this run staged (release sha256:$release_digest, staged sha256:$staged_digest) — the release mixes archives from two builds")
+              if [ -z "$release_digest" ]; then
+                release_digest="$(download_release_digest "$expected")"
+              fi
+              if [ -z "$release_digest" ]; then
+                MISMATCHES+=("$expected exposes no content digest and could not be downloaded — its bytes cannot be verified against $staged")
+              else
+                staged_digest="$(sha256sum "$staged" | cut -d' ' -f1)"
+                if [ "$release_digest" != "$staged_digest" ]; then
+                  MISMATCHES+=("$expected serves different bytes than this run staged (release sha256:$release_digest, staged sha256:$staged_digest) — the release mixes archives from two builds")
+                fi
               fi
             fi
           done
