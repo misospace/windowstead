@@ -239,9 +239,10 @@ static func local_storage_key_for_path(path: String) -> String:
 	return PATH_SAVE_PREFIX + path
 
 ## Reads one localStorage payload through the swappable reader hook. The
-## production reader always parses to a Dictionary, but tests inject stubs,
-## so a non-Dictionary read degrades to {} — the "no payload" reading every
-## caller applies (#557) — instead of raising on a typed assignment.
+## production reader returns a Dictionary for a valid payload and the raw
+## String for one that cannot be parsed; stubs vary. Either way a non-
+## Dictionary read degrades to {} — the "no payload" reading every caller
+## applies (#557) — instead of raising on a typed assignment.
 func _read_storage_payload(key: String) -> Dictionary:
 	var payload: Variant = _local_storage_reader.call(key)
 	return payload if payload is Dictionary else {}
@@ -257,14 +258,19 @@ func _local_storage_write(key: String, payload: String) -> bool:
 static func local_storage_write_succeeded(result: Variant) -> bool:
 	return typeof(result) == TYPE_STRING and result == WRITE_EVAL_SUCCESS_SENTINEL
 
-func _local_storage_read(key: String) -> Dictionary:
+## A payload that cannot be parsed to a Dictionary comes back as its raw
+## String — the "exists but unreadable" reading has_live_save() needs — while
+## an absent slot stays {} so every _read_storage_payload() caller degrades it
+## to the same "no payload" reading as before (#557, PR #599 review).
+func _local_storage_read(key: String) -> Variant:
 	var raw = JavaScriptBridge.eval(build_local_storage_read_eval(key), true)
 	if raw == null or String(raw).is_empty() or String(raw) == "null":
 		return {}
-	var parsed = JSON.parse_string(String(raw))
+	var text := String(raw)
+	var parsed = JSON.parse_string(text)
 	if typeof(parsed) == TYPE_STRING:
 		parsed = JSON.parse_string(parsed)
-	return parsed if parsed is Dictionary else {}
+	return parsed if parsed is Dictionary else text
 
 func _local_storage_remove(key: String) -> void:
 	JavaScriptBridge.eval(build_local_storage_remove_eval(key), true)
@@ -1001,15 +1007,32 @@ static func _remove_if_exists(path: String) -> void:
 	if FileAccess.file_exists(path):
 		DirAccess.remove_absolute(ProjectSettings.globalize_path(path))
 
-## True when a save exists that a destructive reset would overwrite. backup_save()
-## returns "" both when there is nothing to back up and when the snapshot fails,
-## so callers that must not erase a live colony check this before the copy; the
-## backup paths gate on this same predicate so gate and backup cannot
-## desynchronize (issue #594).
+## True when a save exists that a destructive reset would overwrite: the save
+## file on desktop, a present payload on web. A web payload that exists but
+## cannot be parsed counts as live too — the reset gate then blocks instead of
+## overwriting data that may still be recoverable (PR #599 review). backup_save()
+## returns "" both when there is nothing to back up and when the snapshot
+## fails, so callers that must not erase a live colony check this before the
+## copy; the backup paths gate on this same predicate (issue #594), and
+## main.gd's restore-failure recovery gates on it too (issue #595 review).
 func has_live_save() -> bool:
 	if use_local_storage:
-		return not _read_storage_payload(SAVE_KEY).is_empty()
+		return not _web_save_payload_absent(_local_storage_reader.call(SAVE_KEY))
 	return FileAccess.file_exists(SAVE_PATH)
+
+## Web presence test for has_live_save(): the reader's {} / null / "" / "null"
+## readings mean absent; a raw String is a payload that exists but cannot be
+## parsed and still blocks a reset (PR #599 review). Any other non-null
+## reading is a present payload too.
+static func _web_save_payload_absent(payload: Variant) -> bool:
+	if payload == null:
+		return true
+	if payload is Dictionary:
+		return payload.is_empty()
+	if payload is String:
+		var raw := String(payload)
+		return raw.is_empty() or raw == "null"
+	return false
 
 func backup_save() -> String:
 	"""Create a timestamped backup of the current save.
@@ -1038,6 +1061,10 @@ func _backup_save_local_storage() -> String:
 	if not has_live_save():
 		return ""
 	var current := _read_storage_payload(SAVE_KEY)
+	if current.is_empty():
+		# Present-but-unparseable payload: nothing valid to snapshot, so the
+		# gate blocks instead of resetting over recoverable data (#594).
+		return ""
 	var backups := _load_web_backups()
 	var backup_key := _backup_filename()
 	backups[backup_key] = current
@@ -1299,15 +1326,6 @@ func _snapshot_live_save() -> Dictionary:
 	if not FileAccess.file_exists(SAVE_PATH):
 		return {"found": false, "snapshot": ""}
 	return {"found": true, "snapshot": UNDO_SAVE_PATH if _copy_file(SAVE_PATH, UNDO_SAVE_PATH) else ""}
-
-## Whether a live save exists to keep: the save file on desktop, a
-## readable payload on web. main.gd's restore-failure recovery gates on
-## this so a kept capture is only applied when the failed replace left
-## no live save behind (issue #595 review).
-func has_live_save() -> bool:
-	if use_local_storage:
-		return not _read_storage_payload(SAVE_KEY).is_empty()
-	return FileAccess.file_exists(SAVE_PATH)
 
 func has_restore_undo() -> bool:
 	"""Whether a pre-restore snapshot is available: in the undo slot, or

@@ -46,6 +46,7 @@ func run_tests() -> void:
 	flow_clear_game_keeps_web_backups()
 	flow_delete_live_save_keeps_web_backups()
 	flow_delete_live_save_removal_failure_keeps_everything()
+	flow_corrupt_payload_counts_as_live_save_web()
 	flow_backup_skips_when_no_live_save()
 	flow_backup_write_failure_returns_empty()
 	flow_restore_write_failure_returns_empty()
@@ -63,13 +64,16 @@ func setup() -> void:
 	_prior_writer = _gs._local_storage_writer
 	_prior_remover = _gs._local_storage_remover
 	_gs.use_local_storage = true
-	_gs._local_storage_reader = func(key: String) -> Dictionary:
+	# Mirrors the production reader: a payload that cannot be parsed comes
+	# back as its raw String, an absent slot as {} (PR #599 review).
+	_gs._local_storage_reader = func(key: String) -> Variant:
 		if not _ls.has(key):
 			return {}
-		var parsed = JSON.parse_string(String(_ls[key]))
+		var raw := String(_ls[key])
+		var parsed = JSON.parse_string(raw)
 		if typeof(parsed) == TYPE_STRING:
 			parsed = JSON.parse_string(parsed)
-		return parsed if parsed is Dictionary else {}
+		return parsed if parsed is Dictionary else raw
 	_gs._local_storage_writer = func(key: String, payload: String) -> bool:
 		if _fail_write_keys.has(key):
 			return false
@@ -471,6 +475,28 @@ func flow_delete_live_save_removal_failure_keeps_everything() -> void:
 	_gs._local_storage_remover = working_remover
 	assert_true(_ls.has(GameState.SAVE_KEY), "failed delete_live_save leaves the live web save")
 	assert_true(_gs.has_restore_undo(), "failed delete_live_save keeps the undo slot")
+
+# 5d) A payload that exists but cannot be parsed still counts as a live
+# save (PR #599 review): has_live_save() says so, backup_save() refuses to
+# snapshot it, and Delete Save is what clears it — a startup reset must
+# block instead of overwriting data that may still be recoverable.
+func flow_corrupt_payload_counts_as_live_save_web() -> void:
+	_ls.clear()
+	assert_false(_gs.has_live_save(), "an absent web slot is not a live save")
+	_gs.save_game(_valid_state(1))
+	assert_true(_gs.has_live_save(), "a valid web save counts as a live save")
+	_ls[GameState.SAVE_KEY] = "{not json"
+	assert_true(_gs.has_live_save(), "an unparseable web payload counts as a live save")
+	assert_eq(_gs.backup_save(), "", "an unparseable web payload cannot be snapshotted")
+	assert_false(_ls.has(GameState.BACKUP_STORAGE_KEY), "the refused snapshot writes no backup entry")
+	assert_eq(String(_ls[GameState.SAVE_KEY]), "{not json",
+		"the refused snapshot leaves the unparseable payload untouched")
+	assert_true(_gs.delete_live_save(), "Delete Save clears an unparseable web payload")
+	assert_false(_ls.has(GameState.SAVE_KEY), "the unparseable slot is gone after the delete")
+	assert_false(_gs.has_live_save(), "the deleted slot reads as absent")
+	# An empty-Dictionary payload holds no colony and keeps reading as absent.
+	_ls[GameState.SAVE_KEY] = "{}"
+	assert_false(_gs.has_live_save(), "an empty-Dictionary web payload reads as absent")
 
 # 6) backup_save() is a no-op when there is no live save to back up.
 func flow_backup_skips_when_no_live_save() -> void:

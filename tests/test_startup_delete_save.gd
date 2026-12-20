@@ -48,6 +48,15 @@ func run_tests() -> void:
 	# created that could write (issue #522 harness rule).
 	var previous_user_data := capture_user_data()
 
+	# A captured null means the file exists but could not be read, so
+	# restore_user_data() can never put it back: the reset below would
+	# delete it for good. Refuse to run rather than risk developer data
+	# (PR #599 review).
+	if not capture_is_restorable(previous_user_data):
+		print("SETUP FAILED: a user:// file exists but could not be captured; refusing to run")
+		quit(1)
+		return
+
 	# Hide (never delete) the developer's backups before anything in this
 	# suite writes or removes one, including anything main.tscn does on
 	# ready (issue #521 review convention). A run that died mid-suite

@@ -41,6 +41,15 @@ func run_tests() -> void:
 	# backup, so this suite no longer carries its own copy.
 	var previous_user_data := capture_user_data()
 
+	# A captured null means the file exists but could not be read, so
+	# restore_user_data() can never put it back: the reset below would
+	# delete it for good. Refuse to run rather than risk developer data
+	# (PR #599 review).
+	if not capture_is_restorable(previous_user_data):
+		print("SETUP FAILED: a user:// file exists but could not be captured; refusing to run")
+		quit(1)
+		return
+
 	game_state = load("res://scripts/game_state.gd").new()
 	root.add_child(game_state)
 	await process_frame
@@ -59,6 +68,7 @@ func run_tests() -> void:
 	await _new_game_backs_up_and_surfaces_notice()
 	await _new_game_blocked_when_backup_fails()
 	await _orientation_change_blocked_when_backup_fails()
+	await _new_game_on_web_blocks_when_payload_is_corrupt()
 	await _new_game_without_prior_save_bootstraps_anyway()
 	await _captured_user_data_restores_verbatim()
 	await _zero_byte_user_files_restore_verbatim()
@@ -279,6 +289,83 @@ func _orientation_change_blocked_when_backup_fails() -> void:
 		"blocked orientation change surfaces the actionable failure notice")
 	assert_true(_events_mention("check the save file"),
 		"blocked orientation change advice covers non-space backup failures too")
+
+
+## A web save slot that exists but cannot be parsed is still a live save:
+## the #594 gate blocks the reset over it instead of overwriting data that
+## may still be recoverable, and the #601 Delete Save escape is what clears
+## it (PR #599 review).
+func _new_game_on_web_blocks_when_payload_is_corrupt() -> void:
+	print("")
+	print("--- web corrupt payload blocks new game until Delete Save clears it (PR #599 review) ---")
+	_reset_session("bottom")
+	var autoload_state := _autoload_game_state()
+	var ls := {}
+	var prior_use: bool = autoload_state.use_local_storage
+	var prior_reader: Callable = autoload_state._local_storage_reader
+	var prior_writer: Callable = autoload_state._local_storage_writer
+	var prior_remover: Callable = autoload_state._local_storage_remover
+	autoload_state.use_local_storage = true
+	autoload_state._local_storage_reader = func(key: String) -> Variant:
+		if not ls.has(key):
+			return {}
+		var raw := String(ls[key])
+		var parsed = JSON.parse_string(raw)
+		if typeof(parsed) == TYPE_STRING:
+			parsed = JSON.parse_string(parsed)
+		return parsed if parsed is Dictionary else raw
+	autoload_state._local_storage_writer = func(key: String, payload: String) -> bool:
+		ls[key] = payload
+		return true
+	autoload_state._local_storage_remover = func(key: String) -> void:
+		ls.erase(key)
+	ls[autoload_state.SAVE_KEY] = "{not json"
+
+	main.show_startup_menu()
+	main.select_startup_anchor("bottom")
+	main._on_startup_new_game()
+	await process_frame
+
+	assert_false(main.game_active,
+		"the corrupt web payload blocks the new game")
+	assert_eq(String(ls.get(autoload_state.SAVE_KEY, "")), "{not json",
+		"the blocked reset leaves the unparseable web payload untouched")
+	assert_true(_events_mention("could not be backed up"),
+		"the blocked web reset surfaces the failure notice")
+	assert_true(main.startup_delete_button.visible,
+		"the blocked web reset reveals the Delete Save escape")
+
+	main._on_delete_save_pressed()
+	if not assert_true(main.delete_confirm_panel.visible,
+			"the Delete Save confirmation opens over the corrupt payload"):
+		_restore_web_hooks(autoload_state, prior_use, prior_reader, prior_writer, prior_remover)
+		return
+	var delete_button: Button = main.delete_confirm_panel.find_child(
+		"DeleteConfirmDelete", true, false) as Button
+	if not assert_not_null(delete_button, "the confirmation names its Delete button"):
+		_restore_web_hooks(autoload_state, prior_use, prior_reader, prior_writer, prior_remover)
+		return
+	delete_button.pressed.emit()
+
+	assert_false(ls.has(autoload_state.SAVE_KEY),
+		"the confirmed delete clears the corrupt web slot")
+	assert_false(autoload_state.has_live_save(),
+		"the cleared web slot reads as absent")
+
+	main._on_startup_new_game()
+	await process_frame
+	assert_true(main.game_active,
+		"new game proceeds once the corrupt web slot is deleted")
+
+	_restore_web_hooks(autoload_state, prior_use, prior_reader, prior_writer, prior_remover)
+
+
+func _restore_web_hooks(autoload_state: Node, prior_use: bool, prior_reader: Callable,
+		prior_writer: Callable, prior_remover: Callable) -> void:
+	autoload_state.use_local_storage = prior_use
+	autoload_state._local_storage_reader = prior_reader
+	autoload_state._local_storage_writer = prior_writer
+	autoload_state._local_storage_remover = prior_remover
 
 
 ## First run through the New Game entry point (no save on disk): a failed copy
