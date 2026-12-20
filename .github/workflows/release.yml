@@ -667,6 +667,9 @@ jobs:
                 echo "::warning::$reason"
               done
               echo "::warning::${{ env.RELEASE_TAG }} keeps the earlier build's archives this failed rerun could not replace — downloads stay online; re-run this workflow to reconcile every asset with one build"
+              # Exit here so the success line below cannot report a tolerated mix as verified.
+              echo "Digest mismatches above are tolerated on the keep path: ${{ env.RELEASE_TAG }} serves its earlier complete asset set, not this run's build"
+              exit 0
             else
               for reason in "${MISMATCHES[@]}"; do
                 echo "::error::$reason"

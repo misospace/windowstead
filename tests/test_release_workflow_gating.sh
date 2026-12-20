@@ -660,8 +660,13 @@ grep -qF 'already carried the complete asset set' "$SIM/stdout" \
   || fail "failed rerun onto a complete release: the rollback deleted instead of keeping the published set"
 grep -qF 'keeps the earlier build' "$SIM/stdout" \
   || fail "failed rerun onto a complete release: verification did not warn about the kept earlier-build archives"
+grep -qF 'tolerated on the keep path' "$SIM/stdout" \
+  || fail "failed rerun onto a complete release: verification did not state that digest mismatches were tolerated"
 if grep -qF 'aborting publish' "$SIM/stdout"; then
   fail "failed rerun onto a complete release: verification failed an asset set that predates this run"
+fi
+if grep -qF 'verified by content digest' "$SIM/stdout"; then
+  fail "failed rerun onto a complete release: verification claimed digest verification despite the mismatch warnings"
 fi
 echo "OK: a failed rerun onto a complete release leaves the published asset set intact"
 
@@ -711,6 +716,8 @@ for platform in "${PLATFORMS[@]}"; do
   assert_serving "first successful publication" \
     "windowstead-$platform.zip" "sha256:$(digest_of "$SIM/build/assets/$platform/windowstead-$platform.zip")"
 done
+grep -qF 'verified by content digest' "$SIM/stdout" \
+  || fail "first successful publication: a clean digest match did not report verification"
 echo "OK: a normal first publication attaches all four archives"
 
 # A successful rerun onto an earlier build's complete set reconciles every
