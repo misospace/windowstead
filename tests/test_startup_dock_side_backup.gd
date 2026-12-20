@@ -19,20 +19,23 @@ extends "res://tests/test_case.gd"
 ## recovery path for a real save. Setup MOVES every pre-existing backup
 ## into a subdirectory list_backups() cannot see and teardown moves them
 ## back byte-exactly; the suite only ever deletes backup files it recorded
-## creating itself — ownership comes from the action's own event report,
-## never from a directory diff, and the ledger retires a name with its
-## file and verifies its bytes before deleting or trusting — an incomplete
+## creating itself — ownership comes from the action's own event report and
+## the exact bytes that creation produced (the save backup_save() copies),
+## verified by a fresh read, never from a directory diff or whatever bytes a
+## read after a frame yield happens to find; the ledger retires a name with
+## its file and verifies its bytes before deleting or trusting — an incomplete
 ## stash or quarantine return fails the run rather than passing over hidden
 ## originals, its teardown restore skips backups entirely, setup captures
 ## after stashing with the journal flagged stash-owned so crash replay never
 ## touches backups, foreign backups are quarantined out of production
 ## pruning's view while a backup-creating action runs (with their leftovers
 ## returned at startup), probe fixtures reserve fresh names that no link,
-## directory, or file occupies instead of writing fixed ones, and the replay
-## probe journals at a per-run temp path, cleanup touches only suite-owned
-## files, ownership is recorded and verified only from successful byte
-## reads, and an existing directory that cannot be opened fails recovery
-## instead of passing as a no-op (PR #607 review).
+## directory, or file occupies instead of writing fixed ones — and no move
+## ever renames onto a destination a file, directory, or link occupies —
+## while the replay probe journals at a per-run temp path, cleanup touches
+## only suite-owned files, ownership is recorded and verified only from
+## successful byte reads, and an existing directory that cannot be opened
+## fails recovery instead of passing as a no-op (PR #607 review).
 
 const SAVE_PATH := "user://windowstead.save"
 const SETTINGS_PATH := "user://windowstead.settings"
@@ -145,6 +148,7 @@ func run_tests() -> void:
 	await _backup_creation_cannot_prune_foreign_backups()
 	_retired_backup_names_are_free_again()
 	_reservations_refuse_links_and_directories()
+	_moves_refuse_occupied_destinations()
 	_unreadable_backups_cannot_be_claimed()
 	_unopenable_suite_directories_fail_recovery()
 	_quarantine_recovery_returns_leftovers_and_reports_incomplete()
@@ -213,9 +217,13 @@ func _orientation_change_backs_up_existing_save() -> void:
 	if not assert_true(_isolate_foreign_backups(),
 			"foreign backups are quarantined before the backup-creating action"):
 		return
+	# The backup is a byte copy of this save, made synchronously inside the
+	# handler: record the known bytes, never a read taken after the yield.
+	var expected_backup_bytes: Variant = _read_file_bytes(SAVE_PATH)
 	_select_dock_option(DOCK_OPTION_RIGHT)
 	await process_frame
-	_note_backups_reported_by_events("Backup saved before the change: ")
+	_note_backups_reported_by_events("Backup saved before the change: ",
+			expected_backup_bytes)
 
 	var overwritten: Dictionary = game_state.load_game()
 	assert_eq(int(overwritten.get("tick", -1)), 0,
@@ -250,9 +258,11 @@ func _bootstrapped_colony_locks_further_orientation_changes() -> void:
 	if not assert_true(_isolate_foreign_backups(),
 			"foreign backups are quarantined before the backup-creating action"):
 		return
+	var expected_backup_bytes: Variant = _read_file_bytes(SAVE_PATH)
 	_select_dock_option(DOCK_OPTION_RIGHT)
 	await process_frame
-	_note_backups_reported_by_events("Backup saved before the change: ")
+	_note_backups_reported_by_events("Backup saved before the change: ",
+			expected_backup_bytes)
 	if not assert_eq(game_state.list_backups().size(), 1,
 			"fixture: first change took the one backup"):
 		return
@@ -330,9 +340,11 @@ func _new_game_backs_up_and_surfaces_notice() -> void:
 	if not assert_true(_isolate_foreign_backups(),
 			"foreign backups are quarantined before the backup-creating action"):
 		return
+	var expected_backup_bytes: Variant = _read_file_bytes(SAVE_PATH)
 	main._on_startup_new_game()
 	await process_frame
-	_note_backups_reported_by_events("Backup saved before reset: ")
+	_note_backups_reported_by_events("Backup saved before reset: ",
+			expected_backup_bytes)
 
 	assert_eq(game_state.list_backups().size(), 1,
 		"new game creates exactly one backup")
@@ -359,12 +371,12 @@ func _captured_user_data_restores_verbatim() -> void:
 		return
 	game_state.save_game(_previous_colony_save())
 	var first_backup: String = String(game_state.backup_save())
-	_note_created_backup(first_backup)
+	_note_created_backup_with_expected(first_backup, _read_file_bytes(SAVE_PATH))
 	var later_colony: Dictionary = _previous_colony_save()
 	later_colony["tick"] = PREVIOUS_TICK + 1
 	game_state.save_game(later_colony)
 	var second_backup: String = String(game_state.backup_save())
-	_note_created_backup(second_backup)
+	_note_created_backup_with_expected(second_backup, _read_file_bytes(SAVE_PATH))
 	if not assert_true(not first_backup.is_empty() and not second_backup.is_empty(),
 			"fixture: two backups created"):
 		return
@@ -396,10 +408,11 @@ func _captured_user_data_restores_verbatim() -> void:
 			String(expected_contents[String(backup_path)]),
 			"backup content restored unchanged: %s" % String(backup_path).get_file())
 	# The restore recreated the suite's own backups under names the sweep
-	# had retired; re-record them so the teardown sweep still removes them
-	# (PR #607 review).
+	# had retired; re-record them with the bytes the capture held so the
+	# teardown sweep still removes them (PR #607 review).
 	for backup_path in expected_backups:
-		_note_created_backup(String(backup_path))
+		_note_created_backup_with_expected(String(backup_path),
+				String(expected_contents[String(backup_path)]).to_utf8_buffer())
 
 
 ## A pre-existing zero-byte save or backup must come back zero-byte, not be
@@ -426,7 +439,7 @@ func _zero_byte_user_files_restore_verbatim() -> void:
 		return
 	var zero_backup_path := "user://%s" % zero_backup_name
 	_write_text(zero_backup_path, "")
-	_note_created_backup(zero_backup_name)
+	_note_created_backup_with_expected(zero_backup_name, PackedByteArray())
 	if not assert_true(FileAccess.file_exists(SAVE_PATH)
 			and FileAccess.file_exists(zero_backup_path),
 			"fixture: zero-byte save and backup on disk"):
@@ -435,8 +448,9 @@ func _zero_byte_user_files_restore_verbatim() -> void:
 	var captured := capture_user_data()
 	# Trample exactly how the suite does: overwrite the save, add a backup.
 	game_state.save_game(_previous_colony_save())
+	var trampled_save_bytes: Variant = _read_file_bytes(SAVE_PATH)
 	var created_backup: String = String(game_state.backup_save())
-	_note_created_backup(created_backup)
+	_note_created_backup_with_expected(created_backup, trampled_save_bytes)
 	if not assert_true(not created_backup.is_empty(),
 			"fixture: run overwrote the save and created a backup"):
 		return
@@ -763,7 +777,8 @@ func _journal_replay_honors_stash_ownership() -> void:
 		_clear_probe_fixtures()
 		return
 	_write_text("user://%s" % replay_backup_name, "moved out of the stash")
-	_note_created_backup(replay_backup_name)
+	_note_created_backup_with_expected(replay_backup_name,
+			"moved out of the stash".to_utf8_buffer())
 	var probe_stash := _reserve_probe_dir(PROBE_STASH_DIR_NAME)
 	var stashed_name := _reserve_probe_name(PROBE_FILE_NAME.get_basename())
 	if not assert_true(not probe_stash.is_empty() and not stashed_name.is_empty(),
@@ -859,9 +874,11 @@ func _backup_creation_cannot_prune_foreign_backups() -> void:
 		for foreign_name in foreign_names:
 			_delete_probe_backup_if_mine(foreign_name, foreign_text)
 		return
+	var expected_backup_bytes: Variant = _read_file_bytes(SAVE_PATH)
 	_select_dock_option(DOCK_OPTION_RIGHT)
 	await process_frame
-	_note_backups_reported_by_events("Backup saved before the change: ")
+	_note_backups_reported_by_events("Backup saved before the change: ",
+			expected_backup_bytes)
 	assert_eq(game_state.list_backups().size(), 1,
 		"the action created one backup and pruning reached nothing else")
 	_restore_isolated_backups()
@@ -898,7 +915,7 @@ func _retired_backup_names_are_free_again() -> void:
 		return
 	var suite_text := "suite created this backup"
 	_write_text("user://%s" % suite_name, suite_text)
-	_note_created_backup(suite_name)
+	_note_created_backup_with_expected(suite_name, suite_text.to_utf8_buffer())
 	_delete_suite_backups()
 	assert_false(FileAccess.file_exists("user://%s" % suite_name),
 		"the suite removes its own recorded backup")
@@ -927,7 +944,7 @@ func _retired_backup_names_are_free_again() -> void:
 		_delete_probe_backup_if_mine(suite_name, replacement_text)
 		return
 	_write_text("user://%s" % swap_name, "original suite bytes")
-	_note_created_backup(swap_name)
+	_note_created_backup_with_expected(swap_name, "original suite bytes".to_utf8_buffer())
 	_write_text("user://%s" % swap_name, "developer swap-in bytes")
 	_delete_suite_backups()
 	assert_eq(_read_text("user://%s" % swap_name), "developer swap-in bytes",
@@ -989,6 +1006,157 @@ func _reservations_refuse_links_and_directories() -> void:
 			"%sreserve-probe-2.save" % BACKUP_PREFIX,
 			"backup-name reservation skips a directory too")
 	dir.remove(backup_name)
+
+
+## A move never renames onto an occupied destination: a file, a directory, or
+## a link — a dangling link included, which the exists() helpers miss — keeps
+## its place and the moving file stays where it was, in the quarantine probe,
+## the stash probe, and the rollback helper alike (PR #607 review).
+func _moves_refuse_occupied_destinations() -> void:
+	print("")
+	print("--- moves refuse occupied destinations (PR #607 review) ---")
+	var dir := DirAccess.open("user://")
+	if not assert_true(dir != null, "fixture: user:// directory openable"):
+		return
+	_clear_probe_fixtures()
+	var occupied_name := _reserve_probe_backup_name("occupied-dest")
+	if not assert_true(not occupied_name.is_empty(),
+			"fixture: a free occupied-destination probe name was reserved"):
+		return
+	var root_copy_text := "root backup facing an occupied destination"
+	_write_text("user://%s" % occupied_name, root_copy_text)
+	var links_supported := OS.get_name() != "Windows"
+
+	# Quarantine: a dangling link at the destination inside the isolation
+	# directory must refuse the move without touching link or root file.
+	if links_supported:
+		if not assert_true(dir.make_dir(ISOLATION_DIR_NAME) == OK,
+				"fixture: isolation directory created for the link probe"):
+			_delete_probe_backup_if_mine(occupied_name, root_copy_text)
+			return
+		var iso_link_output: Array = []
+		var iso_link_code := OS.execute("ln",
+				["-s", ProjectSettings.globalize_path("user://absent-isolation-link-target"),
+						ProjectSettings.globalize_path(
+								"user://%s/%s" % [ISOLATION_DIR_NAME, occupied_name])],
+				iso_link_output)
+		if not assert_true(iso_link_code == 0,
+				"fixture: dangling link created at the quarantine destination",
+				str(iso_link_output)):
+			dir.remove(ISOLATION_DIR_NAME)
+			_delete_probe_backup_if_mine(occupied_name, root_copy_text)
+			return
+		assert_false(_isolate_foreign_backups(),
+				"isolation refuses a destination occupied by a dangling link")
+		assert_eq(_read_text("user://%s" % occupied_name), root_copy_text,
+				"the root backup survives the refused isolation")
+		var iso := DirAccess.open("user://" + ISOLATION_DIR_NAME)
+		if assert_true(iso != null, "fixture: isolation directory still openable"):
+			assert_true(iso.is_link(occupied_name),
+					"the dangling quarantine link is left in place, not renamed over")
+			iso.remove(occupied_name)
+		if not assert_true(_isolate_foreign_backups(),
+				"isolation completes once the destination is free"):
+			dir.remove(ISOLATION_DIR_NAME)
+			_delete_probe_backup_if_mine(occupied_name, root_copy_text)
+			return
+		assert_true(_restore_isolated_backups(), "the isolation return completed")
+
+	# Stash: a directory (every platform) or a dangling link (Unix) standing
+	# at the destination inside the stash must refuse the whole stash.
+	var probe_stash := _reserve_probe_dir(PROBE_STASH_DIR_NAME)
+	if not assert_true(not probe_stash.is_empty(),
+			"fixture: a fresh probe stash name was reserved"):
+		_delete_probe_backup_if_mine(occupied_name, root_copy_text)
+		return
+	if not assert_true(dir.make_dir(probe_stash) == OK,
+			"fixture: probe stash directory created"):
+		_delete_probe_backup_if_mine(occupied_name, root_copy_text)
+		return
+	_probe_dirs[probe_stash] = true
+	var stash_dir := DirAccess.open("user://" + probe_stash)
+	if not assert_true(stash_dir != null, "fixture: probe stash directory openable"):
+		_clear_probe_fixtures()
+		_delete_probe_backup_if_mine(occupied_name, root_copy_text)
+		return
+	if not assert_true(stash_dir.make_dir(occupied_name) == OK,
+			"fixture: directory created at the stash destination"):
+		_clear_probe_fixtures()
+		_delete_probe_backup_if_mine(occupied_name, root_copy_text)
+		return
+	assert_false(_stash_preexisting_backups(probe_stash),
+			"stashing refuses a destination occupied by a directory")
+	assert_eq(_read_text("user://%s" % occupied_name), root_copy_text,
+			"the root backup survives the refused stash")
+	assert_true(DirAccess.dir_exists_absolute(
+			"user://%s/%s" % [probe_stash, occupied_name]),
+			"the destination directory is left exactly where it was")
+	stash_dir.remove(occupied_name)
+	if links_supported:
+		var stash_link_output: Array = []
+		var stash_link_code := OS.execute("ln",
+				["-s", ProjectSettings.globalize_path("user://absent-stash-link-target"),
+						ProjectSettings.globalize_path(
+								"user://%s/%s" % [probe_stash, occupied_name])],
+				stash_link_output)
+		if not assert_true(stash_link_code == 0,
+				"fixture: dangling link created at the stash destination",
+				str(stash_link_output)):
+			_clear_probe_fixtures()
+			_delete_probe_backup_if_mine(occupied_name, root_copy_text)
+			return
+		assert_false(_stash_preexisting_backups(probe_stash),
+				"stashing refuses a destination occupied by a dangling link")
+		assert_eq(_read_text("user://%s" % occupied_name), root_copy_text,
+				"the root backup survives the refused linked-destination stash")
+		stash_dir.remove(occupied_name)
+
+	# Rollback: the moved file keeps its stash copy while anything occupies
+	# the root destination, and returns only once the name is free.
+	_delete_probe_backup_if_mine(occupied_name, root_copy_text)
+	var rolled_text := "rolled-back bytes held in the stash"
+	_write_text("user://%s/%s" % [probe_stash, occupied_name], rolled_text)
+	_note_probe_fixture("user://%s/%s" % [probe_stash, occupied_name])
+	if links_supported:
+		var root_link_output: Array = []
+		var root_link_code := OS.execute("ln",
+				["-s", ProjectSettings.globalize_path("user://absent-rollback-link-target"),
+						ProjectSettings.globalize_path("user://" + occupied_name)],
+				root_link_output)
+		if not assert_true(root_link_code == 0,
+				"fixture: dangling link created at the rollback destination",
+				str(root_link_output)):
+			_clear_probe_fixtures()
+			return
+		_unstash_moved_backups([occupied_name], probe_stash)
+		assert_true(dir.is_link(occupied_name),
+				"rollback leaves a dangling root link untouched")
+		assert_eq(_read_text("user://%s/%s" % [probe_stash, occupied_name]), rolled_text,
+				"the rolled-back file stays in the stash behind the link")
+		dir.remove(occupied_name)
+	if not assert_true(dir.make_dir(occupied_name) == OK,
+			"fixture: directory created at the rollback destination"):
+		_clear_probe_fixtures()
+		return
+	_unstash_moved_backups([occupied_name], probe_stash)
+	assert_true(DirAccess.dir_exists_absolute("user://" + occupied_name),
+			"rollback leaves a root directory untouched")
+	assert_eq(_read_text("user://%s/%s" % [probe_stash, occupied_name]), rolled_text,
+			"the rolled-back file stays in the stash behind the directory")
+	dir.remove(occupied_name)
+	_write_text("user://%s" % occupied_name, "a file at the rollback destination")
+	_unstash_moved_backups([occupied_name], probe_stash)
+	assert_eq(_read_text("user://%s" % occupied_name), "a file at the rollback destination",
+			"rollback never overwrites a root file")
+	assert_eq(_read_text("user://%s/%s" % [probe_stash, occupied_name]), rolled_text,
+			"the rolled-back file stays in the stash behind the file")
+	_delete_probe_backup_if_mine(occupied_name, "a file at the rollback destination")
+	_unstash_moved_backups([occupied_name], probe_stash)
+	assert_eq(_read_text("user://%s" % occupied_name), rolled_text,
+			"rollback completes once the destination is free")
+	_probe_fixtures.erase("user://%s/%s" % [probe_stash, occupied_name])
+	_note_probe_fixture("user://" + occupied_name)
+	_clear_probe_fixtures()
 
 
 ## Ownership proof comes only from successful byte reads (PR #607 review): a
@@ -1352,6 +1520,23 @@ func _note_created_backup(name_or_path: String) -> void:
 	_suite_created_backups[bare_name] = created_bytes
 
 
+## Record a created backup holding the exact bytes its creation was supposed
+## to produce (what the suite wrote, or the save backup_save() copied), only
+## while the file present reads byte-identical to them. A production action
+## followed by a frame yield must never record whatever bytes a later read
+## happens to find: a replacement inside that gap is foreign and stays
+## unclaimed (PR #607 review).
+func _note_created_backup_with_expected(name_or_path: String, expected_bytes: Variant) -> void:
+	var bare_name := name_or_path.trim_prefix("user://")
+	if bare_name.is_empty():
+		return
+	if typeof(expected_bytes) != TYPE_PACKED_BYTE_ARRAY \
+			or _read_file_bytes("user://%s" % bare_name) != expected_bytes:
+		print("OWNERSHIP NOTE: %s does not hold the bytes the suite created; it cannot claim it" % bare_name)
+		return
+	_suite_created_backups[bare_name] = expected_bytes
+
+
 ## True only when the ledger holds real bytes for the name and the file still
 ## present reads byte-identical to them: only successful reads authorize
 ## deleting the file or bypassing quarantine (PR #607 review).
@@ -1363,11 +1548,14 @@ func _holds_recorded_bytes(backup_name: String) -> bool:
 
 
 ## Records the exact backup file a production action reported in its event
-## log ("Backup saved before ...: <name>"). Ownership comes from the
-## action's own report, not from a directory diff: a backup a developer
-## copies into user:// during the action window is never claimed (PR #607
-## review).
-func _note_backups_reported_by_events(prefix: String) -> void:
+## log ("Backup saved before ...: <name>"), holding the save bytes the action
+## copied rather than a later read: backup_save() is a byte copy of SAVE_PATH
+## made inside the synchronous handler, so the suite knows the created
+## content before it yields. Ownership comes from the action's own report and
+## that known content, never from a directory diff or bytes read after the
+## gap — a backup a developer copies or swaps in during the yield is never
+## claimed (PR #607 review).
+func _note_backups_reported_by_events(prefix: String, expected_bytes: Variant) -> void:
 	var events: Array = main.state.get("events", [])
 	for entry in events:
 		if not (entry is Dictionary):
@@ -1377,7 +1565,7 @@ func _note_backups_reported_by_events(prefix: String) -> void:
 			continue
 		var file_name := text.substr(prefix.length()).strip_edges()
 		if not file_name.is_empty():
-			_note_created_backup(file_name)
+			_note_created_backup_with_expected(file_name, expected_bytes)
 			return
 
 
@@ -1417,6 +1605,16 @@ func _backup_file_names(dir: DirAccess) -> Array[String]:
 	return names
 
 
+## True when a rename onto this path would land on anything: a file, a
+## directory, or a link — a dangling link included, which the exists()
+## helpers miss while a rename silently replaces it (PR #607 review).
+func _path_is_occupied(path: String) -> bool:
+	var dir := DirAccess.open(path.get_base_dir())
+	if dir != null and dir.is_link(path.get_file()):
+		return true
+	return DirAccess.dir_exists_absolute(path) or FileAccess.file_exists(path)
+
+
 ## Move every root backup the suite did not record creating into the
 ## isolation directory before a backup-creating action runs: backup_save()
 ## prunes the oldest root backups beyond MAX_BACKUPS, and pruning cannot
@@ -1448,9 +1646,10 @@ func _isolate_foreign_backups() -> bool:
 			# cannot be read at all, is foreign: isolate it.
 			continue
 		var dest := "%s/%s" % [ISOLATION_DIR_NAME, backup_name]
-		if FileAccess.file_exists("user://" + dest):
-			# The directory already holds this name (a leftover from an
-			# interrupted run); moving would overwrite it, so refuse.
+		if _path_is_occupied("user://" + dest):
+			# The directory already holds this name — file, directory, or a
+			# dangling link (a leftover from an interrupted run); moving would
+			# overwrite or replace it, so refuse.
 			print("ISOLATION FAILED: %s already sits in the isolation directory" % backup_name)
 			_unstash_moved_backups(moved, ISOLATION_DIR_NAME)
 			return false
@@ -1506,12 +1705,10 @@ func _restore_isolated_backups() -> bool:
 				# place and the return reports incomplete (PR #607 review).
 				print("ISOLATION NOTE: unexpected entry %s; leaving it in place" % entry)
 				complete = false
-			elif dir.is_link(entry):
-				# Dangling links pass file_exists, but a rename would replace them.
-				print("ISOLATION NOTE: %s exists at the root as a link; keeping the isolated copy" % entry)
-				complete = false
-			elif FileAccess.file_exists("user://%s" % entry):
-				print("ISOLATION NOTE: %s reappeared at the root; keeping the isolated copy" % entry)
+			elif _path_is_occupied("user://%s" % entry):
+				# File, directory, or link — a dangling link included: a
+				# rename onto any of them would replace or fail on it.
+				print("ISOLATION NOTE: %s already occupies the root; keeping the isolated copy" % entry)
 				complete = false
 			elif iso.rename(entry, "../%s" % entry) != OK:
 				print("ISOLATION NOTE: could not return %s; keeping it isolated" % entry)
@@ -1553,12 +1750,10 @@ func _return_isolated_backups() -> bool:
 			if not entry.begins_with(BACKUP_PREFIX):
 				print("QUARANTINE RETURN FAILED: unexpected entry %s; leaving it in place" % entry)
 				complete = false
-			elif dir.is_link(entry):
-				# Dangling links pass file_exists, but a rename would replace them.
-				print("QUARANTINE RETURN FAILED: %s exists at the root as a link; keeping the isolated copy" % entry)
-				complete = false
-			elif FileAccess.file_exists("user://%s" % entry):
-				print("QUARANTINE RETURN FAILED: %s reappeared at the root; keeping the isolated copy" % entry)
+			elif _path_is_occupied("user://%s" % entry):
+				# File, directory, or link — a dangling link included: a
+				# rename onto any of them would replace or fail on it.
+				print("QUARANTINE RETURN FAILED: %s already occupies the root; keeping the isolated copy" % entry)
 				complete = false
 			elif iso.rename(entry, "../%s" % entry) != OK:
 				print("QUARANTINE RETURN FAILED: could not return %s; keeping it isolated" % entry)
@@ -1594,7 +1789,7 @@ func _stash_preexisting_backups(stash_dir_name := STASH_DIR_NAME) -> bool:
 	var moved: Array[String] = []
 	for backup_name in _backup_file_names(dir):
 		var dest := "%s/%s" % [stash_dir_name, backup_name]
-		if FileAccess.file_exists("user://" + dest):
+		if _path_is_occupied("user://" + dest):
 			# The return kept a differing collision in the stash; moving this
 			# would overwrite it, so refuse to run and leave both files alone.
 			print("STASH FAILED: %s collides with a stashed leftover; refusing to run" % backup_name)
@@ -1618,8 +1813,9 @@ func _unstash_moved_backups(moved: Array[String], stash_dir_name := STASH_DIR_NA
 		return
 	for backup_name in moved:
 		var root_path := "user://" + backup_name
-		if FileAccess.file_exists(root_path):
-			# Unreachable here; the guard spares a future caller from clobbering a root file.
+		if _path_is_occupied(root_path):
+			# Unreachable here; the guard spares a future caller from replacing a root file,
+			# directory, or link — a dangling link included (PR #607 review).
 			print("STASH NOTE: %s reappeared at the root; keeping the stashed copy" % backup_name)
 			continue
 		var err := dir.rename("%s/%s" % [stash_dir_name, backup_name], backup_name)
