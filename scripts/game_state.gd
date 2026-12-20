@@ -969,9 +969,9 @@ static func _remove_if_exists(path: String) -> void:
 
 ## True when a save exists that a destructive reset would overwrite. backup_save()
 ## returns "" both when there is nothing to back up and when the snapshot fails,
-## so callers that must not erase a live colony check this before the copy
-## (issue #594). Mirrors the existence gate inside backup_save()/
-## _backup_save_local_storage().
+## so callers that must not erase a live colony check this before the copy; the
+## backup paths gate on this same predicate so gate and backup cannot
+## desynchronize (issue #594).
 func has_live_save() -> bool:
 	if use_local_storage:
 		return not _read_storage_payload(SAVE_KEY).is_empty()
@@ -990,7 +990,7 @@ func backup_save() -> String:
 	returned path (issue #411)."""
 	if use_local_storage:
 		return _backup_save_local_storage()
-	if not FileAccess.file_exists(SAVE_PATH):
+	if not has_live_save():
 		return ""
 	var backup_path := "user://%s" % _backup_filename()
 	var ok := _copy_file(SAVE_PATH, backup_path)
@@ -1001,9 +1001,9 @@ func backup_save() -> String:
 	return backup_path if ok else ""
 
 func _backup_save_local_storage() -> String:
-	var current := _read_storage_payload(SAVE_KEY)
-	if current.is_empty():
+	if not has_live_save():
 		return ""
+	var current := _read_storage_payload(SAVE_KEY)
 	var backups := _load_web_backups()
 	var backup_key := _backup_filename()
 	backups[backup_key] = current

@@ -240,6 +240,8 @@ func _new_game_blocked_when_backup_fails() -> void:
 		"blocked new game does not activate a colony")
 	assert_true(_events_mention("could not be backed up"),
 		"blocked new game surfaces the actionable failure notice")
+	assert_true(_events_mention("check the save file"),
+		"blocked new game advice covers non-space backup failures too")
 
 
 ## The startup orientation change force-persists over SAVE_PATH just like New
@@ -275,6 +277,8 @@ func _orientation_change_blocked_when_backup_fails() -> void:
 		"blocked orientation change reverts the dropdown to the live colony's style")
 	assert_true(_events_mention("could not be backed up"),
 		"blocked orientation change surfaces the actionable failure notice")
+	assert_true(_events_mention("check the save file"),
+		"blocked orientation change advice covers non-space backup failures too")
 
 
 ## First run through the New Game entry point (no save on disk): a failed copy

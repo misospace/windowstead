@@ -312,7 +312,7 @@ func _on_startup_new_game() -> void:
 	var had_live_save := GameState.has_live_save()
 	var backup_path: String = GameState.backup_save()
 	if had_live_save and backup_path.is_empty():
-		_push_startup_notice("New Game cancelled: the existing save could not be backed up, so nothing was changed. Free up space, then try again.")
+		_push_startup_notice("New Game cancelled: the existing save could not be backed up, so nothing was changed. Free up space or check the save file, then try again.")
 		return
 	var chosen_anchor := startup_selected_anchor
 	settings["dock_anchor"] = chosen_anchor
@@ -1159,7 +1159,7 @@ func _on_dock_side_selected(index: int) -> void:
 		var backup_path: String = GameState.backup_save()
 		if had_live_save and backup_path.is_empty():
 			sync_dock_option(String(settings.get("dock_anchor", "bottom")))
-			_push_startup_notice("Dock change cancelled: the existing save could not be backed up, so nothing was changed. Free up space, then try again.")
+			_push_startup_notice("Dock change cancelled: the existing save could not be backed up, so nothing was changed. Free up space or check the save file, then try again.")
 			set_menu_mode(previous_mode)
 			return
 		settings["dock_anchor"] = chosen_anchor
