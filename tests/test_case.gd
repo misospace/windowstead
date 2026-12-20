@@ -164,6 +164,17 @@ func capture_user_data(backups_stashed := false) -> Dictionary:
 	return snapshot
 
 
+## True when the path holds a symbolic link or a directory, so a restore must
+## leave it alone: writing there follows the link into its target — a file
+## outside user:// — or lands inside a directory the suite does not own.
+## file_exists() follows links, so a dangling link reads as absent (PR #607).
+func _restore_path_is_link_or_dir(path: String) -> bool:
+	var dir := DirAccess.open(path.get_base_dir())
+	if dir == null:
+		return false
+	return dir.is_link(path.get_file()) or dir.dir_exists(path.get_file())
+
+
 ## Restore the player data and only the backups the caller owns.
 ## owned_backups lists the backup paths the caller created ("user://..." or a
 ## bare file name): a captured backup among them is recreated when it is
@@ -198,9 +209,9 @@ func _apply_owned_backups(snapshot: Dictionary, owned_backups: Array) -> void:
 		var content: Variant = backups[path]
 		if typeof(content) != TYPE_STRING:
 			continue
-		if FileAccess.file_exists(path):
+		if FileAccess.file_exists(path) or _restore_path_is_link_or_dir(path):
 			# Someone else holds that name now: the captured content must not
-			# overwrite their file (PR #607 review).
+			# overwrite their file or be written through a link (PR #607).
 			print("restore note: %s is occupied; leaving the file in place" % path)
 			continue
 		_write_user_text(path, String(content))
@@ -255,6 +266,9 @@ func _apply_user_data_snapshot(snapshot: Dictionary) -> void:
 	for backup_path in backups:
 		var content: Variant = backups[backup_path]
 		if typeof(content) == TYPE_STRING:
+			if _restore_path_is_link_or_dir(String(backup_path)):
+				print("restore note: %s is a link or a directory; leaving it in place" % String(backup_path))
+				continue
 			_write_user_text(String(backup_path), String(content))
 
 
@@ -273,6 +287,9 @@ func _apply_non_backup_user_data(snapshot: Dictionary) -> void:
 		elif key == "undo_stage":
 			path = USER_UNDO_STAGE_PATH
 		if typeof(capture) == TYPE_STRING:
+			if _restore_path_is_link_or_dir(path):
+				print("restore note: %s is a link or a directory; leaving it in place" % path)
+				continue
 			_write_user_text(path, String(capture))
 		elif capture != null and FileAccess.file_exists(path):
 			DirAccess.remove_absolute(ProjectSettings.globalize_path(path))
@@ -414,7 +431,12 @@ func _apply_missing_backups(snapshot: Dictionary) -> void:
 			continue
 		var path := String(backup_path)
 		var content: Variant = backups[backup_path]
-		if typeof(content) != TYPE_STRING or FileAccess.file_exists(path):
+		if typeof(content) != TYPE_STRING:
+			continue
+		if FileAccess.file_exists(path) or _restore_path_is_link_or_dir(path):
+			# The name is taken: a dangling link reads as absent, so writing
+			# would put the captured text into the link's target (PR #607).
+			print("restore note: %s is occupied; leaving the file in place" % path)
 			continue
 		_write_user_text(path, String(content))
 

@@ -23,6 +23,7 @@ const MARKER := "pin522-"
 const FIXTURE_BACKUP_A := "user://%s%s-a" % [USER_BACKUP_PREFIX, MARKER]
 const FIXTURE_BACKUP_B := "user://%s%s-b" % [USER_BACKUP_PREFIX, MARKER]
 const FIXTURE_BACKUP_NEW := "user://%s%s-new" % [USER_BACKUP_PREFIX, MARKER]
+const FIXTURE_BACKUP_LINK := "user://%s%s-link" % [USER_BACKUP_PREFIX, MARKER]
 
 
 func run_tests() -> void:
@@ -35,6 +36,8 @@ func run_tests() -> void:
 	_non_backup_restore_leaves_backups_alone()
 	_owned_restore_leaves_foreign_backups_alone()
 	_missing_backups_are_recreated_without_touching_the_rest()
+	_restore_never_writes_through_a_link()
+	_restore_never_writes_into_a_directory()
 	_stash_owned_journal_leaves_backups_alone()
 	_interrupted_run_recovers_from_journal()
 	_malformed_journal_is_discarded_unapplied()
@@ -226,6 +229,93 @@ func _missing_backups_are_recreated_without_touching_the_rest() -> void:
 			"a root backup the capture never held is not deleted")
 
 
+## A dangling symlink at a captured backup path is invisible to
+## FileAccess.file_exists(), so a restore that only checks existence writes
+## the captured text into the link's target — a file outside user://. Every
+## write path must leave the link alone instead (PR #607 review).
+func _restore_never_writes_through_a_link() -> void:
+	print("")
+	print("--- a restore never writes through a link (PR #607 review) ---")
+	if OS.get_name() == "Windows":
+		print("--- link case skipped: this platform cannot create the fixture ---")
+		return
+	var target_path := OS.get_temp_dir().path_join("windowstead-pin522-absent-target.save")
+	_remove_user_path(target_path)
+	_write_user_text(FIXTURE_BACKUP_LINK, "BACKUP-LINK")
+	var captured := capture_user_data()
+	_remove_user_path(FIXTURE_BACKUP_LINK)
+	if not assert_true(_create_link(FIXTURE_BACKUP_LINK, target_path),
+			"fixture: dangling symlink created at a captured backup path"):
+		_remove_link(FIXTURE_BACKUP_LINK)
+		_remove_user_path(target_path)
+		return
+	# The journal an interrupted run left behind: it holds the captured
+	# backup, and the run left a dangling link at that name.
+	var journal_backups: Dictionary = captured["backups"]
+	journal_backups[FIXTURE_BACKUP_LINK] = "BACKUP-LINK"
+	var probe_journal := OS.get_temp_dir().path_join(
+			"windowstead-test-user-data-guard-link-probe.json")
+	var journal_file := FileAccess.open(probe_journal, FileAccess.WRITE)
+	if assert_true(journal_file != null, "probe journal file writable"):
+		journal_file.store_string(JSON.stringify(captured))
+		journal_file.close()
+		_recover_pending_user_data(probe_journal)
+		assert_false(FileAccess.file_exists(target_path),
+				"the journal replay does not write through the link into its target")
+		assert_true(_is_link(FIXTURE_BACKUP_LINK),
+				"the journal replay leaves the link in place")
+	_apply_missing_backups(captured)
+	assert_false(FileAccess.file_exists(target_path),
+			"the missing-backup rescue does not write through the link")
+	_apply_owned_backups(captured, [FIXTURE_BACKUP_LINK])
+	assert_false(FileAccess.file_exists(target_path),
+			"the owned restore does not write through the link into its target")
+	assert_true(_is_link(FIXTURE_BACKUP_LINK),
+			"the link is left exactly where it was")
+	assert_true(_restore_path_is_link_or_dir(FIXTURE_BACKUP_LINK),
+			"the shared occupancy check rejects a link")
+	_remove_link(FIXTURE_BACKUP_LINK)
+	_remove_user_path(probe_journal)
+	_remove_user_path(target_path)
+
+
+## A directory at a captured path is not a file: a restore must leave it
+## alone rather than write the captured bytes into it (PR #607 review). The
+## fixture lives under a directory of its own, so an interrupted run leaves
+## nothing the game or another suite can trip over.
+func _restore_never_writes_into_a_directory() -> void:
+	print("")
+	print("--- a restore never writes into a directory (PR #607 review) ---")
+	var fixture_dir := "user://%sfixtures" % MARKER
+	var occupied_path := "%s/occupied" % fixture_dir
+	var root := DirAccess.open("user://")
+	if not assert_true(root != null and root.make_dir(fixture_dir.get_file()) == OK,
+			"fixture: suite fixture directory created"):
+		return
+	var inside := DirAccess.open(fixture_dir)
+	if not assert_true(inside != null and inside.make_dir("occupied") == OK,
+			"fixture: directory created at a captured path"):
+		return
+	var snapshot := {
+		"save": false,
+		"settings": false,
+		"undo": false,
+		"undo_stage": false,
+		"backups": {occupied_path: "CAPTURED-BYTES"},
+	}
+	_apply_missing_backups(snapshot)
+	assert_eq(_first_entry(occupied_path), "",
+			"the missing-backup rescue writes no file inside the directory")
+	_apply_owned_backups(snapshot, [occupied_path])
+	assert_eq(_first_entry(occupied_path), "",
+			"the owned restore writes no file inside the directory")
+	assert_true(DirAccess.dir_exists_absolute(ProjectSettings.globalize_path(occupied_path)),
+			"the directory survives the restore")
+	assert_true(_restore_path_is_link_or_dir(occupied_path),
+			"the shared occupancy check rejects a directory")
+	_remove_dir_recursive(fixture_dir)
+
+
 ## A stash-owned journal holds no backup inventory: the replay leaves every
 ## root backup exactly as it is on disk — no rewrite of captured ones, no
 ## deletion of root ones — while still recovering the player files
@@ -379,3 +469,61 @@ func _remove_all_pin_backups() -> void:
 		if file_name.contains(MARKER):
 			DirAccess.remove_absolute(
 					ProjectSettings.globalize_path("user://%s" % file_name))
+
+
+## True when the path is a symbolic link: a dangling link resolves to
+## nothing, so file_exists() misses it and the restore would write through
+## it (PR #607 review).
+func _is_link(path: String) -> bool:
+	var dir := DirAccess.open(path.get_base_dir())
+	return dir != null and dir.is_link(path.get_file())
+
+
+## Remove a symbolic link itself: a dangling link is invisible to
+## file_exists(), so the removal goes through the parent directory
+## (PR #607 review).
+func _remove_link(path: String) -> void:
+	var dir := DirAccess.open(path.get_base_dir())
+	if dir != null:
+		dir.remove(path.get_file())
+
+
+## Create a symbolic link at link_path pointing at target, an absolute path
+## that does not exist, so the link dangles (PR #607 review).
+func _create_link(link_path: String, target: String) -> bool:
+	var output: Array = []
+	var code := OS.execute("ln",
+			["-s", target, ProjectSettings.globalize_path(link_path)], output)
+	if code != 0:
+		print("fixture note: could not link %s (%s)" % [link_path, str(output)])
+		return false
+	return _is_link(link_path)
+
+
+## First entry name in a directory, "" when it holds nothing.
+func _first_entry(path: String) -> String:
+	var dir := DirAccess.open(path)
+	if dir == null:
+		return "<unreadable>"
+	dir.list_dir_begin()
+	var first := dir.get_next()
+	dir.list_dir_end()
+	return first
+
+
+## Remove a directory and everything in it, so a fixture never outlives the
+## suite (PR #607 review).
+func _remove_dir_recursive(path: String) -> void:
+	var dir := DirAccess.open(path)
+	if dir == null:
+		return
+	dir.list_dir_begin()
+	var entry := dir.get_next()
+	while entry != "":
+		if dir.current_is_dir():
+			_remove_dir_recursive("%s/%s" % [path, entry])
+		else:
+			dir.remove(entry)
+		entry = dir.get_next()
+	dir.list_dir_end()
+	DirAccess.remove_absolute(ProjectSettings.globalize_path(path))
