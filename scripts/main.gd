@@ -158,6 +158,12 @@ var _delete_save_revealed := false
 ## replacement written while the dialog was open, say), it cancels instead
 ## (PR #599 review).
 var _delete_save_fingerprint := ""
+## The #594 gate has blocked a reset over a live save it could not back up.
+## The in-memory colony stays loaded (it may hold progress the debounced save
+## never reached), but persist() is latched off until the block ends — a reset
+## proceeds, a load succeeds, or the save is confirmed deleted — so no quit
+## flush can write it over the protected save (PR #599 review).
+var _reset_gate_blocked := false
 var side_header_row: HBoxContainer
 var side_button_row: HBoxContainer
 var side_status_column: VBoxContainer
@@ -327,8 +333,9 @@ func _on_startup_new_game() -> void:
 	var had_live_save := GameState.has_live_save()
 	var backup_path: String = GameState.backup_save()
 	if had_live_save and backup_path.is_empty():
-		# Discard the loaded colony like a confirmed delete: the quit flush must not write it over the un-backable live save.
-		state = {}
+		# Latch persist() off: the colony may hold unsaved progress, and the
+		# quit flush must not write it over this un-backable save.
+		_reset_gate_blocked = true
 		_reveal_delete_save()
 		_push_startup_notice("New Game cancelled: the existing save could not be backed up, so nothing was changed. Free up space or check the save file, then try again — or use Delete Save to clear the un-backable save.")
 		return
@@ -537,16 +544,19 @@ func _on_delete_save_pressed() -> void:
 
 func _confirm_delete_save() -> void:
 	_close_delete_confirm()
-	# Bind the confirmation to the save the gate warned about: a slot holding a
-	# different save (a replacement written while the dialog was open) cancels
-	# untouched. The reveal check skips the never-bound case, unreachable in
-	# production — the button is hidden until the gate blocks (PR #599 review).
+	# Bind the confirmation to the save the gate warned about: cancel untouched
+	# unless the slot still verifiably holds that save. A save that exists but
+	# whose fingerprint cannot be read (unreadable on desktop) counts as "not the
+	# warned save" rather than being deleted blind — removal needs no read
+	# permission, so skipping the check could unlink an un-backable save the
+	# player was never shown (PR #599 review). An absent save falls through to
+	# the "No save to delete" notice below.
 	var live_fingerprint := GameState.live_save_fingerprint()
-	if _delete_save_revealed and not live_fingerprint.is_empty() \
+	var had_live_save := GameState.has_live_save()
+	if _delete_save_revealed and had_live_save \
 			and live_fingerprint != _delete_save_fingerprint:
 		_push_startup_notice("The save changed since this warning, so nothing was deleted. Try New Game again to re-check it.")
 		return
-	var had_live_save := GameState.has_live_save()
 	if not GameState.delete_live_save():
 		_push_startup_notice("Delete failed: the save could not be removed. Nothing was changed.")
 		return
@@ -557,6 +567,7 @@ func _confirm_delete_save() -> void:
 	state = {}
 	_delete_save_revealed = false
 	_delete_save_fingerprint = ""
+	_reset_gate_blocked = false
 	refresh_save_action_buttons()
 	if had_live_save:
 		_push_startup_notice("Save deleted. Backups stay on disk if you want Restore Backup.")
@@ -892,6 +903,8 @@ func apply_loaded_dock_anchor(loaded: Dictionary) -> void:
 	build_world()
 
 func bootstrap_state() -> void:
+	# A reset that proceeds ends any #594 block: the fresh colony is the save.
+	_reset_gate_blocked = false
 	# A fresh colony must not inherit the previous colony's restore
 	# bookkeeping: the pending flag would let a later rejected load revert
 	# the disk onto the old snapshot, and the slot itself would stay
@@ -1128,6 +1141,12 @@ func save_game() -> void:
 		_push_startup_notice("No colony loaded yet — nothing to save.")
 		set_menu_mode(MenuMode.CLOSED)
 		return
+	if _reset_gate_blocked:
+		# The gate is protecting an un-backable live save; saving the in-memory
+		# colony would overwrite it, so refuse instead of falsely claiming a save.
+		_push_startup_notice("Save refused while the reset is blocked: the existing save could not be backed up, so it was not overwritten.")
+		set_menu_mode(MenuMode.CLOSED)
+		return
 	if persist(true):
 		push_event("Game saved. Tiny bureaucracy, handled.")
 	else:
@@ -1184,9 +1203,11 @@ func load_saved_game() -> bool:
 	state = loaded
 	# A successful load means the save reads fine, so any earlier #594 gate
 	# block is no longer current: the Delete Save escape must not resurface
-	# from a stale reveal (PR #604 review).
+	# from a stale reveal, and the loaded colony is now the save's owner
+	# again, so the persist latch lifts (PR #604, PR #599 review).
 	_delete_save_revealed = false
 	_delete_save_fingerprint = ""
+	_reset_gate_blocked = false
 	game_active = true
 	# Goals, rewards, milestones, and stance live in state; just backfill
 	# any keys missing from legacy saves.
@@ -2387,6 +2408,11 @@ func persist(force := false) -> bool:
 	# true (not false) keeps quit paths quiet — nothing was lost because
 	# nothing existed to lose.
 	if not has_persistable_colony():
+		return true
+	# The #594 gate has blocked a reset over an un-backable live save: the
+	# in-memory colony must not be written over it. Skipping loses nothing —
+	# the colony stays in memory and the protected save stays untouched.
+	if _reset_gate_blocked:
 		return true
 	# A forced save (explicit Save click, recruit, placement, quit) must
 	# always re-attempt the write, even if a previous write failed and left

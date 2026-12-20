@@ -491,6 +491,7 @@ func _reset_session(anchor: String) -> void:
 	main.apply_dock_position()
 	main.state = {}
 	main.game_active = false
+	main._reset_gate_blocked = false
 	game_state.clear_game()
 	_clear_backups()
 

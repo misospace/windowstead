@@ -18,10 +18,11 @@ extends "res://tests/test_case.gd"
 ## once the #594 gate has blocked a reset (issue #601), and the reveal ends
 ## with the block: confirmed delete, successful New Game, Load Game, or
 ## restore. A confirmed delete also discards the in-memory colony so the
-## quit flush cannot write the deleted save back (PR #604 review), and a
-## blocked reset discards it the same way (PR #599 review); a save removed
-## outside the app while the confirmation is open is never reported as
-## deleted.
+## quit flush cannot write the deleted save back (PR #604 review); a blocked
+## reset keeps the colony but latches persist() off until the block ends, so
+## the quit flush cannot write it over the un-backable live save (PR #599
+## review); a save removed outside the app while the confirmation is open is
+## never reported as deleted.
 ##
 ## Developer data safety (issue #521 review convention): the suite must
 ## never delete the developer's own user:// backups, the only recovery
@@ -97,7 +98,8 @@ func run_tests() -> void:
 	await _escape_dismisses_delete_confirm()
 	await _confirm_after_an_external_delete_claims_no_deletion()
 	await _confirm_after_an_external_replace_cancels()
-	await _blocked_reset_discards_colony_against_quit_flush()
+	await _blocked_reset_keeps_colony_and_latches_persist()
+	await _confirm_after_an_unverifiable_replace_cancels()
 
 	_delete_suite_backups()
 	main.queue_free()
@@ -482,14 +484,15 @@ func _confirm_after_an_external_replace_cancels() -> void:
 		"the cancelled delete creates no backup")
 
 
-## Flow 12 (PR #599 review): a blocked reset leaves the live save on disk,
-## but the in-memory colony must not survive it either. A newer save can land
-## on disk while the menu is up; the quit flush (exit_game, window close, web
-## unload -> persist(true)) would otherwise write the stale colony over it.
-## The blocked reset discards the colony, like a confirmed delete.
-func _blocked_reset_discards_colony_against_quit_flush() -> void:
+## Flow 12 (PR #599 review): a blocked reset keeps the in-memory colony — it
+## may hold progress the debounced save never reached — but latches persist()
+## off, so the quit flush (exit_game, window close, web unload -> persist(true))
+## cannot write it over the live save a newer save may have replaced while the
+## menu was up. The explicit Save refuses honestly, and a successful Load Game
+## lifts the latch so saving resumes.
+func _blocked_reset_keeps_colony_and_latches_persist() -> void:
 	print("")
-	print("--- blocked reset discards the colony against the quit flush (PR #599 review) ---")
+	print("--- blocked reset keeps the colony and latches persist (PR #599 review) ---")
 	_reset_session("bottom")
 	game_state.save_game(_previous_colony_save())
 	if not assert_true(main.load_saved_game(),
@@ -513,12 +516,83 @@ func _blocked_reset_discards_colony_against_quit_flush() -> void:
 	if not assert_true(_events_mention("could not be backed up"),
 			"fixture: the gate blocked the reset over the newer save"):
 		return
-	assert_false(main.has_persistable_colony(),
-		"the blocked reset discards the in-memory colony")
+	assert_true(main.has_persistable_colony(),
+		"the blocked reset keeps the in-memory colony")
+	main.save_game()
+	assert_true(_events_mention("Save refused while the reset is blocked"),
+		"the explicit Save refuses while the gate blocks instead of claiming a save")
+	assert_eq(_read_text(SAVE_PATH), live_text,
+		"the refused save leaves the live save byte-identical")
 	# The flush exit_game(), window close, and the web unload all run.
 	main.persist(true)
 	assert_eq(_read_text(SAVE_PATH), live_text,
-		"the quit flush does not write the stale colony over the live save")
+		"the quit flush does not write the colony over the live save")
+
+	# A successful Load Game lifts the latch: the loaded colony saves again.
+	if not assert_true(main.load_saved_game(),
+			"fixture: Load Game succeeds after the blocked reset"):
+		return
+	main.persist(true)
+	assert_eq(int(autoload_state.load_game().get("tick", -1)), PREVIOUS_TICK + 1,
+		"saving resumes once the block lifts")
+
+
+## Flow 13 (PR #599 review): the Delete Save confirmation must not unlink a
+## save whose identity it cannot verify. On desktop a save file that exists
+## but cannot be read fingerprints "" — the same reading as an absent slot —
+## and removing a directory entry needs no read permission, so a replacement
+## that became unreadable while the dialog was open must cancel, not delete.
+## (Platforms without chmod skip the scenario.)
+func _confirm_after_an_unverifiable_replace_cancels() -> void:
+	print("")
+	print("--- confirm after an unverifiable replace cancels (PR #599 review) ---")
+	_reset_session("bottom")
+	game_state.save_game(_previous_colony_save())
+	var autoload_state := _autoload_game_state()
+	var previous_hook: Callable = autoload_state._copy_write_hook
+	autoload_state._copy_write_hook = func(_tmp_path: String, _content: String) -> bool: return false
+	main.show_startup_menu()
+	main.select_startup_anchor("bottom")
+	main._on_startup_new_game()
+	await process_frame
+	if not assert_true(main.startup_delete_button.visible,
+			"fixture: the gate blocked and revealed the delete escape"):
+		autoload_state._copy_write_hook = previous_hook
+		return
+	main._on_delete_save_pressed()
+	var delete_button: Button = main.delete_confirm_panel.find_child(
+		"DeleteConfirmDelete", true, false) as Button
+	if not assert_not_null(delete_button,
+			"fixture: the confirmation opens over the warned save"):
+		autoload_state._copy_write_hook = previous_hook
+		return
+
+	# A different save replaces the warned one, then becomes unreadable: the
+	# slot exists but its fingerprint cannot be verified.
+	var replacement := _previous_colony_save()
+	replacement["tick"] = PREVIOUS_TICK + 1
+	game_state.save_game(replacement)
+	var replacement_text := _read_text(SAVE_PATH)
+	if not _chmod_save(false):
+		print("SKIP: chmod unavailable; cannot make the save unreadable here")
+		autoload_state._copy_write_hook = previous_hook
+		return
+
+	delete_button.pressed.emit()
+	autoload_state._copy_write_hook = previous_hook
+	# Readability goes back before any teardown touches the file.
+	_chmod_save(true)
+
+	assert_true(FileAccess.file_exists(SAVE_PATH),
+		"the unverifiable save is not unlinked")
+	assert_eq(_read_text(SAVE_PATH), replacement_text,
+		"the unverifiable save's content is untouched")
+	assert_true(_events_mention("The save changed since this warning"),
+		"the notice says nothing was deleted")
+	assert_false(_events_mention("Save deleted"),
+		"the notice does not claim a deletion")
+	assert_eq(autoload_state.list_backups().size(), 0,
+		"the cancelled delete creates no backup")
 
 
 ## Put the session in a known startup state: bottom anchor, no colony in
@@ -531,6 +605,7 @@ func _reset_session(anchor: String) -> void:
 	main.state = {}
 	main.game_active = false
 	main._delete_save_revealed = false
+	main._reset_gate_blocked = false
 	game_state.clear_game()
 	_delete_suite_backups()
 	main.refresh_save_action_buttons()
@@ -540,6 +615,15 @@ func _reset_session(anchor: String) -> void:
 ## node; the two share user:// files but not hook overrides (issue #594).
 func _autoload_game_state() -> Node:
 	return root.get_node("GameState")
+
+
+## chmod the live save to 000 (exists but unreadable) or back to 644. The
+## unreadable file is how a desktop save exists with no verifiable fingerprint;
+## removal needs no read permission, which is exactly what the Delete Save
+## guard must not exploit. Returns false where chmod is unavailable.
+func _chmod_save(readable: bool) -> bool:
+	var mode := "644" if readable else "000"
+	return OS.execute("chmod", [mode, ProjectSettings.globalize_path(SAVE_PATH)]) == 0
 
 
 ## Delete only the backup files the suite itself wrote. The developer's
