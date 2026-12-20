@@ -675,18 +675,17 @@ jobs:
             echo "::error::Release ${{ env.RELEASE_TAG }} is missing expected assets — aborting publish"
             exit 1
           fi
-          # A mismatch is only fatal when this run could have produced the mix.
-          # When the release already carried the complete set, a failed rerun
-          # deliberately kept those live downloads (#596): warn, keep the
-          # downloads online, and let a successful rerun reconcile them.
+          # Fatal only when this run could have produced the mix: a release
+          # already complete before the run keeps its downloads online (#596)
+          # even when some archives differ, until a rerun reconciles them.
           if [ "${#MISMATCHES[@]}" -gt 0 ]; then
             if [ "${COMPLETE_BEFORE:-0}" = "1" ]; then
               for reason in "${MISMATCHES[@]}"; do
                 echo "::warning::$reason"
               done
-              echo "::warning::${{ env.RELEASE_TAG }} keeps the earlier build's archives this failed rerun could not replace — downloads stay online; re-run this workflow to reconcile every asset with one build"
+              echo "::warning::${{ env.RELEASE_TAG }} keeps downloads online with its complete asset set, but some attached archives still serve the earlier build's bytes — re-run this workflow to reconcile every asset with one build"
               # Exit here so the success line below cannot report a tolerated mix as verified.
-              echo "Digest mismatches above are tolerated on the keep path: ${{ env.RELEASE_TAG }} serves its earlier complete asset set, not this run's build"
+              echo "Digest mismatches above are tolerated on the keep path: the release was complete before this run, so its downloads stay online even though some archives differ from this run's staged builds"
               exit 0
             else
               for reason in "${MISMATCHES[@]}"; do

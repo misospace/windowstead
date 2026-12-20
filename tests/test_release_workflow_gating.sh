@@ -686,8 +686,8 @@ run_publish_case "failed rerun onto a complete release" nonzero
 assert_state "failed rerun onto a complete release" "${ALL_ASSETS[@]}"
 grep -qF 'already carried the complete asset set' "$SIM/stdout" \
   || fail "failed rerun onto a complete release: the rollback deleted instead of keeping the published set"
-grep -qF 'keeps the earlier build' "$SIM/stdout" \
-  || fail "failed rerun onto a complete release: verification did not warn about the kept earlier-build archives"
+grep -qF 'keeps downloads online' "$SIM/stdout" \
+  || fail "failed rerun onto a complete release: verification did not warn that the kept archives stay online with earlier-build bytes"
 grep -qF 'tolerated on the keep path' "$SIM/stdout" \
   || fail "failed rerun onto a complete release: verification did not state that digest mismatches were tolerated"
 if grep -qF 'aborting publish' "$SIM/stdout"; then
@@ -697,6 +697,27 @@ if grep -qF 'verified by content digest' "$SIM/stdout"; then
   fail "failed rerun onto a complete release: verification claimed digest verification despite the mismatch warnings"
 fi
 echo "OK: a failed rerun onto a complete release leaves the published asset set intact"
+
+# The same keep path when an upload reports success while the attached archive
+# keeps another build's bytes (#603 gate): the release was complete before the
+# run, so the mix is tolerated and the downloads stay online — but the log must
+# not claim a failed rerun or digest verification.
+seed_state "${ALL_ASSETS[@]}"
+export FAKE_GH_UPLOAD_FAIL="" FAKE_GH_DETACH_ON_FAIL=0 FAKE_GH_VIEW_FAIL=0 FAKE_GH_STALE_SUCCESS="windowstead-web.zip"
+run_publish_case "silent stale success onto a complete release" zero
+assert_state "silent stale success onto a complete release" "${ALL_ASSETS[@]}"
+assert_serving "silent stale success onto a complete release" windowstead-web.zip "$OLD_DIGEST"
+grep -qF 'windowstead-web.zip serves different bytes than this run staged' "$SIM/stdout" \
+  || fail "silent stale success onto a complete release: verification did not name the archive that kept another build's bytes"
+grep -qF 'tolerated on the keep path' "$SIM/stdout" \
+  || fail "silent stale success onto a complete release: verification did not state that the mix was tolerated"
+if grep -qF 'verified by content digest' "$SIM/stdout"; then
+  fail "silent stale success onto a complete release: verification claimed digest verification despite the tolerated mix"
+fi
+if grep -qF 'failed rerun' "$SIM/stdout"; then
+  fail "silent stale success onto a complete release: verification claimed a failed rerun when every upload reported success"
+fi
+echo "OK: a silent stale success onto a complete release stays green without claiming a failed rerun or verification"
 
 # The same rerun failing mid-loop, after --clobber already replaced one
 # archive, still leaves all four assets attached.
