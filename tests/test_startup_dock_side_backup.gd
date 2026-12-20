@@ -34,8 +34,10 @@ extends "res://tests/test_case.gd"
 ## ever renames onto a destination a file, directory, or link occupies —
 ## while the replay probe journals at a per-run temp path, cleanup touches
 ## only suite-owned files, ownership is recorded and verified only from
-## successful byte reads, and an existing directory that cannot be opened
-## fails recovery instead of passing as a no-op (PR #607 review).
+## successful byte reads, an existing directory that cannot be opened
+## fails recovery instead of passing as a no-op, and setup refuses a root
+## holding backup-prefixed directories because no stash can hide them from
+## production pruning (PR #607 review).
 
 const SAVE_PATH := "user://windowstead.save"
 const SETTINGS_PATH := "user://windowstead.settings"
@@ -73,6 +75,17 @@ var main: Node
 
 
 func run_tests() -> void:
+	# A backup-prefixed DIRECTORY at the root is the one foreign entry the
+	# stash and quarantine cannot hide: list_backups() includes it and
+	# pruning removes oldest entries beyond MAX_BACKUPS. Refuse the run
+	# before touching anything rather than let a backup-creating action
+	# prune the developer's directory (PR #607 review).
+	var blocked_dirs := _foreign_backup_directories()
+	if not blocked_dirs.is_empty():
+		print("SETUP FAILED: backup-prefixed directories at the root cannot be hidden from production pruning: %s" % ", ".join(blocked_dirs))
+		quit(1)
+		return
+
 	# Return leftovers BEFORE stashing so they merge into the stash and stay
 	# hidden for the whole run: a leftover returned after stashing would sit
 	# visible at the root, where the suite's backup cleanup could remove it
@@ -152,6 +165,7 @@ func run_tests() -> void:
 	_unreadable_backups_cannot_be_claimed()
 	_unopenable_suite_directories_fail_recovery()
 	_quarantine_recovery_returns_leftovers_and_reports_incomplete()
+	_backup_prefixed_directories_are_refused()
 
 	_delete_suite_backups()
 	# This run's isolated backups go back to the root before the stash return
@@ -1344,6 +1358,37 @@ func _quarantine_recovery_returns_leftovers_and_reports_incomplete() -> void:
 	_delete_probe_backup_if_mine(leftover_name, leftover_text)
 
 
+## A backup-prefixed directory at the root is the one foreign entry neither
+## the stash nor quarantine can hide: list_backups() counts it and pruning
+## removes oldest entries beyond MAX_BACKUPS, so setup refuses such a root
+## and isolation must refuse it too (PR #607 review).
+func _backup_prefixed_directories_are_refused() -> void:
+	print("")
+	print("--- backup-prefixed root directories are refused (PR #607 review) ---")
+	var dir := DirAccess.open("user://")
+	if not assert_true(dir != null, "fixture: user:// directory openable"):
+		return
+	var blocked_name := _reserve_probe_backup_name("blocked-dir")
+	if not assert_true(not blocked_name.is_empty(),
+			"fixture: a free blocked-directory probe name was reserved"):
+		return
+	if not assert_true(dir.make_dir(blocked_name) == OK,
+			"fixture: backup-prefixed directory created at the root"):
+		return
+	assert_true(_foreign_backup_directories().has(blocked_name),
+			"a backup-prefixed root directory is reported as unhideable")
+	assert_true(game_state.list_backups().has("user://%s" % blocked_name),
+			"production list_backups() sees the directory: pruning can reach it")
+	assert_false(_isolate_foreign_backups(),
+			"isolation refuses a root the stash cannot fully hide")
+	assert_false(DirAccess.dir_exists_absolute("user://" + ISOLATION_DIR_NAME),
+			"the refused isolation leaves no directory behind")
+	assert_true(dir.remove(blocked_name) == OK, "fixture: the probe directory is removed")
+	assert_true(_isolate_foreign_backups(),
+			"isolation succeeds once the root holds no blocked directory")
+	assert_true(_restore_isolated_backups(), "the isolation return completed")
+
+
 ## Remove only the probe fixtures this run recorded, each verified to still hold
 ## the exact bytes the suite wrote, and free the probe stash directories the
 ## suite created once their tracked files are gone. Entries the suite did not
@@ -1605,6 +1650,25 @@ func _backup_file_names(dir: DirAccess) -> Array[String]:
 	return names
 
 
+## Bare names of backup-prefixed entries at the root that are directories:
+## list_backups() counts them and pruning can remove them, but the stash and
+## quarantine move files only, so nothing can hide them from production
+## pruning (PR #607 review).
+func _foreign_backup_directories() -> Array[String]:
+	var names: Array[String] = []
+	var dir := DirAccess.open("user://")
+	if dir == null:
+		return names
+	dir.list_dir_begin()
+	var entry := dir.get_next()
+	while entry != "":
+		if entry.begins_with(BACKUP_PREFIX) and dir.current_is_dir():
+			names.append(entry)
+		entry = dir.get_next()
+	dir.list_dir_end()
+	return names
+
+
 ## True when a rename onto this path would land on anything: a file, a
 ## directory, or a link — a dangling link included, which the exists()
 ## helpers miss while a rename silently replaces it (PR #607 review).
@@ -1622,7 +1686,8 @@ func _path_is_occupied(path: String) -> bool:
 ## Isolation lasts until the teardown restore, so isolated files never meet
 ## a later test's zero-backup assertion and a crashed run's leftover heals
 ## at the next successful teardown. Returns false when the directory is a
-## link, cannot be created, or a move fails — a failed move rolls the
+## link, a backup-prefixed directory at the root cannot be quarantined, the
+## directory cannot be created, or a move fails — a failed move rolls the
 ## partial isolation back, leaving the root inventory untouched, and the
 ## caller must then skip the action rather than let pruning reach the root.
 func _isolate_foreign_backups() -> bool:
@@ -1633,6 +1698,11 @@ func _isolate_foreign_backups() -> bool:
 		# Moving through a linked path would file developer data in a
 		# directory the suite does not control (PR #607 review).
 		print("ISOLATION FAILED: %s is a link, not a suite-controlled directory" % ISOLATION_DIR_NAME)
+		return false
+	if not _foreign_backup_directories().is_empty():
+		# Quarantine cannot file directories, so a backup-prefixed one at
+		# the root would stay visible to pruning during the action.
+		print("ISOLATION FAILED: a backup-prefixed directory at the root cannot be quarantined")
 		return false
 	var mk := dir.make_dir(ISOLATION_DIR_NAME)
 	if mk != OK and mk != ERR_ALREADY_EXISTS:
