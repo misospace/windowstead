@@ -126,6 +126,33 @@ func run_tests() -> void:
 			"every stashed backup returned to the root where the game can see it")
 	assert_false(FileAccess.file_exists(_pending_snapshot_path()),
 			"the teardown restore cleared the crash-recovery journal")
+	# Last, once the stash is consumed and the developer's originals are back
+	# at the root: a tampered real stash must be reported, not relocated.
+	_return_refuses_unexpected_stash_entries()
+
+
+## An entry inside the suite's own stash that does not carry the backup
+## prefix means the stash was tampered with: the return leaves it exactly
+## where it is and reports itself incomplete rather than moving an unrelated
+## file to the root (PR #607 review).
+func _return_refuses_unexpected_stash_entries() -> void:
+	print("")
+	print("--- the return refuses unexpected stash entries (PR #607 review) ---")
+	var dir := DirAccess.open("user://")
+	if dir == null or DirAccess.open("user://" + STASH_DIR_NAME) != null:
+		return
+	if not assert_true(dir.make_dir(STASH_DIR_NAME) == OK,
+			"fixture: real stash directory created for the tamper probe"):
+		return
+	_write_text("user://%s/not-a-backup.txt" % STASH_DIR_NAME, "unrelated file")
+	assert_false(_return_stashed_backups(),
+			"an unexpected entry in the real stash makes the return incomplete")
+	assert_eq(_read_text("user://%s/not-a-backup.txt" % STASH_DIR_NAME), "unrelated file",
+			"the unexpected stash entry is left exactly where it was")
+	var tampered := DirAccess.open("user://" + STASH_DIR_NAME)
+	if tampered != null:
+		tampered.remove("not-a-backup.txt")
+	dir.remove(STASH_DIR_NAME)
 
 
 ## Startup menu, an existing save on disk: switching bottom -> right must
@@ -450,6 +477,32 @@ func _stash_return_resolves_root_collision() -> void:
 				"the root link still resolves to the stashed backup")
 		_clear_probe_fixtures()
 
+		# The stash path itself linked to another directory: the return must
+		# not relocate the unrelated files it points at (PR #607 review).
+		var link_target_dir := "stash_link_target_suite_stash"
+		if not assert_true(dir.make_dir(link_target_dir) == OK,
+				"fixture: link target directory created"):
+			return
+		_write_text("user://%s/foreign.txt" % link_target_dir, "unrelated file")
+		var dir_link_output: Array = []
+		var dir_link_code := OS.execute("ln",
+				["-s", ProjectSettings.globalize_path("user://" + link_target_dir),
+						ProjectSettings.globalize_path("user://" + PROBE_STASH_DIR_NAME)],
+				dir_link_output)
+		if not assert_true(dir_link_code == 0,
+				"fixture: stash path symlinked to another directory", str(dir_link_output)):
+			_clear_probe_fixtures()
+			return
+		assert_false(_return_stashed_backups(PROBE_STASH_DIR_NAME),
+				"a symlinked stash path is refused")
+		assert_eq(_read_text("user://%s/foreign.txt" % link_target_dir), "unrelated file",
+				"files behind a linked stash path are never relocated")
+		_clear_probe_fixtures()
+		var link_target := DirAccess.open("user://" + link_target_dir)
+		if link_target != null:
+			link_target.remove("foreign.txt")
+			dir.remove(link_target_dir)
+
 
 ## A refused stash must leave the root inventory exactly as the capture
 ## journaled it: every file the failed attempt already moved goes back, so a
@@ -570,6 +623,11 @@ func _clear_probe_fixtures() -> void:
 	if dir == null:
 		return
 	DirAccess.remove_absolute(ProjectSettings.globalize_path("user://%s" % PROBE_FILE_NAME))
+	if dir.is_link(PROBE_STASH_DIR_NAME):
+		# A link stands in for someone else's directory: unlink it, never
+		# enumerate and remove through it (PR #607 review).
+		dir.remove(PROBE_STASH_DIR_NAME)
+		return
 	var stash := DirAccess.open("user://%s" % PROBE_STASH_DIR_NAME)
 	if stash != null:
 		stash.list_dir_begin()
@@ -666,6 +724,11 @@ func _stash_preexisting_backups(stash_dir_name := STASH_DIR_NAME) -> bool:
 	var dir := DirAccess.open("user://")
 	if dir == null:
 		return false
+	if dir.is_link(stash_dir_name):
+		# Moving through a linked stash path would file developer data in a
+		# directory the suite does not control (PR #607 review).
+		print("STASH FAILED: %s is a link, not a suite-controlled directory" % stash_dir_name)
+		return false
 	var mk := dir.make_dir(stash_dir_name)
 	if mk != OK and mk != ERR_ALREADY_EXISTS:
 		print("STASH FAILED: cannot create %s (%s)" % [stash_dir_name, error_string(mk)])
@@ -709,14 +772,20 @@ func _unstash_moved_backups(moved: Array[String], stash_dir_name := STASH_DIR_NA
 ## Move every stashed file back to the root. Returns false when anything
 ## stays behind or a leftover could not be verified: the caller must surface
 ## an incomplete return, because files still in the stash are backups the game
-## cannot see (PR #607 review).
+## cannot see (PR #607 review). A linked stash path is refused outright — it
+## would relocate whatever the link points at — and unexpected (non-backup)
+## entries in the real stash are left in place, never relocated (PR #607
+## review).
 func _return_stashed_backups(stash_dir_name := STASH_DIR_NAME) -> bool:
-	var stash := DirAccess.open("user://" + stash_dir_name)
-	if stash == null:
-		return true
 	var root_dir := DirAccess.open("user://")
 	if root_dir == null:
 		return false
+	if root_dir.is_link(stash_dir_name):
+		print("STASH FAILED: %s is a link, not the suite's stash directory; refusing to touch it" % stash_dir_name)
+		return false
+	var stash := DirAccess.open("user://" + stash_dir_name)
+	if stash == null:
+		return true
 	var names: Array[String] = []
 	stash.list_dir_begin()
 	var entry := stash.get_next()
@@ -727,6 +796,10 @@ func _return_stashed_backups(stash_dir_name := STASH_DIR_NAME) -> bool:
 	stash.list_dir_end()
 	var complete := true
 	for name in names:
+		if stash_dir_name == STASH_DIR_NAME and not name.begins_with(BACKUP_PREFIX):
+			print("STASH NOTE: unexpected entry %s in the suite stash; leaving it in place" % name)
+			complete = false
+			continue
 		var root_path := "user://" + name
 		if FileAccess.file_exists(root_path):
 			var stash_path := "user://%s/%s" % [stash_dir_name, name]
