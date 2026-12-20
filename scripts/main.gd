@@ -979,6 +979,8 @@ func bootstrap_state(expected_fingerprint: String = RESET_BIND_NONE) -> bool:
 	# A gated reset passes the fingerprint of the save it backed up: if the
 	# slot was replaced while this colony was being built, discard the build
 	# and keep persist() latched instead of overwriting an un-backupped save.
+	# On web this check and the persist below are one synchronous sequence no
+	# other tab can split; the desktop cross-process window would need an OS lock.
 	if expected_fingerprint != RESET_BIND_NONE \
 			and GameState.live_save_fingerprint() != expected_fingerprint:
 		state = {}

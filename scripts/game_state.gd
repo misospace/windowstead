@@ -863,8 +863,9 @@ func delete_live_save(expected_fingerprint: String) -> bool:
 
 ## Rename is atomic, so verifying the fingerprint after moving the save to a
 ## staging name binds the unlink to the identity instead of racing it; the
-## web branch needs none of this because tabs serialize localStorage writes
-## around this synchronous call sequence (PR #599 review).
+## rollback only restores a vacated live path, never over a newer replacement.
+## The web branch needs none of this because tabs serialize localStorage
+## writes around this synchronous call sequence (PR #599 review).
 func _remove_verified_save(expected_fingerprint: String) -> bool:
 	_delete_staging_counter += 1
 	var save_path := ProjectSettings.globalize_path(SAVE_PATH)
@@ -875,8 +876,13 @@ func _remove_verified_save(expected_fingerprint: String) -> bool:
 	if DirAccess.rename_absolute(save_path, staging) != OK:
 		return false
 	if FileAccess.get_md5(staging) != expected_fingerprint:
-		if DirAccess.rename_absolute(staging, save_path) != OK:
-			push_warning("Verified delete aborted; %s could not be renamed back and stays at %s" % [save_path, staging])
+		# Rollback never replaces an occupied live path: whatever recreated it
+		# is newer than the moved file and stays byte-identical, which leaves
+		# the moved file at the staging path for a later run or the player.
+		if not FileAccess.file_exists(save_path) \
+				and DirAccess.rename_absolute(staging, save_path) == OK:
+			return false
+		push_warning("Verified delete aborted; %s stays at %s instead of replacing the live path" % [staging, save_path])
 		return false
 	return DirAccess.remove_absolute(staging) == OK
 
