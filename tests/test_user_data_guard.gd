@@ -34,6 +34,7 @@ func run_tests() -> void:
 	_zero_byte_captures_restore_verbatim()
 	_non_backup_restore_leaves_backups_alone()
 	_owned_restore_leaves_foreign_backups_alone()
+	_missing_backups_are_recreated_without_touching_the_rest()
 	_stash_owned_journal_leaves_backups_alone()
 	_interrupted_run_recovers_from_journal()
 	_malformed_journal_is_discarded_unapplied()
@@ -194,6 +195,35 @@ func _owned_restore_leaves_foreign_backups_alone() -> void:
 	restore_user_data(captured)
 	assert_false(FileAccess.file_exists(FIXTURE_BACKUP_NEW),
 			"the full restore still cleans up the run-created backup")
+	# An occupied owned destination keeps the file it holds: the captured
+	# content must not overwrite what a developer put there.
+	_write_user_text(FIXTURE_BACKUP_A, "DEVELOPER-COPY")
+	restore_owned_user_data(captured, [FIXTURE_BACKUP_A])
+	assert_eq(_read_user_text(FIXTURE_BACKUP_A), "DEVELOPER-COPY",
+			"an occupied owned destination is not overwritten")
+
+
+## The journal's backup inventory is applied as a rescue: a captured backup
+## that is missing comes back, a backup that is there keeps its bytes, and a
+## root backup the capture never held is never deleted (PR #607 review).
+func _missing_backups_are_recreated_without_touching_the_rest() -> void:
+	print("")
+	print("--- missing captured backups are recreated, the rest untouched (PR #607 review) ---")
+	_write_user_text(FIXTURE_BACKUP_A, "BACKUP-A")
+	_write_user_text(FIXTURE_BACKUP_B, "BACKUP-B")
+	var captured := capture_user_data()
+	# The interrupted run deleted one captured backup, the developer changed
+	# the bytes of the other, and imported a third backup.
+	_remove_user_path(FIXTURE_BACKUP_A)
+	_write_user_text(FIXTURE_BACKUP_B, "DEVELOPER-BYTES")
+	_write_user_text(FIXTURE_BACKUP_NEW, "BACKUP-NEW")
+	_apply_missing_backups(captured)
+	assert_eq(_read_user_text(FIXTURE_BACKUP_A), "BACKUP-A",
+			"a captured backup that is missing comes back")
+	assert_eq(_read_user_text(FIXTURE_BACKUP_B), "DEVELOPER-BYTES",
+			"a captured backup that is there keeps its bytes")
+	assert_true(FileAccess.file_exists(FIXTURE_BACKUP_NEW),
+			"a root backup the capture never held is not deleted")
 
 
 ## A stash-owned journal holds no backup inventory: the replay leaves every

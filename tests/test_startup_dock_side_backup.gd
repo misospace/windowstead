@@ -38,10 +38,10 @@ extends "res://tests/test_case.gd"
 ## that cannot be opened fails recovery instead of passing as a no-op,
 ## setup refuses a root holding backup-prefixed directories because no stash
 ## can hide them from production pruning, startup replay recovers the player
-## files but never touches a backup, and the nested round-trips restore only
-## the backups the suite owns — every link fixture takes a freshly reserved
-## name so ln -s can never drop a link inside a developer's directory
-## (PR #607 review).
+## files and keeps the backups that are on disk, and the nested round-trips
+## restore only the backups the suite owns, never overwriting an occupied
+## name — every link fixture takes a freshly reserved name so ln -s can never
+## drop a link inside a developer's directory (PR #607 review).
 
 const SAVE_PATH := "user://windowstead.save"
 const SETTINGS_PATH := "user://windowstead.settings"
@@ -78,12 +78,12 @@ var game_state: Node
 var main: Node
 
 
-## Startup replay must leave backups alone for this suite: it owns them
-## byte-exactly, and a journal left by an interrupted run of an earlier
-## version carries no stash-ownership flag — the shared replay would delete
-## every root backup the capture never held and rewrite captured ones from
-## decoded text, before setup can stash anything (PR #607 review).
-func _journal_replay_preserves_backups() -> bool:
+## Startup replay must keep the backups that are on disk for this suite: it
+## owns them byte-exactly, and a journal left by an interrupted run of an
+## earlier version carries no stash-ownership flag — the shared replay would
+## delete every root backup the capture never held and rewrite captured ones
+## from decoded text, before setup can stash anything (PR #607 review).
+func _journal_replay_keeps_existing_backups() -> bool:
 	return true
 
 
@@ -167,6 +167,7 @@ func run_tests() -> void:
 	await _captured_user_data_restores_verbatim()
 	await _zero_byte_user_files_restore_verbatim()
 	_stash_return_resolves_root_collision()
+	_stashed_links_are_never_dropped_as_duplicates()
 	_stash_refusal_rolls_back_partial_moves()
 	_probe_cleanup_leaves_foreign_entries_alone()
 	_journal_replay_honors_stash_ownership()
@@ -425,6 +426,14 @@ func _captured_user_data_restores_verbatim() -> void:
 	if not assert_false(FileAccess.file_exists(SAVE_PATH),
 			"fixture: save cleared after capture"):
 		return
+	# The restore recreates the suite's own backups, and only where they are
+	# missing: a file a developer put at one of those names must not be
+	# overwritten, so the round-trip fails on such a collision (PR #607
+	# review).
+	for backup_path in expected_backups:
+		if not assert_false(FileAccess.file_exists(String(backup_path)),
+				"the owned restore destination is free: %s" % String(backup_path).get_file()):
+			return
 
 	restore_owned_user_data(captured, [first_backup, second_backup])
 	assert_eq(_read_text(SAVE_PATH), expected_save,
@@ -700,6 +709,52 @@ func _stash_return_resolves_root_collision() -> void:
 		_clear_probe_fixtures()
 
 
+## A stashed link is never dropped as a duplicate (PR #607 review): a link
+## resolves to its target, so matching bytes do not make it the same file as
+## the root copy, and the developer's own link must survive the return.
+func _stashed_links_are_never_dropped_as_duplicates() -> void:
+	print("")
+	print("--- stashed links are never dropped as duplicates (PR #607 review) ---")
+	var dir := DirAccess.open("user://")
+	if not assert_true(dir != null, "fixture: user:// directory openable"):
+		return
+	_clear_probe_fixtures()
+	var probe_stash := _reserve_probe_dir(PROBE_STASH_DIR_NAME)
+	var backup_name := _reserve_probe_backup_name("stashed-link")
+	var target_name := _reserve_probe_name("stashed-link-target")
+	if not assert_true(not probe_stash.is_empty() and not backup_name.is_empty()
+			and not target_name.is_empty(),
+			"fixture: free stashed-link probe names were reserved"):
+		return
+	if not assert_true(dir.make_dir(probe_stash) == OK,
+			"fixture: probe stash directory created"):
+		return
+	_probe_dirs[probe_stash] = true
+	var duplicate_text := "the same bytes on both sides"
+	_write_text("user://%s" % target_name, duplicate_text)
+	_write_text("user://%s" % backup_name, duplicate_text)
+	if OS.get_name() != "Windows":
+		if not assert_true(_create_link("user://%s/%s" % [probe_stash, backup_name],
+				"user://%s" % target_name),
+				"fixture: link created in the probe stash"):
+			_delete_probe_backup_if_mine(backup_name, duplicate_text)
+			_delete_probe_backup_if_mine(target_name, duplicate_text)
+			_clear_probe_fixtures()
+			return
+		assert_false(_return_stashed_backups(probe_stash),
+				"a stashed link makes the return incomplete")
+		assert_eq(_read_text("user://%s" % backup_name), duplicate_text,
+				"the root file is untouched")
+		var stash := DirAccess.open("user://" + probe_stash)
+		if assert_true(stash != null, "fixture: the probe stash is still openable"):
+			assert_true(stash.is_link(backup_name),
+					"the stashed link stays in the stash")
+			stash.remove(backup_name)
+	_delete_probe_backup_if_mine(backup_name, duplicate_text)
+	_delete_probe_backup_if_mine(target_name, duplicate_text)
+	_clear_probe_fixtures()
+
+
 ## A refused stash must leave the root inventory exactly as the capture
 ## journaled it: every file the failed attempt already moved goes back, so a
 ## crash-recovery journal replayed on the next launch can never delete a backup
@@ -859,10 +914,10 @@ func _journal_replay_honors_stash_ownership() -> void:
 ## A journal left by an interrupted run of an EARLIER version of this suite
 ## carries no stash-ownership flag: the shared replay would delete every
 ## root backup the capture never held and rewrite captured ones from decoded
-## text. This suite's startup replay recovers the player files and leaves
-## every backup exactly as it is on disk — a backup the developer imported
-## after the capture survives, and a captured backup keeps the bytes it holds
-## now (PR #607 review).
+## text. This suite's startup replay recovers the player files and keeps the
+## backups that are on disk — a backup the developer imported after the
+## capture survives, a captured backup keeps the bytes it holds now, and a
+## captured backup the interrupted run deleted comes back (PR #607 review).
 func _journal_replay_preserves_backups_for_this_suite() -> void:
 	print("")
 	print("--- journal replay preserves backups for this suite (PR #607 review) ---")
@@ -872,11 +927,14 @@ func _journal_replay_preserves_backups_for_this_suite() -> void:
 	_delete_suite_backups()
 	_clear_probe_fixtures()
 	var captured_name := _reserve_probe_backup_name("legacy-journal")
+	var deleted_name := _reserve_probe_backup_name("deleted-mid-run")
 	var imported_name := _reserve_probe_backup_name("imported-mid-run")
-	if not assert_true(not captured_name.is_empty() and not imported_name.is_empty(),
+	if not assert_true(not captured_name.is_empty() and not deleted_name.is_empty()
+			and not imported_name.is_empty(),
 			"fixture: free legacy-journal probe names were reserved"):
 		return
 	_write_text("user://%s" % captured_name, "captured backup bytes")
+	_write_text("user://%s" % deleted_name, "captured backup the run deleted")
 	_write_text("user://%s" % imported_name, "backup imported after the capture")
 	var probe_journal := OS.get_temp_dir().path_join(
 			"windowstead-test-dock-side-legacy-journal-%d.json" % OS.get_process_id())
@@ -890,22 +948,30 @@ func _journal_replay_preserves_backups_for_this_suite() -> void:
 		"settings": false,
 		"undo": false,
 		"undo_stage": false,
-		"backups": {"user://%s" % captured_name: "captured backup bytes"},
+		"backups": {
+			"user://%s" % captured_name: "captured backup bytes",
+			"user://%s" % deleted_name: "captured backup the run deleted",
+		},
 	}))
 	journal_file.close()
 	# The developer swapped the captured backup's bytes after the capture: a
-	# replay that rewrites it from decoded text would corrupt them.
+	# replay that rewrites it from decoded text would corrupt them. The
+	# interrupted run deleted the other captured backup.
 	_write_text("user://%s" % captured_name, "developer bytes after the capture")
+	dir.remove(deleted_name)
 	_recover_pending_user_data(probe_journal)
 	assert_eq(_read_text(SAVE_PATH), "SAVE-TRAMPLED-BY-INTERRUPTED-RUN",
 			"replay restored the journaled player files")
 	assert_eq(_read_text("user://%s" % captured_name), "developer bytes after the capture",
 			"a captured backup is not rewritten from decoded text")
+	assert_eq(_read_text("user://%s" % deleted_name), "captured backup the run deleted",
+			"a captured backup the interrupted run deleted comes back")
 	assert_eq(_read_text("user://%s" % imported_name), "backup imported after the capture",
 			"a root backup the capture never held is not deleted")
 	assert_false(FileAccess.file_exists(probe_journal),
 			"the probe journal was consumed")
 	_delete_probe_backup_if_mine(captured_name, "developer bytes after the capture")
+	_delete_probe_backup_if_mine(deleted_name, "captured backup the run deleted")
 	_delete_probe_backup_if_mine(imported_name, "backup imported after the capture")
 	_clear_probe_fixtures()
 
@@ -2139,6 +2205,13 @@ func _return_stashed_backups(stash_dir_name := STASH_DIR_NAME) -> bool:
 			continue
 		if FileAccess.file_exists(root_path):
 			var stash_path := "user://%s/%s" % [stash_dir_name, name]
+			if stash.is_link(name):
+				# A link resolves to its target: matching bytes do not make it
+				# the same file as the root copy, so it is never dropped as a
+				# duplicate (PR #607 review).
+				print("STASH NOTE: %s is a link; keeping it in the stash" % name)
+				complete = false
+				continue
 			var stash_bytes: Variant = _read_file_bytes(stash_path)
 			if typeof(stash_bytes) != TYPE_PACKED_BYTE_ARRAY:
 				# Unreadable stash copy: cannot verify it, so keep it as a leftover.
