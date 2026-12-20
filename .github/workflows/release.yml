@@ -495,6 +495,7 @@ jobs:
       # failed export can never leave the release published with a missing
       # platform asset.
       - name: Upload release assets
+        id: upload-assets
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
         shell: bash
@@ -522,6 +523,18 @@ jobs:
             echo "::error::Could not list the assets already on ${{ env.RELEASE_TAG }} — refusing to upload: a failed rollback could not tell leftovers it must sweep apart from live downloads it must keep"
             exit 1
           fi
+          # Whether the release carried the complete set before this run touched
+          # it. Exported before the first upload so the digest verification can
+          # tell a keep-path rerun's earlier-build assets apart from a mix this
+          # run itself produced.
+          COMPLETE_BEFORE=1
+          for asset in "${ASSETS[@]}"; do
+            name="$(basename "$asset")"
+            if ! printf '%s\n' "$PRE_EXISTING" | grep -qxF -e "$name"; then
+              COMPLETE_BEFORE=0
+            fi
+          done
+          echo "complete_before=$COMPLETE_BEFORE" >> "$GITHUB_OUTPUT"
           # Roll back to an asset-free release if an upload fails while the
           # release was not already complete, so a partial asset set is never
           # left published (#453). Every expected asset name is deleted
@@ -537,14 +550,8 @@ jobs:
           # because this attempt failed. Re-running this job re-uploads
           # everything with --clobber.
           rollback_uploads() {
-            local asset name listed remaining complete_before=1
-            for asset in "${ASSETS[@]}"; do
-              name="$(basename "$asset")"
-              if ! printf '%s\n' "$PRE_EXISTING" | grep -qxF -e "$name"; then
-                complete_before=0
-              fi
-            done
-            if [ "$complete_before" -eq 1 ]; then
+            local asset name listed remaining
+            if [ "$COMPLETE_BEFORE" -eq 1 ]; then
               echo "::warning::Upload failed, but ${{ env.RELEASE_TAG }} already carried the complete asset set before this run — leaving it in place"
               # A failed --clobber upload can detach the asset it replaced, so
               # confirm the set survived and point at the fix if it did not.
@@ -596,19 +603,83 @@ jobs:
         if: ${{ always() }}
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          COMPLETE_BEFORE: ${{ steps.upload-assets.outputs.complete_before }}
         shell: bash
         run: |
           set -euo pipefail
-          RELEASE_ASSETS="$(gh release view "${{ env.RELEASE_TAG }}" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')"
+          # An empty complete_before means the upload step exited before the
+          # first upload, so the release is untouched and any digest verdict
+          # here could only contradict that failure.
+          if [ -z "${COMPLETE_BEFORE:-}" ]; then
+            echo "::warning::The upload step exited before exporting complete_before, so it uploaded nothing and left the release untouched — skipping the digest verdict; the upload step's error above is why this publish failed"
+            exit 0
+          fi
+          RELEASE_ROWS="$(gh release view "${{ env.RELEASE_TAG }}" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[] | [.name, .digest // ""] | @tsv')"
           EXPECTED=(
             "windowstead-linux.zip"
             "windowstead-windows.zip"
             "windowstead-macos.zip"
             "windowstead-web.zip"
           )
+          STAGED=(
+            "build/assets/linux/windowstead-linux.zip"
+            "build/assets/windows/windowstead-windows.zip"
+            "build/assets/macos/windowstead-macos.zip"
+            "build/assets/web/windowstead-web.zip"
+          )
+          RELEASE_NAMES="$(printf '%s\n' "$RELEASE_ROWS" | cut -f1)"
+          # Compatibility: the listing's digest exists only if the runner's
+          # preinstalled gh exposes it; hash the downloaded asset when it
+          # does not, so a schema gap cannot fail every publish.
+          download_release_digest() {
+            local name="$1" dir digest=""
+            dir="$(mktemp -d)"
+            if gh release download "${{ env.RELEASE_TAG }}" --repo "$GITHUB_REPOSITORY" \
+              --pattern "$name" --dir "$dir" --clobber >/dev/null 2>&1 && [ -s "$dir/$name" ]; then
+              digest="$(sha256sum "$dir/$name" | cut -d' ' -f1)"
+            fi
+            rm -rf "$dir"
+            printf '%s' "$digest"
+          }
+          # An asset can be attached yet serve another build's bytes: a
+          # --clobber rerun that failed part-way left this run's archives next
+          # to an earlier build's untouched ones, and names alone cannot see
+          # that (#603). Compare each attached asset's content digest against
+          # this run's staged archive instead.
+          MISMATCHES=()
+          for i in "${!EXPECTED[@]}"; do
+            expected="${EXPECTED[i]}"
+            staged="${STAGED[i]}"
+            if ! printf '%s\n' "$RELEASE_NAMES" | grep -qxF -e "$expected"; then
+              continue
+            fi
+            release_digest="$(printf '%s\n' "$RELEASE_ROWS" | awk -F '\t' -v name="$expected" '$1 == name { print $2; exit }')"
+            case "$release_digest" in sha256:*) release_digest="${release_digest#sha256:}" ;; esac
+            # Only a bare sha256 hex is comparable here; a value naming another
+            # algorithm would be checked against the wrong hash, so treat it
+            # as absent and hash the downloaded bytes instead.
+            if [ -n "$release_digest" ] && ! printf '%s' "$release_digest" | grep -qE '^[0-9a-fA-F]{64}$'; then
+              release_digest=""
+            fi
+            if [ ! -s "$staged" ]; then
+              MISMATCHES+=("$expected cannot be verified against this run's build: staged archive $staged is missing or empty")
+            else
+              if [ -z "$release_digest" ]; then
+                release_digest="$(download_release_digest "$expected")"
+              fi
+              if [ -z "$release_digest" ]; then
+                MISMATCHES+=("$expected exposes no content digest and could not be downloaded — its bytes cannot be verified against $staged")
+              else
+                staged_digest="$(sha256sum "$staged" | cut -d' ' -f1)"
+                if [ "$release_digest" != "$staged_digest" ]; then
+                  MISMATCHES+=("$expected serves different bytes than this run staged (release sha256:$release_digest, staged sha256:$staged_digest) — the release mixes archives from two builds")
+                fi
+              fi
+            fi
+          done
           MISSING=0
           for expected in "${EXPECTED[@]}"; do
-            if ! printf '%s\n' "$RELEASE_ASSETS" | grep -qx "$expected"; then
+            if ! printf '%s\n' "$RELEASE_NAMES" | grep -qxF -e "$expected"; then
               echo "::error::Release asset missing from ${{ env.RELEASE_TAG }}: $expected"
               MISSING=1
             fi
@@ -617,5 +688,25 @@ jobs:
             echo "::error::Release ${{ env.RELEASE_TAG }} is missing expected assets — aborting publish"
             exit 1
           fi
-          echo "All four release assets verified on ${{ env.RELEASE_TAG }}"
+          # Fatal only when this run could have produced the mix: a release
+          # already complete before the run keeps its downloads online (#596)
+          # even when some archives differ, until a rerun reconciles them.
+          if [ "${#MISMATCHES[@]}" -gt 0 ]; then
+            if [ "${COMPLETE_BEFORE:-0}" = "1" ]; then
+              for reason in "${MISMATCHES[@]}"; do
+                echo "::warning::$reason"
+              done
+              echo "::warning::${{ env.RELEASE_TAG }} keeps downloads online with its complete asset set, but some attached archives still serve the earlier build's bytes — re-run this workflow to reconcile every asset with one build"
+              # Exit here so the success line below cannot report a tolerated mix as verified.
+              echo "Digest mismatches above are tolerated on the keep path: the release was complete before this run, so its downloads stay online even though some archives differ from this run's staged builds"
+              exit 0
+            else
+              for reason in "${MISMATCHES[@]}"; do
+                echo "::error::$reason"
+              done
+              echo "::error::Release ${{ env.RELEASE_TAG }} does not serve this run's staged builds — aborting publish; re-run this workflow to reconcile every asset with one build"
+              exit 1
+            fi
+          fi
+          echo "All four release assets on ${{ env.RELEASE_TAG }} verified by content digest"
 
