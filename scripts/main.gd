@@ -496,9 +496,8 @@ func _confirm_restore_backup() -> void:
 	# in-memory state and may persist over the restored file, but the backup
 	# can be restored again (issue #521 review).
 	if load_saved_game():
-		# The restored save replaces the one the gate blocked on, so the
-		# escape's reveal state is stale (issue #601).
-		_delete_save_revealed = false
+		# load_saved_game() clears the Delete Save reveal: the restored save
+		# replaces the one the gate blocked on (issue #601).
 		push_event("Save restored from backup: %s" % restored.get_file())
 		hide_startup_menu()
 	else:
@@ -1145,6 +1144,10 @@ func load_saved_game() -> bool:
 	GameState.clear_restore_pending()
 	apply_loaded_dock_anchor(loaded)
 	state = loaded
+	# A successful load means the save reads fine, so any earlier #594 gate
+	# block is no longer current: the Delete Save escape must not resurface
+	# from a stale reveal (PR #604 review).
+	_delete_save_revealed = false
 	game_active = true
 	# Goals, rewards, milestones, and stance live in state; just backfill
 	# any keys missing from legacy saves.

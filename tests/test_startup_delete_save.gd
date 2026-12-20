@@ -15,9 +15,10 @@ extends "res://tests/test_case.gd"
 ## settings stay on disk (issue #404), and the restore undo slot — staging
 ## for the deleted save — is discarded with it (issue #525). The button
 ## itself never sits beside a normal, unblocked flow: it is revealed only
-## once the #594 gate has blocked a reset (issue #601), and a confirmed
-## delete also discards the in-memory colony so the quit flush cannot write
-## the deleted save back (PR #604 review).
+## once the #594 gate has blocked a reset (issue #601), and the reveal ends
+## with the block: confirmed delete, successful New Game, Load Game, or
+## restore. A confirmed delete also discards the in-memory colony so the
+## quit flush cannot write the deleted save back (PR #604 review).
 ##
 ## Developer data safety (issue #521 review convention): the suite must
 ## never delete the developer's own user:// backups, the only recovery
@@ -75,6 +76,7 @@ func run_tests() -> void:
 	await _deleted_save_unblocks_new_game_when_backup_fails()
 	await _confirmed_delete_discards_the_loaded_colony()
 	await _startup_menu_dismisses_delete_confirm()
+	await _load_game_after_a_blocked_gate_rehides_the_escape()
 
 	_delete_suite_backups()
 	main.queue_free()
@@ -142,11 +144,18 @@ func _confirm_deletes_save_keeps_backups_and_settings() -> void:
 	print("--- confirm deletes the save, keeps backups and settings (issue #601) ---")
 	_reset_session("bottom")
 	game_state.save_game(_previous_colony_save())
+	# _reset_session's clear_game() deletes the settings file, so write one
+	# before capturing: an empty-vs-empty comparison would be vacuous.
+	if not assert_true(game_state.save_settings({"dock_anchor": "bottom", "tick_speed": 0}),
+			"fixture: settings file written"):
+		return
 	var backup_path: String = String(game_state.backup_save())
 	if not assert_true(not backup_path.is_empty(), "fixture: backup created"):
 		return
 	var backup_before := _read_text(backup_path)
 	var settings_before := _read_text(SETTINGS_PATH)
+	if not assert_not_empty(settings_before, "fixture: settings file has content"):
+		return
 
 	main._on_delete_save_pressed()
 	assert_true(main.delete_confirm_panel.visible,
@@ -251,9 +260,10 @@ func _confirmed_delete_discards_the_loaded_colony() -> void:
 	game_state.save_game(_previous_colony_save())
 	# The state the review described: the startup menu is up while the loaded
 	# colony stays in memory — open_startup_menu() clears game_active and
-	# leaves state alone. Set directly: the fixture save carries no tiles,
-	# and start_new_game()'s render path would need a full world.
-	main.state = game_state.load_game()
+	# leaves state alone.
+	if not assert_true(main.load_saved_game(),
+			"fixture: the colony loads through the normal path"):
+		return
 	main.game_active = false
 	if not assert_true(main.has_persistable_colony(),
 			"fixture: a loaded colony is in memory behind the startup menu"):
@@ -293,6 +303,38 @@ func _startup_menu_dismisses_delete_confirm() -> void:
 		"leaving the startup menu dismisses the pending confirmation")
 	assert_eq(_read_text(SAVE_PATH), save_before,
 		"dismissal leaves the live save byte-identical")
+
+
+## Flow 8 (PR #604 review): the reveal is a verdict on the save the gate
+## just read, not a permanent flag. After a successful Load Game the flow
+## is normal again, so reopening the startup menu (what the in-game
+## New Game/Reset buttons do) must not show the escape.
+func _load_game_after_a_blocked_gate_rehides_the_escape() -> void:
+	print("")
+	print("--- successful Load Game re-hides the escape (PR #604 review) ---")
+	_reset_session("bottom")
+	game_state.save_game(_previous_colony_save())
+	var autoload_state := _autoload_game_state()
+	var previous_hook: Callable = autoload_state._copy_write_hook
+	autoload_state._copy_write_hook = func(_tmp_path: String, _content: String) -> bool: return false
+
+	main._on_startup_new_game()
+	if not assert_true(main.startup_delete_button.visible,
+			"fixture: the blocked gate reveals the delete escape"):
+		autoload_state._copy_write_hook = previous_hook
+		return
+
+	main._on_startup_load_game()
+	autoload_state._copy_write_hook = previous_hook
+	if not assert_true(main.game_active,
+			"fixture: Load Game succeeds after the blocked gate"):
+		return
+	assert_true(autoload_state.has_live_save(),
+		"fixture: a live save still exists behind the loaded colony")
+
+	main.open_startup_menu()
+	assert_false(main.startup_delete_button.visible,
+		"a successful Load Game re-hides the escape for the reopened menu")
 
 
 ## Put the session in a known startup state: bottom anchor, no colony in
@@ -384,6 +426,12 @@ func _return_stashed_backups() -> void:
 
 
 func _previous_colony_save() -> Dictionary:
+	# The load gate measures tiles against the save's own anchor, so the
+	# fixture must carry a full bottom grid to survive Load Game.
+	var dims: Vector2i = main.grid_dims_for_dock_anchor("bottom")
+	var tiles: Array = []
+	for _i in dims.x * dims.y:
+		tiles.append({"kind": "ground", "amount": 0, "resource": "", "build_kind": ""})
 	return {
 		"tick": PREVIOUS_TICK,
 		"resources": {"wood": 42, "stone": 7, "food": 3},
@@ -391,7 +439,7 @@ func _previous_colony_save() -> Dictionary:
 		"priority_order": ["build", "haul", "gather"],
 		"colony_stance": "balanced",
 		"workers": [],
-		"tiles": [],
+		"tiles": tiles,
 		"builds": [],
 		"next_build_id": 1,
 		"events": [{"tick": 0, "text": "Colony worth deleting."}],
