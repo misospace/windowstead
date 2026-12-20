@@ -557,6 +557,7 @@ jobs:
                   name="$(basename "$asset")"
                   if ! printf '%s\n' "$listed" | grep -qxF -e "$name"; then
                     if gh release upload "${{ env.RELEASE_TAG }}" "$asset" --clobber --repo "$GITHUB_REPOSITORY"; then
+                      THIS_RUN_UPLOADS=$((THIS_RUN_UPLOADS + 1))
                       echo "::warning::$name was detached by the failed upload — re-uploaded the staged asset to ${{ env.RELEASE_TAG }}"
                     else
                       echo "::error::$name was detached by the failed upload and could not be re-uploaded — re-run this workflow to restore it"
@@ -564,6 +565,10 @@ jobs:
                     fi
                   fi
                 done
+                # A name-only asset check cannot see the two-build mix earlier uploads created.
+                if [ "$THIS_RUN_UPLOADS" -gt 0 ]; then
+                  echo "::warning::$THIS_RUN_UPLOADS of ${#ASSETS[@]} archives on ${{ env.RELEASE_TAG }} now come from this run while the rest still come from the previously published build — re-run this workflow to a successful publish so the tag serves one consistent build"
+                fi
                 return "$remaining"
               fi
               echo "::warning::The assets on ${{ env.RELEASE_TAG }} could not be listed after the failed upload — verify them manually before the next rerun"
@@ -590,11 +595,13 @@ jobs:
             done
             return "$remaining"
           }
+          THIS_RUN_UPLOADS=0
           for asset in "${ASSETS[@]}"; do
             if ! gh release upload "${{ env.RELEASE_TAG }}" "$asset" --clobber --repo "$GITHUB_REPOSITORY"; then
               rollback_uploads || echo "::error::Rollback could not confirm a healthy release — inspect ${{ env.RELEASE_TAG }} manually before re-running"
               exit 1
             fi
+            THIS_RUN_UPLOADS=$((THIS_RUN_UPLOADS + 1))
           done
 
       - name: Verify release assets

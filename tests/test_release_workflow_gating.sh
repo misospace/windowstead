@@ -7,7 +7,9 @@
 #
 # Verifies that:
 # 1. Every "gh release upload" call in release.yml lives in the publish job —
-#    only publish may upload to the release.
+#    only publish may upload to the release. Comments are stripped from both
+#    sides of that comparison, so mentioning the command in prose can neither
+#    satisfy it nor break it.
 # 2. The publish job needs all four export jobs.
 # 3. No export job uploads to the release or mints an app token, and every
 #    export job still depends on the validate job.
@@ -93,10 +95,15 @@ steps_with() {
   '
 }
 
-# Print the non-comment lines of a step block (comments cannot satisfy a
-# check on their own).
+# Print the non-comment lines of YAML/shell text read from stdin (comments
+# cannot satisfy a check on their own, and must not be able to break one).
+strip_comments() {
+  grep -v -E '^[[:space:]]*#' || true
+}
+
+# Print the non-comment lines of a step block.
 step_code() {
-  printf '%s\n' "$1" | grep -v -E '^[[:space:]]*#' || true
+  printf '%s\n' "$1" | strip_comments
 }
 
 # Print the body of a step block's "run: |" scalar, dedented by 10 columns.
@@ -175,11 +182,12 @@ PUBLISH_BLOCK="$(extract_job publish)"
 [ -n "$PUBLISH_BLOCK" ] || fail "release.yml has no publish job"
 
 # 1. Every "gh release upload" in the whole file is inside publish: only the
-#    publish job may upload to the release.
-UPLOAD_COUNT="$(grep -o -F 'gh release upload' "$RELEASE_YML" | wc -l || true)"
+#    publish job may upload to the release. Both counts skip comment lines, so
+#    prose about the command can neither satisfy the check nor break it.
+UPLOAD_COUNT="$(strip_comments < "$RELEASE_YML" | grep -o -F 'gh release upload' | wc -l || true)"
 [ "$UPLOAD_COUNT" -ge 1 ] \
   || fail "release.yml has no 'gh release upload' — the publish job cannot publish"
-PUBLISH_UPLOAD_COUNT="$(printf '%s\n' "$PUBLISH_BLOCK" | grep -o -F 'gh release upload' | wc -l || true)"
+PUBLISH_UPLOAD_COUNT="$(printf '%s\n' "$PUBLISH_BLOCK" | strip_comments | grep -o -F 'gh release upload' | wc -l || true)"
 [ "$UPLOAD_COUNT" -eq "$PUBLISH_UPLOAD_COUNT" ] \
   || fail "a 'gh release upload' lives outside the publish job ($UPLOAD_COUNT in the file, $PUBLISH_UPLOAD_COUNT inside it) — only publish may upload to the release"
 echo "OK: every 'gh release upload' lives inside the publish job"
@@ -198,7 +206,7 @@ echo "OK: the publish job needs linux, windows, macos and web"
 for platform in "${PLATFORMS[@]}"; do
   PLATFORM_BLOCK="$(extract_job "$platform")"
   [ -n "$PLATFORM_BLOCK" ] || fail "release.yml has no $platform job"
-  if printf '%s\n' "$PLATFORM_BLOCK" | grep -q -F 'gh release upload'; then
+  if printf '%s\n' "$PLATFORM_BLOCK" | strip_comments | grep -q -F 'gh release upload'; then
     fail "the $platform job still uploads to the release — only publish may upload"
   fi
   if printf '%s\n' "$PLATFORM_BLOCK" | grep -q -F 'actions/create-github-app-token'; then
@@ -576,6 +584,9 @@ run_publish_case "failed rerun onto a complete release" nonzero
 assert_state "failed rerun onto a complete release" "${ALL_ASSETS[@]}"
 grep -qF 'already carried the complete asset set' "$SIM/stdout" \
   || fail "failed rerun onto a complete release: the rollback deleted instead of keeping the published set"
+if grep -qF 'now come from this run' "$SIM/stdout"; then
+  fail "failed rerun onto a complete release: reported a tag mixing two builds although no archive was replaced"
+fi
 echo "OK: a failed rerun onto a complete release leaves the published asset set intact"
 
 # The same rerun failing mid-loop, after --clobber already replaced one
@@ -584,6 +595,8 @@ seed_state "${ALL_ASSETS[@]}"
 export FAKE_GH_UPLOAD_FAIL="windowstead-windows.zip" FAKE_GH_UPLOAD_FAIL_ONCE=0 FAKE_GH_DETACH_ON_FAIL=0 FAKE_GH_VIEW_FAIL=0 FAKE_GH_VIEW_FAIL_FROM=""
 run_publish_case "mid-loop failed rerun onto a complete release" nonzero
 assert_state "mid-loop failed rerun onto a complete release" "${ALL_ASSETS[@]}"
+grep -qF '1 of 4 archives on 0.0.0-test now come from this run' "$SIM/stdout" \
+  || fail "mid-loop failed rerun onto a complete release: the tag left serving this build's linux archive and the previous build's rest was not reported"
 echo "OK: a mid-loop failed rerun onto a complete release keeps all four assets attached"
 
 # A failed --clobber upload that detached the asset it replaced keeps the
@@ -610,6 +623,8 @@ grep -qF 'windowstead-macos.zip was detached by the failed upload — re-uploade
 if grep -qF 'could not be re-uploaded' "$SIM/stdout"; then
   fail "the keep path reported a gap even though the re-upload restored the detached asset"
 fi
+grep -qF '3 of 4 archives on 0.0.0-test now come from this run' "$SIM/stdout" \
+  || fail "the keep path did not count the archive it re-uploaded among the ones now serving this build"
 echo "OK: a detached asset is re-uploaded from the staged archive instead of leaving a partial set"
 
 # When the keep path's post-failure listing itself fails, the step must not
