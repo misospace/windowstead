@@ -28,8 +28,10 @@ extends "res://tests/test_case.gd"
 ## touches backups, foreign backups are quarantined out of production
 ## pruning's view while a backup-creating action runs (with their leftovers
 ## returned at startup), probe fixtures reserve fresh names instead of
-## writing fixed ones, and cleanup touches only suite-owned files (PR #607
-## review).
+## writing fixed ones, cleanup touches only suite-owned files, ownership is
+## recorded and verified only from successful byte reads, and an existing
+## directory that cannot be opened fails recovery instead of passing as a
+## no-op (PR #607 review).
 
 const SAVE_PATH := "user://windowstead.save"
 const SETTINGS_PATH := "user://windowstead.settings"
@@ -47,6 +49,12 @@ const ISOLATION_DIR_NAME := "backup_prune_isolation_suite_stash"
 ## cannot strand a probe that a later capture would adopt as player data.
 const PROBE_STASH_DIR_NAME := "stash_return_probe_suite_stash"
 const PROBE_FILE_NAME := "stash-return-probe.save"
+## Unix permission masks for the unreadability probes (GDScript has no octal
+## literals): 0 denies every access, 420 == 0o644 restores owner read-write
+## on files, and 448 == 0o700 restores directories (open() needs +x).
+const PERM_NONE := 0
+const PERM_READ_WRITE := 420
+const PERM_DIR_ACCESS := 448
 ## A tick value no bootstrapped colony can produce, so a recovered save is
 ## unmistakably the pre-change colony.
 const PREVIOUS_TICK := 99
@@ -135,6 +143,8 @@ func run_tests() -> void:
 	_cleanup_keeps_backups_the_suite_did_not_create()
 	await _backup_creation_cannot_prune_foreign_backups()
 	_retired_backup_names_are_free_again()
+	_unreadable_backups_cannot_be_claimed()
+	_unopenable_suite_directories_fail_recovery()
 	_quarantine_recovery_returns_leftovers_and_reports_incomplete()
 
 	_delete_suite_backups()
@@ -814,6 +824,103 @@ func _retired_backup_names_are_free_again() -> void:
 	_delete_probe_backup_if_mine(suite_name, replacement_text)
 
 
+## Ownership proof comes only from successful byte reads (PR #607 review): a
+## file the ledger could never read is not suite property, so cleanup must
+## leave it and isolation must quarantine it like any foreign file — two
+## failed reads must never match into permission to unlink a replacement or
+## to bypass pruning.
+func _unreadable_backups_cannot_be_claimed() -> void:
+	print("")
+	print("--- unreadable backups cannot be claimed (PR #607 review) ---")
+	_delete_suite_backups()
+	var probe_name := _reserve_probe_backup_name("unreadable-probe")
+	if not assert_true(not probe_name.is_empty(),
+			"fixture: a free unreadable probe name was reserved"):
+		return
+	var probe_path := "user://%s" % probe_name
+	var probe_text := "bytes the ledger cannot read"
+	_write_text(probe_path, probe_text)
+	if FileAccess.set_unix_permissions(probe_path, PERM_NONE) != OK \
+			or _read_file_bytes(probe_path) != null:
+		FileAccess.set_unix_permissions(probe_path, PERM_READ_WRITE)
+		_delete_probe_backup_if_mine(probe_name, probe_text)
+		print("--- unreadable-claim case skipped: this account cannot deny reads ---")
+		return
+	_note_created_backup(probe_name)
+	_delete_suite_backups()
+	assert_true(FileAccess.file_exists(probe_path),
+			"a file whose bytes were never recorded is not deleted as suite-owned")
+	if assert_true(_isolate_foreign_backups(),
+			"the unreadable file is quarantined, not trusted as suite-owned"):
+		assert_false(FileAccess.file_exists(probe_path),
+				"the unreadable file is out of production pruning's view")
+		assert_true(_restore_isolated_backups(),
+				"the quarantine return brought the unreadable file back")
+	FileAccess.set_unix_permissions(probe_path, PERM_READ_WRITE)
+	_delete_probe_backup_if_mine(probe_name, probe_text)
+
+
+## An existing directory that cannot be opened is not an absent one (PR #607
+## review): the stash and quarantine returns report recovery incomplete when
+## the path exists but reading it is denied, and only a genuinely missing
+## directory counts as a completed no-op.
+func _unopenable_suite_directories_fail_recovery() -> void:
+	print("")
+	print("--- unopenable suite directories fail recovery (PR #607 review) ---")
+	var dir := DirAccess.open("user://")
+	if not assert_true(dir != null, "fixture: user:// directory openable"):
+		return
+	_clear_probe_fixtures()
+	assert_true(_return_stashed_backups(PROBE_STASH_DIR_NAME),
+			"a missing probe stash is a completed no-op")
+	if not assert_true(dir.make_dir(PROBE_STASH_DIR_NAME) == OK,
+			"fixture: probe stash directory created"):
+		return
+	_write_text("user://%s/%s" % [PROBE_STASH_DIR_NAME, PROBE_FILE_NAME], "hidden backup bytes")
+	var stash_dir_path := "user://" + PROBE_STASH_DIR_NAME
+	if FileAccess.set_unix_permissions(stash_dir_path, PERM_NONE) != OK \
+			or DirAccess.open(stash_dir_path) != null:
+		FileAccess.set_unix_permissions(stash_dir_path, PERM_DIR_ACCESS)
+		_clear_probe_fixtures()
+		print("--- unopenable-directory case skipped: this account cannot deny directory reads ---")
+		return
+	assert_false(_return_stashed_backups(PROBE_STASH_DIR_NAME),
+			"an existing stash that cannot be opened fails recovery instead of a silent no-op")
+	FileAccess.set_unix_permissions(stash_dir_path, PERM_DIR_ACCESS)
+	assert_true(_return_stashed_backups(PROBE_STASH_DIR_NAME),
+			"the stash returns completely once it can be opened again")
+	assert_eq(_read_text("user://%s" % PROBE_FILE_NAME), "hidden backup bytes",
+			"the hidden backup reached the root once the stash was readable")
+	_clear_probe_fixtures()
+	# The quarantine return follows the same rule.
+	if not assert_true(dir.make_dir(ISOLATION_DIR_NAME) == OK,
+			"fixture: isolation directory created for the unreadable probe"):
+		return
+	var stranded := _reserve_probe_backup_name("unopenable-quarantine")
+	if not assert_true(not stranded.is_empty(),
+			"fixture: a free quarantine probe name was reserved"):
+		dir.remove(ISOLATION_DIR_NAME)
+		return
+	var stranded_text := "quarantined but unreachable"
+	_write_text("user://%s/%s" % [ISOLATION_DIR_NAME, stranded], stranded_text)
+	var iso_dir_path := "user://" + ISOLATION_DIR_NAME
+	if FileAccess.set_unix_permissions(iso_dir_path, PERM_NONE) != OK \
+			or DirAccess.open(iso_dir_path) != null:
+		FileAccess.set_unix_permissions(iso_dir_path, PERM_DIR_ACCESS)
+		assert_true(_return_isolated_backups(), "fixture: the quarantine return cleaned up")
+		_delete_probe_backup_if_mine(stranded, stranded_text)
+		print("--- unopenable-directory case skipped: this account cannot deny directory reads ---")
+		return
+	assert_false(_return_isolated_backups(),
+			"an existing quarantine directory that cannot be opened fails recovery")
+	FileAccess.set_unix_permissions(iso_dir_path, PERM_DIR_ACCESS)
+	assert_true(_return_isolated_backups(),
+			"the quarantine return completes once the directory can be opened again")
+	assert_eq(_read_text("user://%s" % stranded), stranded_text,
+			"the quarantined backup reached the root")
+	_delete_probe_backup_if_mine(stranded, stranded_text)
+
+
 ## Quarantine recovery (PR #607 review): a crashed run's isolation leftover
 ## returns to the root at startup like any other pre-existing backup, and an
 ## incomplete quarantine return — a name that reappeared at the root, or an
@@ -966,7 +1073,24 @@ func _note_created_backup(name_or_path: String) -> void:
 	var bare_name := name_or_path.trim_prefix("user://")
 	if bare_name.is_empty():
 		return
-	_suite_created_backups[bare_name] = _read_file_bytes("user://%s" % bare_name)
+	var created_bytes: Variant = _read_file_bytes("user://%s" % bare_name)
+	if typeof(created_bytes) != TYPE_PACKED_BYTE_ARRAY:
+		# Ownership must be proven by bytes: a failed read records nothing, so
+		# two unreadable files can never "match" into claimed ownership
+		# (PR #607 review).
+		print("OWNERSHIP NOTE: %s could not be read; the suite cannot claim it" % bare_name)
+		return
+	_suite_created_backups[bare_name] = created_bytes
+
+
+## True only when the ledger holds real bytes for the name and the file still
+## present reads byte-identical to them: only successful reads authorize
+## deleting the file or bypassing quarantine (PR #607 review).
+func _holds_recorded_bytes(backup_name: String) -> bool:
+	var held: Variant = _suite_created_backups.get(backup_name)
+	if typeof(held) != TYPE_PACKED_BYTE_ARRAY:
+		return false
+	return _read_file_bytes("user://%s" % backup_name) == held
 
 
 ## Records the exact backup file a production action reported in its event
@@ -1001,10 +1125,9 @@ func _delete_suite_backups() -> void:
 	for backup_name in _backup_file_names(dir):
 		if not _suite_created_backups.has(backup_name):
 			continue
-		var held: Variant = _suite_created_backups[backup_name]
+		var mine := _holds_recorded_bytes(backup_name)
 		_suite_created_backups.erase(backup_name)
-		var current: Variant = _read_file_bytes("user://%s" % backup_name)
-		if current != held:
+		if not mine:
 			print("CLEANUP NOTE: %s no longer holds the bytes the suite created; leaving it in place" % backup_name)
 			continue
 		dir.remove(backup_name)
@@ -1050,10 +1173,10 @@ func _isolate_foreign_backups() -> bool:
 		return false
 	var moved: Array[String] = []
 	for backup_name in _backup_file_names(dir):
-		if _suite_created_backups.has(backup_name) \
-				and _read_file_bytes("user://%s" % backup_name) == _suite_created_backups[backup_name]:
+		if _holds_recorded_bytes(backup_name):
 			# The suite's own file, byte-identical to what it created.
-			# A replacement under a recorded name is foreign: isolate it.
+			# A replacement under a recorded name, or a file whose bytes
+			# cannot be read at all, is foreign: isolate it.
 			continue
 		var dest := "%s/%s" % [ISOLATION_DIR_NAME, backup_name]
 		if FileAccess.file_exists("user://" + dest):
@@ -1070,14 +1193,24 @@ func _isolate_foreign_backups() -> bool:
 	return true
 
 
+## DirAccess.open() returns null both for a missing path and for one that
+## exists but cannot be opened. Recovery may treat only a genuinely missing
+## directory as a completed no-op: an existing, unopenable directory may
+## still hold backups the game cannot see (PR #607 review).
+func _suite_dir_absent(dir_path: String) -> bool:
+	return not DirAccess.dir_exists_absolute(dir_path) \
+			and not FileAccess.file_exists(dir_path)
+
+
 ## Move every isolated backup back to the root and remove the isolation
 ## directory. Returns false when a name that reappeared at the root keeps
 ## its file (the isolated copy stays, reported, never overwritten — the
 ## same collision rule the stash return follows), an entry without the
 ## backup prefix stays in place (the same validation the startup quarantine
-## return follows), or the directory cannot be freed: the caller must
-## surface the incomplete return, because files still in the directory are
-## backups the game cannot see (PR #607 review).
+## return follows), the directory exists but cannot be opened, or the
+## directory cannot be freed: the caller must surface the incomplete
+## return, because files still in the directory are backups the game cannot
+## see (PR #607 review).
 func _restore_isolated_backups() -> bool:
 	var dir := DirAccess.open("user://")
 	if dir == null:
@@ -1087,8 +1220,12 @@ func _restore_isolated_backups() -> bool:
 		# and move through it (PR #607 review).
 		print("ISOLATION NOTE: %s is a link; leaving it and whatever it points at alone" % ISOLATION_DIR_NAME)
 		return false
-	var iso := DirAccess.open("user://" + ISOLATION_DIR_NAME)
+	var iso_path := "user://" + ISOLATION_DIR_NAME
+	var iso := DirAccess.open(iso_path)
 	if iso == null:
+		if not _suite_dir_absent(iso_path):
+			print("ISOLATION NOTE: %s exists but cannot be opened; backups inside are unreachable" % ISOLATION_DIR_NAME)
+			return false
 		return true
 	var complete := true
 	iso.list_dir_begin()
@@ -1118,8 +1255,9 @@ func _restore_isolated_backups() -> bool:
 ## the root before stashing, so it is hidden and returned byte-exactly like
 ## any other pre-existing backup. Entries that are not backups are left
 ## exactly where they are (the stash's unexpected-entry rule). Returns false
-## when anything stays behind — the caller must refuse the run rather than
-## pass over a backup the game cannot see (PR #607 review).
+## when anything stays behind or the directory exists but cannot be opened —
+## the caller must refuse the run rather than pass over a backup the game
+## cannot see (PR #607 review).
 func _return_isolated_backups() -> bool:
 	var dir := DirAccess.open("user://")
 	if dir == null:
@@ -1127,8 +1265,12 @@ func _return_isolated_backups() -> bool:
 	if dir.is_link(ISOLATION_DIR_NAME):
 		print("QUARANTINE RETURN FAILED: %s is a link, not a suite-controlled directory" % ISOLATION_DIR_NAME)
 		return false
-	var iso := DirAccess.open("user://" + ISOLATION_DIR_NAME)
+	var iso_path := "user://" + ISOLATION_DIR_NAME
+	var iso := DirAccess.open(iso_path)
 	if iso == null:
+		if not _suite_dir_absent(iso_path):
+			print("QUARANTINE RETURN FAILED: %s exists but cannot be opened; backups inside are unreachable" % ISOLATION_DIR_NAME)
+			return false
 		return true
 	var complete := true
 	iso.list_dir_begin()
@@ -1209,9 +1351,11 @@ func _unstash_moved_backups(moved: Array[String], stash_dir_name := STASH_DIR_NA
 
 
 ## Move every stashed file back to the root. Returns false when anything
-## stays behind or a leftover could not be verified: the caller must surface
-## an incomplete return, because files still in the stash are backups the game
-## cannot see (PR #607 review). A linked stash path is refused outright — it
+## stays behind, a leftover could not be verified, or the stash directory
+## exists but cannot be opened (only a missing directory is a completed
+## no-op): the caller must surface an incomplete return, because files still
+## in the stash are backups the game cannot see (PR #607 review). A linked
+## stash path is refused outright — it
 ## would relocate whatever the link points at — and unexpected (non-backup)
 ## entries in the real stash are left in place, never relocated (PR #607
 ## review).
@@ -1222,8 +1366,12 @@ func _return_stashed_backups(stash_dir_name := STASH_DIR_NAME) -> bool:
 	if root_dir.is_link(stash_dir_name):
 		print("STASH FAILED: %s is a link, not the suite's stash directory; refusing to touch it" % stash_dir_name)
 		return false
-	var stash := DirAccess.open("user://" + stash_dir_name)
+	var stash_dir_path := "user://" + stash_dir_name
+	var stash := DirAccess.open(stash_dir_path)
 	if stash == null:
+		if not _suite_dir_absent(stash_dir_path):
+			print("STASH FAILED: %s exists but cannot be opened; stashed backups are unreachable" % stash_dir_name)
+			return false
 		return true
 	var names: Array[String] = []
 	stash.list_dir_begin()
