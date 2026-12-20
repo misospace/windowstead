@@ -425,11 +425,13 @@ func _confirm_restore_backup() -> void:
 	var restored: String = GameState.restore_backup()
 	if restored.is_empty():
 		# A replace double-failure can leave the live save only in the .old
-		# sibling with its in-app copy kept in the staging capture; re-apply
-		# it so recovery is player-reachable (issue #595 review). Gated on
-		# the live save being gone so an intact save is never overwritten by
-		# a capture kept from an earlier restore.
-		if not GameState.has_live_save() and not GameState.undo_restore_backup().is_empty():
+		# sibling; the failed restore's own staging capture is then its only
+		# in-app copy, so re-apply that capture — not the undo slot, which
+		# may hold an older snapshot — so recovery is player-reachable and
+		# the failed restore never removes the previous undo snapshot
+		# (issue #595 review). Gated on the live save being gone so an
+		# intact save is never overwritten by a capture.
+		if not GameState.has_live_save() and not GameState.reapply_failed_restore_capture().is_empty():
 			_push_startup_notice("Restore failed: the live save was recovered from the pre-restore snapshot.")
 		else:
 			# The abort can be a failed staging write or live write; name no

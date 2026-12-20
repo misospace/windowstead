@@ -23,7 +23,8 @@ extends "res://tests/test_case.gd"
 #  11. (issue #540) the two pre-load restore rejections in
 #      _confirm_restore_backup surface the same way at the cold startup menu
 #  12. (issue #595 review) a failed restore that lost the live save
-#      re-applies its kept staging capture at the startup menu; one that
+#      re-applies its kept staging capture at the startup menu — the newest
+#      colony, never an older undo slot it must not consume; one that
 #      left the live save intact never touches it
 # =============================================================================
 
@@ -623,7 +624,9 @@ func flow_cold_restore_rejection_notices_reach_drawer() -> void:
 # capture, not just fail quietly: a replace double-failure leaves the
 # live save only in the .old sibling with its in-app copy in the staging
 # slot. A failure that leaves the live save intact must NOT re-apply a
-# capture over it.
+# capture over it. The recovery must re-apply the failed restore's own
+# staging capture — the newest colony — and never the older undo slot,
+# which it must not consume either.
 # ---------------------------------------------------------------------------
 
 func flow_failed_restore_recovers_lost_live_save() -> void:
@@ -698,6 +701,55 @@ func flow_failed_restore_recovers_lost_live_save() -> void:
 		"the intact live save is untouched by the failed restore")
 	assert_true(FileAccess.file_exists(String(gs.UNDO_STAGE_PATH)),
 		"the failed restore keeps its staging capture")
+
+	# Case C: the recovery slot preference (issue #595 review). An earlier
+	# successful restore fills the undo slot with an older snapshot; the next
+	# restore double-fails and destroys the live save. Recovery must re-apply
+	# the failed restore's own staging capture — the newest colony — and must
+	# not consume the older undo snapshot the failed restore never earned.
+	main.state = {}
+	gs.clear_game()
+	gs.save_game(_restore_fixture_save(5))
+	var backup_a: String = gs.backup_save()
+	if not assert_true(not backup_a.is_empty(), "first backup exists for the recovery-preference flow"):
+		main.free()
+		return
+	gs.save_game(_restore_fixture_save(50))
+	var backup_b: String = gs.backup_save()
+	if not assert_true(not backup_b.is_empty(), "second backup exists for the recovery-preference flow"):
+		main.free()
+		return
+	gs.save_game(_restore_fixture_save(100))
+	# Restore #1 lands: the undo slot holds the pre-restore save (tick 100).
+	main._confirm_restore_backup()
+	assert_eq(int(gs.load_game().get("tick", -1)), 50,
+		"the first restore applied the latest backup")
+	assert_eq(int(gs.load_game(String(gs.UNDO_SAVE_PATH)).get("tick", -1)), 100,
+		"the undo slot holds the first restore's pre-restore save")
+	# Restore #2 hits the Windows-shaped replace double-failure: the live
+	# save (tick 50) is destroyed and its in-app copy stays in staging.
+	var save_stale_c := String(gs._copy_stale_path(String(gs.SAVE_PATH)))
+	gs._os_has_feature_hook = func(feature: String) -> bool: return feature == "windows"
+	var blocked_c := [0]
+	gs._rename_hook = func(from_path: String, to_path: String) -> int:
+		if to_path == String(gs.SAVE_PATH) and from_path != String(gs.SAVE_PATH) and blocked_c[0] < 2:
+			blocked_c[0] += 1
+			return ERR_FILE_CANT_WRITE
+		return gs._rename_file(from_path, to_path)
+	main._confirm_restore_backup()
+	assert_eq(blocked_c[0], 2, "the double failure blocked the move-in and the rollback renames")
+	gs._rename_hook = previous_rename
+	gs._os_has_feature_hook = previous_os_hook
+	assert_true(
+		_events_contain(main.state.get("events", []), "recovered from the pre-restore snapshot"),
+		"the recovery notice lands in state.events")
+	assert_eq(int(gs.load_game().get("tick", -1)), 50,
+		"recovery re-applied the failed restore's staging capture, not the older undo slot")
+	assert_eq(int(gs.load_game(String(gs.UNDO_SAVE_PATH)).get("tick", -1)), 100,
+		"the failed restore never removed the previous undo snapshot")
+	assert_false(FileAccess.file_exists(String(gs.UNDO_STAGE_PATH)),
+		"the recovery consumed the staging capture")
+	GameStateScript._remove_if_exists(save_stale_c)
 
 	# Leave no test colony, capture, or backup behind.
 	gs.clear_game()
