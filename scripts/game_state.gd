@@ -1163,6 +1163,11 @@ func restore_backup(path: String = "") -> String:
 	# stage aborts the restore before touching the live save (same
 	# preserve-on-failure bias as issue #421); no live save means there is
 	# nothing to lose, so the restore proceeds unarmed.
+	# Read any capture already sitting in the staging slot before this
+	# restore overwrites it: a kept promotion-failure capture is the only
+	# copy of the replaced save, so a restore that later fails must put it
+	# back rather than discard it (issue #595 review).
+	var kept_stage := _read_stage_payload()
 	var staged := false
 	var staged_json := ""
 	if use_local_storage:
@@ -1186,12 +1191,16 @@ func restore_backup(path: String = "") -> String:
 	elif _copy_file(String(source), SAVE_PATH):
 		restored = String(source)
 	if restored.is_empty():
-		# The failed restore has not earned the undo slot: drop only the
-		# staging capture this restore wrote, and leave any slot it did
-		# not write — a kept promotion-failure capture or a crash
-		# leftover — untouched (issue #595).
+		# The failed restore has not earned the undo slot. Drop the staging
+		# capture this restore wrote — but if that capture overwrote a kept
+		# promotion-failure capture, put the kept one back, so a failed
+		# restore never removes the previous undo snapshot (issue #595). A
+		# restore that staged nothing (no live save) leaves the slot alone.
 		if staged:
-			_discard_undo_staging()
+			if kept_stage.is_empty():
+				_discard_undo_staging()
+			elif not _write_stage_payload(kept_stage):
+				_discard_undo_staging()
 		_restore_pending = false
 		return ""
 	# Only a restore that landed AND published the pre-restore capture can
@@ -1316,18 +1325,44 @@ func _clear_undo_slot() -> void:
 		DirAccess.remove_absolute(ProjectSettings.globalize_path(UNDO_SAVE_PATH))
 
 ## Drops the pre-restore staging slot (issue #595) without touching the
-## undo slot or the live save. restore_backup() calls it only for a
-## capture this restore wrote: the promoted one is consumed, and a failed
-## restore drops its own orphaned capture. A slot this restore did not
-## write — a kept promotion-failure capture or a crash leftover — is left
-## alone, so no restore can destroy the only copy of a replaced save it
-## never captured. clear_restore_undo() drops both slots with the colony
-## so a file left by an interrupted restore cannot outlive it.
+## undo slot or the live save. restore_backup() calls it only for an
+## orphaned capture from this restore — a slot holding a kept
+## promotion-failure capture is written back instead, never dropped. A slot
+## this restore did not write is left alone, so no restore can destroy the
+## only copy of a replaced save it never captured. clear_restore_undo()
+## drops both slots with the colony so a file left by an interrupted
+## restore cannot outlive it.
 func _discard_undo_staging() -> void:
 	if use_local_storage:
 		_local_storage_remover.call(UNDO_STAGE_KEY)
 	if FileAccess.file_exists(UNDO_STAGE_PATH):
 		DirAccess.remove_absolute(ProjectSettings.globalize_path(UNDO_STAGE_PATH))
+
+## Reads the capture currently sitting in the staging slot, or {} when there
+## is none. restore_backup() reads this BEFORE overwriting the slot, so a
+## restore that later fails can put a kept promotion-failure capture back
+## instead of discarding it (issue #595 review).
+func _read_stage_payload() -> Dictionary:
+	if use_local_storage:
+		return _read_storage_payload(UNDO_STAGE_KEY)
+	var parsed: Variant = _read_json_file(UNDO_STAGE_PATH)
+	return parsed if parsed is Dictionary else {}
+
+## Writes a capture back into the staging slot (issue #595): the kept
+## promotion-failure capture a failed restore's staging write overwrote.
+## Returns false when the write fails. On desktop the payload lands in a
+## temp sibling that is renamed over the slot, so the slot is never left
+## half-written.
+func _write_stage_payload(payload: Dictionary) -> bool:
+	if use_local_storage:
+		return bool(_local_storage_writer.call(UNDO_STAGE_KEY, JSON.stringify(payload)))
+	var tmp_path := _copy_tmp_path(UNDO_STAGE_PATH)
+	if not bool(_copy_write_hook.call(tmp_path, JSON.stringify(payload))):
+		return false
+	if not _replace_file(tmp_path, UNDO_STAGE_PATH):
+		_remove_if_exists(tmp_path)
+		return false
+	return true
 
 func validate_backup(backup: String) -> Dictionary:
 	"""Read one listed backup (desktop path or web key) and run it through the

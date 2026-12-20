@@ -41,6 +41,7 @@ func run_tests() -> void:
 	flow_failed_restore_preserves_undo_slot_web()
 	flow_restore_landed_but_promotion_fails_web()
 	flow_failed_restore_keeps_foreign_staging_capture_web()
+	flow_failed_restore_restores_kept_staging_capture_web()
 	flow_backup_pruning_web()
 	flow_clear_game_keeps_web_backups()
 	flow_backup_skips_when_no_live_save()
@@ -343,6 +344,38 @@ func flow_failed_restore_keeps_foreign_staging_capture_web() -> void:
 	_fail_write_keys.clear()
 	assert_true(_ls.has(GameState.UNDO_STAGE_KEY),
 		"a failed web restore that captured nothing leaves the kept capture in place")
+	assert_eq(int(_gs._local_storage_reader.call(GameState.UNDO_STAGE_KEY).get("tick", -1)), 200,
+		"the kept capture still holds the pre-restore live save")
+	assert_true(_gs.has_restore_undo(), "the kept capture is still surfaced as an undo")
+
+# 3k) a failed restore with a live save puts the kept staging capture back:
+# its staging write overwrote the kept promotion-failure capture before the
+# restore was attempted, so the failed arm must restore it (issue #595 review).
+func flow_failed_restore_restores_kept_staging_capture_web() -> void:
+	_ls.clear()
+	_gs._backup_counter = 0
+	_gs.save_game(_valid_state(5))
+	var backup: String = _gs.backup_save()
+	if not assert_true(not backup.is_empty(), "web backup exists for the kept-capture restore flow"):
+		return
+	_gs.save_game(_valid_state(100))
+	_gs.save_game(_valid_state(200))
+	# Promotion fails: the live save (tick 200) stays in the staging key
+	# as the only copy of the replaced save.
+	_fail_write_keys[GameState.UNDO_SAVE_KEY] = true
+	var landed: String = _gs.restore_backup(backup)
+	_fail_write_keys.clear()
+	if not assert_eq(landed, backup, "the web restore lands even when the promotion write fails"):
+		return
+	# The live save still exists (tick 5). The next restore's live write
+	# fails, but its staging write already overwrote the kept capture — the
+	# failed arm must put the kept capture back.
+	_fail_write_keys[GameState.SAVE_KEY] = true
+	assert_eq(_gs.restore_backup(backup), "", "the web restore fails when the live write fails")
+	_fail_write_keys.clear()
+	assert_eq(int(_gs.load_game().get("tick", -1)), 5, "the failed restore leaves the live save untouched")
+	assert_true(_ls.has(GameState.UNDO_STAGE_KEY),
+		"a failed web restore puts back the kept capture its staging write overwrote")
 	assert_eq(int(_gs._local_storage_reader.call(GameState.UNDO_STAGE_KEY).get("tick", -1)), 200,
 		"the kept capture still holds the pre-restore live save")
 	assert_true(_gs.has_restore_undo(), "the kept capture is still surfaced as an undo")
