@@ -13,7 +13,11 @@ extends "res://tests/test_case.gd"
 ##
 ## The deletion rule under test: only the live save is removed. Backups and
 ## settings stay on disk (issue #404), and the restore undo slot — staging
-## for the deleted save — is discarded with it (issue #525).
+## for the deleted save — is discarded with it (issue #525). The button
+## itself never sits beside a normal, unblocked flow: it is revealed only
+## once the #594 gate has blocked a reset (issue #601), and a confirmed
+## delete also discards the in-memory colony so the quit flush cannot write
+## the deleted save back (PR #604 review).
 
 const SAVE_PATH := "user://windowstead.save"
 const SETTINGS_PATH := "user://windowstead.settings"
@@ -42,11 +46,12 @@ func run_tests() -> void:
 	# The colony tick timer would persist state over the fixture saves.
 	main.tick_timer.stop()
 
-	await _delete_button_gated_on_live_save()
+	await _delete_button_hidden_until_the_gate_blocks()
 	await _cancel_keeps_the_live_save()
 	await _confirm_deletes_save_keeps_backups_and_settings()
 	await _delete_discards_restore_undo_slot()
 	await _deleted_save_unblocks_new_game_when_backup_fails()
+	await _confirmed_delete_discards_the_loaded_colony()
 	await _startup_menu_dismisses_delete_confirm()
 
 	main.queue_free()
@@ -54,11 +59,12 @@ func run_tests() -> void:
 	restore_user_data(previous_user_data)
 
 
-## Flow 1: the startup menu carries Delete Save, and it is disabled exactly
-## when there is no live save — the mirror of the Restore Backup rule.
-func _delete_button_gated_on_live_save() -> void:
+## Flow 1: the startup menu carries Delete Save, but it never appears beside
+## a normal, unblocked flow — no save on disk, or a save whose backup would
+## succeed. The reveal happens only on a blocked gate (flow 5).
+func _delete_button_hidden_until_the_gate_blocks() -> void:
 	print("")
-	print("--- delete save button gated on a live save (issue #601) ---")
+	print("--- delete save stays hidden until the gate blocks (issue #601) ---")
 	_reset_session("bottom")
 	main.show_startup_menu()
 
@@ -66,13 +72,15 @@ func _delete_button_gated_on_live_save() -> void:
 		"startup menu builds the delete button")
 	assert_eq(main.startup_delete_button.text, "Delete Save",
 		"startup delete button is labeled 'Delete Save'")
-	assert_true(main.startup_delete_button.disabled,
-		"delete button is disabled when no save exists")
+	assert_false(main.startup_delete_button.visible,
+		"delete button never appears with no save on disk")
 
+	# A live save in an otherwise unblocked flow: New Game would back it up
+	# fine, so the destructive escape must not sit beside it (issue #601).
 	game_state.save_game(_previous_colony_save())
 	main.refresh_save_action_buttons()
-	assert_false(main.startup_delete_button.disabled,
-		"delete button is enabled once a live save exists")
+	assert_false(main.startup_delete_button.visible,
+		"delete button stays hidden in a normal, unblocked flow")
 
 
 ## Flow 2: pressing the button asks first; Cancel leaves the save alone.
@@ -133,8 +141,8 @@ func _confirm_deletes_save_keeps_backups_and_settings() -> void:
 		"the backup content is untouched by deletion")
 	assert_eq(_read_text(SETTINGS_PATH), settings_before,
 		"deleting the save leaves the settings file byte-identical")
-	assert_true(main.startup_delete_button.disabled,
-		"delete button re-disables after the save is gone")
+	assert_false(main.startup_delete_button.visible,
+		"delete button stays hidden once the save is gone")
 	assert_true(_events_mention("Save deleted"),
 		"deletion surfaces a notice")
 
@@ -178,6 +186,8 @@ func _deleted_save_unblocks_new_game_when_backup_fails() -> void:
 		autoload_state._copy_write_hook = previous_hook
 		return
 	assert_false(main.game_active, "fixture: blocked New Game activated no colony")
+	assert_true(main.startup_delete_button.visible,
+		"the blocked gate reveals the delete escape")
 
 	main._on_delete_save_pressed()
 	var delete_button: Button = main.delete_confirm_panel.find_child(
@@ -185,6 +195,8 @@ func _deleted_save_unblocks_new_game_when_backup_fails() -> void:
 	delete_button.pressed.emit()
 	assert_false(FileAccess.file_exists(SAVE_PATH),
 		"the escape deletes the un-backable save")
+	assert_false(main.startup_delete_button.visible,
+		"the escape hides again once the un-backable save is gone")
 
 	main._on_startup_new_game()
 	autoload_state._copy_write_hook = previous_hook
@@ -197,9 +209,46 @@ func _deleted_save_unblocks_new_game_when_backup_fails() -> void:
 		"the fresh colony, not the old one, is persisted")
 	assert_false(_events_mention("could not be backed up"),
 		"the unblocked New Game raises no backup failure again")
+	main.show_startup_menu()
+	assert_false(main.startup_delete_button.visible,
+		"a successful New Game re-hides the escape for the next session")
 
 
-## Flow 6: a confirmation belongs to the menu that opened it; leaving the
+## Flow 6 (PR #604 review): the confirmed delete must survive the quit flush.
+## exit_game(), window close, and the web unload flush all run persist(true),
+## and a loaded colony left in memory would write back over the deleted save.
+func _confirmed_delete_discards_the_loaded_colony() -> void:
+	print("")
+	print("--- confirmed delete discards the colony against the quit flush (PR #604 review) ---")
+	_reset_session("bottom")
+	game_state.save_game(_previous_colony_save())
+	# The state the review described: the startup menu is up while the loaded
+	# colony stays in memory — open_startup_menu() clears game_active and
+	# leaves state alone. Set directly: the fixture save carries no tiles,
+	# and start_new_game()'s render path would need a full world.
+	main.state = game_state.load_game()
+	main.game_active = false
+	if not assert_true(main.has_persistable_colony(),
+			"fixture: a loaded colony is in memory behind the startup menu"):
+		return
+
+	main._on_delete_save_pressed()
+	var delete_button: Button = main.delete_confirm_panel.find_child(
+		"DeleteConfirmDelete", true, false) as Button
+	assert_not_null(delete_button, "confirmation overlay names its Delete button")
+	delete_button.pressed.emit()
+
+	assert_false(FileAccess.file_exists(SAVE_PATH),
+		"the confirmed delete removes the live save")
+	assert_false(main.has_persistable_colony(),
+		"the confirmed delete discards the in-memory colony")
+	# The flush exit_game(), window close, and the web unload all run.
+	main.persist(true)
+	assert_false(FileAccess.file_exists(SAVE_PATH),
+		"the quit flush does not write the deleted save back")
+
+
+## Flow 7: a confirmation belongs to the menu that opened it; leaving the
 ## startup menu dismisses it without touching the save.
 func _startup_menu_dismisses_delete_confirm() -> void:
 	print("")
@@ -227,6 +276,7 @@ func _reset_session(anchor: String) -> void:
 	main.apply_dock_position()
 	main.state = {}
 	main.game_active = false
+	main._delete_save_revealed = false
 	game_state.clear_game()
 	_clear_backups()
 	main.refresh_save_action_buttons()

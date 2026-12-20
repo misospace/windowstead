@@ -151,6 +151,8 @@ var restore_backup_button: Button
 var restore_confirm_panel: PanelContainer
 var delete_confirm_panel: PanelContainer
 var startup_selected_anchor := "bottom"
+## Issue #601: Delete Save appears only after the #594 gate blocks a reset, never beside a normal flow.
+var _delete_save_revealed := false
 var side_header_row: HBoxContainer
 var side_button_row: HBoxContainer
 var side_status_column: VBoxContainer
@@ -320,8 +322,10 @@ func _on_startup_new_game() -> void:
 	var had_live_save := GameState.has_live_save()
 	var backup_path: String = GameState.backup_save()
 	if had_live_save and backup_path.is_empty():
-		_push_startup_notice("New Game cancelled: the existing save could not be backed up, so nothing was changed. Free up space or check the save file, then try again.")
+		_reveal_delete_save()
+		_push_startup_notice("New Game cancelled: the existing save could not be backed up, so nothing was changed. Free up space or check the save file, then try again — or use Delete Save to clear the un-backable save.")
 		return
+	_delete_save_revealed = false
 	var chosen_anchor := startup_selected_anchor
 	settings["dock_anchor"] = chosen_anchor
 	sync_dock_option(chosen_anchor)
@@ -413,9 +417,10 @@ func _create_confirm_overlay(
 
 ## Issue #521: both Restore Backup entry points follow the same rule — no
 ## backup means nothing to restore, so the buttons are disabled until one
-## exists. Issue #601 adds the mirror rule for Delete Save: no live save,
-## nothing to delete. Called on every menu-mode transition and startup-menu
-## refresh so the startup and in-game states can never drift apart.
+## exists. Issue #601: Delete Save is revealed only when the #594 gate has
+## blocked a reset and an un-backable save still exists. Called on every
+## menu-mode transition and startup-menu refresh so the startup and in-game
+## states can never drift apart.
 func refresh_save_action_buttons() -> void:
 	var has_backups: bool = not GameState.list_backups().is_empty()
 	if startup_restore_button:
@@ -423,7 +428,16 @@ func refresh_save_action_buttons() -> void:
 	if restore_backup_button:
 		restore_backup_button.disabled = not has_backups
 	if startup_delete_button:
-		startup_delete_button.disabled = not GameState.has_live_save()
+		# Issue #601: the escape never sits beside a normal, unblocked flow —
+		# it appears only once the #594 gate has blocked a reset, and only
+		# while an un-backable save still exists.
+		startup_delete_button.visible = _delete_save_revealed and GameState.has_live_save()
+
+## Issue #601: the #594 gate's block verdict is the only thing that reveals
+## the Delete Save escape, so a normal flow never sees it.
+func _reveal_delete_save() -> void:
+	_delete_save_revealed = true
+	refresh_save_action_buttons()
 
 ## Ask before overwriting the active save; a missing backup is reported
 ## instead of opening the dialog (issue #521).
@@ -482,6 +496,9 @@ func _confirm_restore_backup() -> void:
 	# in-memory state and may persist over the restored file, but the backup
 	# can be restored again (issue #521 review).
 	if load_saved_game():
+		# The restored save replaces the one the gate blocked on, so the
+		# escape's reveal state is stale (issue #601).
+		_delete_save_revealed = false
 		push_event("Save restored from backup: %s" % restored.get_file())
 		hide_startup_menu()
 	else:
@@ -502,6 +519,12 @@ func _confirm_delete_save() -> void:
 	if not GameState.delete_live_save():
 		_push_startup_notice("Delete failed: the save could not be removed. Nothing was changed.")
 		return
+	# Discard the loaded colony with the save: the quit flush (exit_game,
+	# window close, web unload -> persist(true)) would otherwise write it
+	# back over the deleted save. The bare state the notice seeds still
+	# fails has_persistable_colony(), so those flushes stay skipped (#513).
+	state = {}
+	_delete_save_revealed = false
 	refresh_save_action_buttons()
 	_push_startup_notice("Save deleted. Backups stay on disk if you want Restore Backup.")
 
@@ -1216,10 +1239,12 @@ func _on_dock_side_selected(index: int) -> void:
 		var had_live_save := GameState.has_live_save()
 		var backup_path: String = GameState.backup_save()
 		if had_live_save and backup_path.is_empty():
+			_reveal_delete_save()
 			sync_dock_option(String(settings.get("dock_anchor", "bottom")))
-			_push_startup_notice("Dock change cancelled: the existing save could not be backed up, so nothing was changed. Free up space or check the save file, then try again.")
+			_push_startup_notice("Dock change cancelled: the existing save could not be backed up, so nothing was changed. Free up space or check the save file, then try again — or use Delete Save from the startup menu to clear the un-backable save.")
 			set_menu_mode(previous_mode)
 			return
+		_delete_save_revealed = false
 		save_settings()
 		apply_dock_position()
 		build_world()

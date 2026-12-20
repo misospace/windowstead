@@ -56,7 +56,7 @@ Menus are temporary popup overlays, not a persistent sidebar: `SidebarScroll` is
 
 ### Persistence
 
-`game_state.gd` exposes `save_game()`, `load_game()`, `save_settings()`, `load_settings()`, and `clear_game()`. Desktop builds write JSON to `user://windowstead.save` and `user://windowstead.settings`. Web builds use `localStorage` via `JavaScriptBridge`. `delete_live_save()` removes only the live save — the startup menu's confirmed Delete Save escape (issue #601) for a save the #594 backup gate cannot snapshot; timestamped backups and settings survive it.
+`game_state.gd` exposes `save_game()`, `load_game()`, `save_settings()`, `load_settings()`, and `clear_game()`. Desktop builds write JSON to `user://windowstead.save` and `user://windowstead.settings`. Web builds use `localStorage` via `JavaScriptBridge`. `delete_live_save()` removes only the live save — the startup menu's confirmed Delete Save escape (issue #601) for a save the #594 backup gate cannot snapshot; timestamped backups and settings survive it. The escape is revealed only once the gate has blocked a reset, and a confirmed delete also discards the in-memory colony so the quit flush cannot write the save back.
 
 Save format is a single JSON dictionary. `validate_save_schema()` in `scripts/game_state.gd` is the source of truth for the validated fields. Persisted keys: `tick`, `harvested`, `resources`, `priority_order`, `colony_stance`, `dock_anchor`, `workers`, `tiles`, `builds`, `next_build_id`, `reserved_resources`, `events`, `active_goal`, `completed_goal_ids`, `active_rewards`, `current_milestone_id`, `completed_milestone_ids`, `save_version`, plus `migration_log` on saves upgraded from version 1.
 
