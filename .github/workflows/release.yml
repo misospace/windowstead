@@ -572,7 +572,11 @@ jobs:
                 # names only, so the release still reports complete.
                 # Treat the mixed-count warning as blocking: re-run Manual
                 # Release until the publish step succeeds end to end.
-                if [ "$THIS_RUN_UPLOADS" -gt 0 ]; then
+                # An equal count means every expected archive is this run's,
+                # so the tag already serves one build and needs no re-publish.
+                if [ "$THIS_RUN_UPLOADS" -ge "${#ASSETS[@]}" ]; then
+                  echo "::warning::$THIS_RUN_UPLOADS of ${#ASSETS[@]} archives on ${{ env.RELEASE_TAG }} now come from this run's staged build — the keep-path repair left the tag serving one consistent build, so no re-run is needed for asset consistency"
+                elif [ "$THIS_RUN_UPLOADS" -gt 0 ]; then
                   echo "::warning::$THIS_RUN_UPLOADS of ${#ASSETS[@]} archives on ${{ env.RELEASE_TAG }} now come from this run while the rest may come from one or more earlier builds — re-run this workflow to a successful publish so the tag serves one consistent build"
                 fi
                 return "$remaining"

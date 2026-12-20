@@ -43,8 +43,10 @@
 #     script is executed against a stubbed gh backed by a mock asset state,
 #     asserting that a failed rerun onto a complete release leaves that set
 #     intact, a detached asset is re-uploaded from the staged archive, a
-#     failed first publication leaves no partial set, and a normal first
-#     publication attaches all four archives.
+#     failed first publication leaves no partial set, a normal first
+#     publication attaches all four archives, and a keep-path repair that
+#     leaves every archive from this run reports a consistent tag instead of
+#     the mixed-build advisory.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -638,6 +640,20 @@ fi
 grep -qF '3 of 4 archives on 0.0.0-test now come from this run' "$SIM/stdout" \
   || fail "the keep path did not count the archive it re-uploaded among the ones now serving this build"
 echo "OK: a detached asset is re-uploaded from the staged archive instead of leaving a partial set"
+
+# A transient failure on the last archive that the keep path fully repairs
+# leaves every expected archive from this run, so the tag is consistent and
+# the mixed-build advisory must not fire.
+seed_state "${ALL_ASSETS[@]}"
+export FAKE_GH_UPLOAD_FAIL="windowstead-web.zip" FAKE_GH_UPLOAD_FAIL_ONCE=1 FAKE_GH_DETACH_ON_FAIL=1 FAKE_GH_VIEW_FAIL=0 FAKE_GH_VIEW_FAIL_FROM=""
+run_publish_case "rerun whose keep-path repair replaces every archive" nonzero
+assert_state "rerun whose keep-path repair replaces every archive" "${ALL_ASSETS[@]}"
+grep -qF '4 of 4 archives on 0.0.0-test now come from this run' "$SIM/stdout" \
+  || fail "the keep path did not report the fully repaired tag"
+if grep -qF 'the rest may come from one or more earlier builds' "$SIM/stdout"; then
+  fail "the keep path advised re-publishing although every archive on the tag now comes from this run"
+fi
+echo "OK: a fully repaired keep path reports a consistent tag instead of a mixed build"
 
 # When the keep path's post-failure listing itself fails, the step must not
 # treat the release as confirmed healthy: the caller's "could not confirm"
