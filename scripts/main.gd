@@ -1205,12 +1205,13 @@ func _on_tick_speed_changed(value: float) -> void:
 	request_settings_save()
 
 func _unhandled_input(event: InputEvent) -> void:
-	# A pending restore confirmation owns Escape (issue #521 review round 2):
-	# claim only ui_cancel here, so unrelated input still reaches the handlers
-	# below instead of being skipped for every event while the panel is open.
-	if restore_confirm_panel and restore_confirm_panel.visible \
-			and event.is_action_pressed("ui_cancel"):
-		_close_restore_confirm()
+	# A pending confirmation owns Escape (issues #521, #601): claim only
+	# ui_cancel here, so unrelated input still reaches the handlers below
+	# instead of being skipped for every event while a panel is open.
+	if event.is_action_pressed("ui_cancel") \
+			and ((restore_confirm_panel and restore_confirm_panel.visible) \
+			or (delete_confirm_panel and delete_confirm_panel.visible)):
+		_close_confirm_overlays()
 		get_viewport().set_input_as_handled()
 		return
 	if pending_build_kind.is_empty():

@@ -77,6 +77,7 @@ func run_tests() -> void:
 	await _confirmed_delete_discards_the_loaded_colony()
 	await _startup_menu_dismisses_delete_confirm()
 	await _load_game_after_a_blocked_gate_rehides_the_escape()
+	await _escape_dismisses_delete_confirm()
 
 	_delete_suite_backups()
 	main.queue_free()
@@ -335,6 +336,38 @@ func _load_game_after_a_blocked_gate_rehides_the_escape() -> void:
 	main.open_startup_menu()
 	assert_false(main.startup_delete_button.visible,
 		"a successful Load Game re-hides the escape for the reopened menu")
+
+
+## Flow 9 (PR #604 review): Escape dismisses the delete confirmation the same
+## way the restore overlay does (issue #521 review round 2), without touching
+## the save; unrelated unhandled input is not swallowed.
+func _escape_dismisses_delete_confirm() -> void:
+	print("")
+	print("--- Escape dismisses the delete confirm (PR #604 review) ---")
+	_reset_session("bottom")
+	game_state.save_game(_previous_colony_save())
+	var save_before := _read_text(SAVE_PATH)
+
+	main._on_delete_save_pressed()
+	assert_true(main.delete_confirm_panel.visible,
+		"confirmation opens before the Escape dismissal")
+
+	var click := InputEventMouseButton.new()
+	click.button_index = MOUSE_BUTTON_LEFT
+	click.pressed = true
+	main._unhandled_input(click)
+	assert_true(main.delete_confirm_panel.visible,
+		"unrelated input leaves the confirmation open")
+
+	var escape := InputEventKey.new()
+	escape.keycode = KEY_ESCAPE
+	escape.pressed = true
+	main._unhandled_input(escape)
+
+	assert_false(main.delete_confirm_panel.visible,
+		"Escape dismisses the delete confirmation panel")
+	assert_eq(_read_text(SAVE_PATH), save_before,
+		"dismissing with Escape leaves the live save byte-identical")
 
 
 ## Put the session in a known startup state: bottom anchor, no colony in
