@@ -33,6 +33,8 @@ func run_tests() -> void:
 	_ci_shape_absent_capture_removes_run_files()
 	_zero_byte_captures_restore_verbatim()
 	_non_backup_restore_leaves_backups_alone()
+	_owned_restore_leaves_foreign_backups_alone()
+	_stash_owned_journal_leaves_backups_alone()
 	_interrupted_run_recovers_from_journal()
 	_malformed_journal_is_discarded_unapplied()
 	restore_user_data(previous_user_data)
@@ -166,6 +168,72 @@ func _non_backup_restore_leaves_backups_alone() -> void:
 	restore_user_data(captured)
 	assert_false(FileAccess.file_exists(FIXTURE_BACKUP_NEW),
 			"the full restore still cleans up the run-created backup")
+
+
+## A suite that owns its backups restores only those: a root backup the
+## capture never held is neither deleted nor rewritten, so a backup a
+## developer imported after the capture survives the restore (PR #607
+## review).
+func _owned_restore_leaves_foreign_backups_alone() -> void:
+	print("")
+	print("--- owned restore leaves foreign backups alone (PR #607 review) ---")
+	_write_user_text(USER_SAVE_PATH, FIXTURE_SAVE)
+	_write_user_text(FIXTURE_BACKUP_A, "BACKUP-A")
+	var captured := capture_user_data()
+	_write_user_text(USER_SAVE_PATH, "SAVE-TRAMPLED")
+	_remove_user_path(FIXTURE_BACKUP_A)
+	_write_user_text(FIXTURE_BACKUP_NEW, "BACKUP-NEW")
+	restore_owned_user_data(captured, [FIXTURE_BACKUP_A])
+	assert_eq(_read_user_text(USER_SAVE_PATH), FIXTURE_SAVE,
+			"the captured save is restored byte-for-byte")
+	assert_eq(_read_user_text(FIXTURE_BACKUP_A), "BACKUP-A",
+			"the owned backup comes back under its original name")
+	assert_true(FileAccess.file_exists(FIXTURE_BACKUP_NEW),
+			"a root backup the capture never held is not deleted")
+	# The full restore still owns the backup lifecycle.
+	restore_user_data(captured)
+	assert_false(FileAccess.file_exists(FIXTURE_BACKUP_NEW),
+			"the full restore still cleans up the run-created backup")
+
+
+## A stash-owned journal holds no backup inventory: the replay leaves every
+## root backup exactly as it is on disk — no rewrite of captured ones, no
+## deletion of root ones — while still recovering the player files
+## (issue #606, PR #607 review).
+func _stash_owned_journal_leaves_backups_alone() -> void:
+	print("")
+	print("--- stash-owned journal leaves backups alone (issue #606) ---")
+	var probe_journal := OS.get_temp_dir().path_join(
+			"windowstead-test-user-data-guard-stash-owned-probe.json")
+	_write_user_text(USER_SAVE_PATH, FIXTURE_SAVE)
+	_write_user_text(FIXTURE_BACKUP_A, "BACKUP-A")
+	var journal_file := FileAccess.open(probe_journal, FileAccess.WRITE)
+	if not assert_true(journal_file != null, "probe journal file writable"):
+		return
+	journal_file.store_string(JSON.stringify({
+		"save": FIXTURE_SAVE,
+		"settings": false,
+		"undo": false,
+		"undo_stage": false,
+		"backups": {},
+		"backups_stashed": true,
+	}))
+	journal_file.close()
+	# What the crashed run left behind: an overwritten save, a deleted
+	# backup, and a backup the crashed run created.
+	_write_user_text(USER_SAVE_PATH, "SAVE-TRAMPLED")
+	_remove_user_path(FIXTURE_BACKUP_A)
+	_write_user_text(FIXTURE_BACKUP_NEW, "BACKUP-NEW")
+	_recover_pending_user_data(probe_journal)
+	assert_eq(_read_user_text(USER_SAVE_PATH), FIXTURE_SAVE,
+			"the stash-owned replay restores the player files")
+	assert_false(FileAccess.file_exists(FIXTURE_BACKUP_A),
+			"a captured backup is not recreated from decoded text")
+	assert_true(FileAccess.file_exists(FIXTURE_BACKUP_NEW),
+			"a root backup the journal never held is not deleted")
+	assert_false(FileAccess.file_exists(probe_journal),
+			"the stash-owned journal is consumed")
+	_remove_user_path(FIXTURE_BACKUP_NEW)
 
 
 ## Crash shape: a suite died before its final restore, leaving its journal

@@ -164,6 +164,41 @@ func capture_user_data(backups_stashed := false) -> Dictionary:
 	return snapshot
 
 
+## Restore the player data and only the backups the caller owns.
+## owned_backups lists the backup paths the caller created ("user://..." or a
+## bare file name): a captured backup among them comes back under its
+## original name, while every other root backup is left exactly as it is on
+## disk — a backup a developer imported after the capture is neither deleted
+## nor rewritten from decoded text. Nothing is deleted here: the full restore
+## removes root backups the capture never held, which can delete a backup the
+## developer owns, so the caller's own byte-verified cleanup removes what the
+## run created (PR #607 review).
+func restore_owned_user_data(captured: Dictionary, owned_backups: Array) -> void:
+	if captured.is_empty():
+		return
+	_apply_non_backup_user_data(captured)
+	_apply_owned_backups(captured, owned_backups)
+	if is_same(captured, _guard_owner_capture):
+		_remove_pending_snapshot()
+
+
+## The backup part of a constrained restore: only the caller's own captured
+## backups are rewritten, from the content the capture held.
+func _apply_owned_backups(snapshot: Dictionary, owned_backups: Array) -> void:
+	var backups: Dictionary = snapshot.get("backups", {})
+	for owned: Variant in owned_backups:
+		if not (owned is String):
+			continue
+		var path := String(owned)
+		if not path.begins_with("user://"):
+			path = "user://%s" % path
+		if not backups.has(path):
+			continue
+		var content: Variant = backups[path]
+		if typeof(content) == TYPE_STRING:
+			_write_user_text(path, String(content))
+
+
 ## Leave the player data directory exactly as capture_user_data() found it:
 ## rewrite original files (names and contents) and remove files the run
 ## created. Values follow the _capture_user_file_text tri-state contract:
@@ -285,6 +320,16 @@ func _is_journal_capture_value(value: Variant) -> bool:
 			or (value_type == TYPE_BOOL and not value)
 
 
+## Suite hook: true when a startup journal replay must leave backups exactly
+## as they are on disk. The shared replay removes every root backup the
+## capture never held and rewrites captured ones from decoded text, so a
+## suite that owns its backups byte-exactly overrides this: its replay
+## recovers the player files only, and never deletes or rewrites a backup
+## before the suite can stash or claim anything (PR #607 review).
+func _journal_replay_preserves_backups() -> bool:
+	return false
+
+
 ## Put back what a crashed suite run left trampled, from the journal its
 ## first capture wrote. Consumed exactly once: the journal is removed before
 ## the snapshot is applied, so a malformed journal cannot loop across runs.
@@ -339,7 +384,13 @@ func _recover_pending_user_data(path := "") -> void:
 			print("warning: pending user-data journal is malformed; ignoring it")
 			return
 	print("recovered user:// data journaled by an interrupted suite run")
-	_apply_user_data_snapshot(journal)
+	if _journal_replay_preserves_backups():
+		# This suite owns its backups: recover the player files only, so a
+		# journal written before the stash-ownership flag existed cannot
+		# delete a root backup or rewrite one from decoded text (PR #607 review).
+		_apply_non_backup_user_data(journal)
+	else:
+		_apply_user_data_snapshot(journal)
 
 
 ## Names (not paths) of backup files currently in user://, listed directly via

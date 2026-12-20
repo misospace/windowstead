@@ -34,10 +34,14 @@ extends "res://tests/test_case.gd"
 ## ever renames onto a destination a file, directory, or link occupies —
 ## while the replay probe journals at a per-run temp path, cleanup touches
 ## only suite-owned files, ownership is recorded and verified only from
-## successful byte reads, an existing directory that cannot be opened
-## fails recovery instead of passing as a no-op, and setup refuses a root
-## holding backup-prefixed directories because no stash can hide them from
-## production pruning (PR #607 review).
+## successful byte reads of a real file (never a link), an existing directory
+## that cannot be opened fails recovery instead of passing as a no-op,
+## setup refuses a root holding backup-prefixed directories because no stash
+## can hide them from production pruning, startup replay recovers the player
+## files but never touches a backup, and the nested round-trips restore only
+## the backups the suite owns — every link fixture takes a freshly reserved
+## name so ln -s can never drop a link inside a developer's directory
+## (PR #607 review).
 
 const SAVE_PATH := "user://windowstead.save"
 const SETTINGS_PATH := "user://windowstead.settings"
@@ -72,6 +76,15 @@ const DOCK_OPTION_BOTTOM := 2
 
 var game_state: Node
 var main: Node
+
+
+## Startup replay must leave backups alone for this suite: it owns them
+## byte-exactly, and a journal left by an interrupted run of an earlier
+## version carries no stash-ownership flag — the shared replay would delete
+## every root backup the capture never held and rewrite captured ones from
+## decoded text, before setup can stash anything (PR #607 review).
+func _journal_replay_preserves_backups() -> bool:
+	return true
 
 
 func run_tests() -> void:
@@ -157,10 +170,12 @@ func run_tests() -> void:
 	_stash_refusal_rolls_back_partial_moves()
 	_probe_cleanup_leaves_foreign_entries_alone()
 	_journal_replay_honors_stash_ownership()
+	_journal_replay_preserves_backups_for_this_suite()
 	_cleanup_keeps_backups_the_suite_did_not_create()
 	await _backup_creation_cannot_prune_foreign_backups()
 	_retired_backup_names_are_free_again()
 	_reservations_refuse_links_and_directories()
+	_ownership_never_claims_a_link()
 	_moves_refuse_occupied_destinations()
 	_unreadable_backups_cannot_be_claimed()
 	_unopenable_suite_directories_fail_recovery()
@@ -411,7 +426,7 @@ func _captured_user_data_restores_verbatim() -> void:
 			"fixture: save cleared after capture"):
 		return
 
-	restore_user_data(captured)
+	restore_owned_user_data(captured, [first_backup, second_backup])
 	assert_eq(_read_text(SAVE_PATH), expected_save,
 		"the captured save is restored byte-for-byte")
 	var restored_backups: Array = game_state.list_backups()
@@ -431,8 +446,9 @@ func _captured_user_data_restores_verbatim() -> void:
 
 ## A pre-existing zero-byte save or backup must come back zero-byte, not be
 ## deleted because its captured content looked like "absent" (PR #518 review,
-## tests line 356). Files the run created after the capture must still be
-## cleaned up, so the empty-vs-absent split cannot regress either way.
+## tests line 356). The restore owns only the backup the suite created: a
+## backup it did not capture is left for the suite's own byte-verified
+## cleanup, so the empty-vs-absent split cannot regress either way.
 func _zero_byte_user_files_restore_verbatim() -> void:
 	print("")
 	print("--- zero-byte captures restore, run-created files cleaned up (PR #518 review) ---")
@@ -443,7 +459,7 @@ func _zero_byte_user_files_restore_verbatim() -> void:
 	# Absent at capture: a save the run writes there must not survive.
 	var fresh_capture := capture_user_data()
 	game_state.save_game(_previous_colony_save())
-	restore_user_data(fresh_capture)
+	restore_owned_user_data(fresh_capture, [])
 	assert_false(FileAccess.file_exists(SAVE_PATH),
 		"save created after an absent capture is cleaned up")
 	_write_text(SAVE_PATH, "")
@@ -469,7 +485,17 @@ func _zero_byte_user_files_restore_verbatim() -> void:
 			"fixture: run overwrote the save and created a backup"):
 		return
 
-	restore_user_data(captured)
+	# A backup the developer imports after the capture must survive the
+	# restore: the full restore removes every root backup the capture never
+	# held, and rewrites captured ones from decoded text (PR #607 review).
+	var imported_name := _reserve_probe_backup_name("imported-mid-run")
+	if not assert_true(not imported_name.is_empty(),
+			"fixture: a free imported-backup name was reserved"):
+		return
+	var imported_text := "backup imported after the capture"
+	_write_text("user://%s" % imported_name, imported_text)
+
+	restore_owned_user_data(captured, [zero_backup_path])
 	assert_true(FileAccess.file_exists(SAVE_PATH),
 		"zero-byte save is recreated, not left deleted")
 	assert_true(FileAccess.file_exists(zero_backup_path),
@@ -477,8 +503,14 @@ func _zero_byte_user_files_restore_verbatim() -> void:
 	assert_eq(_read_text(SAVE_PATH), "", "restored save holds its zero bytes")
 	assert_eq(_read_text(zero_backup_path), "",
 		"restored backup holds its zero bytes")
+	assert_eq(_read_text("user://%s" % imported_name), imported_text,
+		"a backup imported after the capture survives the restore")
+	assert_true(FileAccess.file_exists(created_backup),
+		"a backup the restore does not own is left alone")
+	_delete_suite_backups()
 	assert_false(FileAccess.file_exists(created_backup),
 		"backup created after the capture is cleaned up")
+	_delete_probe_backup_if_mine(imported_name, imported_text)
 
 
 ## The return can meet a root file of its own name: a leftover from an
@@ -592,12 +624,8 @@ func _stash_return_resolves_root_collision() -> void:
 		stash_path = "user://%s/%s" % [stash_dir, probe_name]
 		_write_text(stash_path, "the only copy")
 		_note_probe_fixture(stash_path)
-		var link_output: Array = []
-		var link_code := OS.execute("ln",
-				["-s", ProjectSettings.globalize_path(stash_path),
-						ProjectSettings.globalize_path(root_path)], link_output)
-		if not assert_true(link_code == 0,
-				"fixture: root symlink to the stash file created", str(link_output)):
+		if not assert_true(_create_link(root_path, stash_path),
+				"fixture: root symlink to the stash file created"):
 			_clear_probe_fixtures()
 			return
 		assert_false(_return_stashed_backups(stash_dir),
@@ -628,13 +656,8 @@ func _stash_return_resolves_root_collision() -> void:
 		# Recorded so cleanup unlinks the link itself and never enumerates
 		# through it into the target directory (PR #607 review).
 		_probe_dirs[stash_dir] = true
-		var dir_link_output: Array = []
-		var dir_link_code := OS.execute("ln",
-				["-s", ProjectSettings.globalize_path("user://" + link_target_dir),
-						ProjectSettings.globalize_path("user://" + stash_dir)],
-				dir_link_output)
-		if not assert_true(dir_link_code == 0,
-				"fixture: stash path symlinked to another directory", str(dir_link_output)):
+		if not assert_true(_create_link("user://" + stash_dir, "user://" + link_target_dir),
+				"fixture: stash path symlinked to another directory"):
 			_clear_probe_fixtures()
 			return
 		assert_false(_return_stashed_backups(stash_dir),
@@ -663,12 +686,8 @@ func _stash_return_resolves_root_collision() -> void:
 		stash_path = "user://%s/%s" % [stash_dir, probe_name]
 		_write_text(stash_path, "the stashed copy")
 		_note_probe_fixture(stash_path)
-		var dangling_output: Array = []
-		var dangling_code := OS.execute("ln",
-				["-s", ProjectSettings.globalize_path("user://absent-dangling-link-target"),
-						ProjectSettings.globalize_path(root_path)], dangling_output)
-		if not assert_true(dangling_code == 0,
-				"fixture: dangling root symlink created", str(dangling_output)):
+		if not assert_true(_create_link(root_path, "user://absent-dangling-link-target"),
+				"fixture: dangling root symlink created"):
 			_clear_probe_fixtures()
 			return
 		assert_false(_return_stashed_backups(stash_dir),
@@ -837,6 +856,60 @@ func _journal_replay_honors_stash_ownership() -> void:
 	_clear_probe_fixtures()
 
 
+## A journal left by an interrupted run of an EARLIER version of this suite
+## carries no stash-ownership flag: the shared replay would delete every
+## root backup the capture never held and rewrite captured ones from decoded
+## text. This suite's startup replay recovers the player files and leaves
+## every backup exactly as it is on disk — a backup the developer imported
+## after the capture survives, and a captured backup keeps the bytes it holds
+## now (PR #607 review).
+func _journal_replay_preserves_backups_for_this_suite() -> void:
+	print("")
+	print("--- journal replay preserves backups for this suite (PR #607 review) ---")
+	var dir := DirAccess.open("user://")
+	if not assert_true(dir != null, "fixture: user:// directory openable"):
+		return
+	_delete_suite_backups()
+	_clear_probe_fixtures()
+	var captured_name := _reserve_probe_backup_name("legacy-journal")
+	var imported_name := _reserve_probe_backup_name("imported-mid-run")
+	if not assert_true(not captured_name.is_empty() and not imported_name.is_empty(),
+			"fixture: free legacy-journal probe names were reserved"):
+		return
+	_write_text("user://%s" % captured_name, "captured backup bytes")
+	_write_text("user://%s" % imported_name, "backup imported after the capture")
+	var probe_journal := OS.get_temp_dir().path_join(
+			"windowstead-test-dock-side-legacy-journal-%d.json" % OS.get_process_id())
+	var journal_file := FileAccess.open(probe_journal, FileAccess.WRITE)
+	if not assert_true(journal_file != null, "probe journal file writable"):
+		return
+	# The journal shape an interrupted pre-change run left behind: no
+	# stash-ownership flag, and a backup inventory from the capture.
+	journal_file.store_string(JSON.stringify({
+		"save": "SAVE-TRAMPLED-BY-INTERRUPTED-RUN",
+		"settings": false,
+		"undo": false,
+		"undo_stage": false,
+		"backups": {"user://%s" % captured_name: "captured backup bytes"},
+	}))
+	journal_file.close()
+	# The developer swapped the captured backup's bytes after the capture: a
+	# replay that rewrites it from decoded text would corrupt them.
+	_write_text("user://%s" % captured_name, "developer bytes after the capture")
+	_recover_pending_user_data(probe_journal)
+	assert_eq(_read_text(SAVE_PATH), "SAVE-TRAMPLED-BY-INTERRUPTED-RUN",
+			"replay restored the journaled player files")
+	assert_eq(_read_text("user://%s" % captured_name), "developer bytes after the capture",
+			"a captured backup is not rewritten from decoded text")
+	assert_eq(_read_text("user://%s" % imported_name), "backup imported after the capture",
+			"a root backup the capture never held is not deleted")
+	assert_false(FileAccess.file_exists(probe_journal),
+			"the probe journal was consumed")
+	_delete_probe_backup_if_mine(captured_name, "developer bytes after the capture")
+	_delete_probe_backup_if_mine(imported_name, "backup imported after the capture")
+	_clear_probe_fixtures()
+
+
 ## Backup-prefixed files the suite cannot prove it created are left alone by
 ## cleanup: a backup copied into user:// during the run must survive every
 ## reset and the teardown sweep (PR #607 review). The probe reserves a fresh
@@ -976,50 +1049,78 @@ func _reservations_refuse_links_and_directories() -> void:
 	var dir := DirAccess.open("user://")
 	if not assert_true(dir != null, "fixture: user:// directory openable"):
 		return
-	var plain_name := "reserve-probe.save"
-	var backup_name := "%sreserve-probe.save" % BACKUP_PREFIX
+	# Every fixture takes a freshly reserved name: a fixed one could be a
+	# developer directory, and ln -s drops the link inside it instead of
+	# rejecting the destination (PR #607 review).
+	var plain_name := _reserve_probe_name("reserve-probe")
+	if not assert_true(not plain_name.is_empty(),
+			"fixture: a free plain probe name was reserved"):
+		return
 	if OS.get_name() != "Windows":
-		var link_output: Array = []
-		var link_code := OS.execute("ln",
-				["-s", ProjectSettings.globalize_path("user://absent-reservation-target"),
-						ProjectSettings.globalize_path("user://" + plain_name)],
-				link_output)
-		if not assert_true(link_code == 0,
-				"fixture: dangling link created at the plain probe name", str(link_output)):
+		if not assert_true(_create_link("user://" + plain_name,
+				"user://absent-reservation-target"),
+				"fixture: dangling link created at the plain probe name"):
 			return
-		assert_eq(_reserve_probe_name("reserve-probe"), "reserve-probe-2.save",
+		assert_ne(_reserve_probe_name("reserve-probe"), plain_name,
 				"a dangling link is skipped instead of reserved as free")
 		assert_true(dir.is_link(plain_name), "the link is left exactly where it was")
 		dir.remove(plain_name)
+	plain_name = _reserve_probe_name("reserve-probe")
+	if not assert_true(not plain_name.is_empty(),
+			"fixture: a free plain probe name was reserved for the directory"):
+		return
 	if not assert_true(dir.make_dir(plain_name) == OK,
 			"fixture: directory created at the plain probe name"):
 		return
-	assert_eq(_reserve_probe_name("reserve-probe"), "reserve-probe-2.save",
+	assert_ne(_reserve_probe_name("reserve-probe"), plain_name,
 			"a directory is skipped instead of reserved as free")
 	assert_true(DirAccess.dir_exists_absolute("user://" + plain_name),
 			"the directory is left exactly where it was")
 	dir.remove(plain_name)
+	var backup_name := _reserve_probe_backup_name("reserve-probe")
+	if not assert_true(not backup_name.is_empty(),
+			"fixture: a free backup probe name was reserved"):
+		return
 	if OS.get_name() != "Windows":
-		var backup_link_output: Array = []
-		var backup_link_code := OS.execute("ln",
-				["-s", ProjectSettings.globalize_path("user://absent-reservation-target"),
-						ProjectSettings.globalize_path("user://" + backup_name)],
-				backup_link_output)
-		if not assert_true(backup_link_code == 0,
-				"fixture: dangling link created at the backup probe name",
-				str(backup_link_output)):
+		if not assert_true(_create_link("user://" + backup_name,
+				"user://absent-reservation-target"),
+				"fixture: dangling link created at the backup probe name"):
 			return
-		assert_eq(_reserve_probe_backup_name("reserve-probe"),
-				"%sreserve-probe-2.save" % BACKUP_PREFIX,
+		assert_ne(_reserve_probe_backup_name("reserve-probe"), backup_name,
 				"backup-name reservation skips a dangling link too")
 		dir.remove(backup_name)
+	backup_name = _reserve_probe_backup_name("reserve-probe")
+	if not assert_true(not backup_name.is_empty(),
+			"fixture: a free backup probe name was reserved for the directory"):
+		return
 	if not assert_true(dir.make_dir(backup_name) == OK,
 			"fixture: directory created at the backup probe name"):
 		return
-	assert_eq(_reserve_probe_backup_name("reserve-probe"),
-			"%sreserve-probe-2.save" % BACKUP_PREFIX,
+	assert_ne(_reserve_probe_backup_name("reserve-probe"), backup_name,
 			"backup-name reservation skips a directory too")
 	dir.remove(backup_name)
+	# A directory sitting at the fixture name refuses the link: ln -s would
+	# drop it inside the directory and leave it there (PR #607 review).
+	var blocked_name := _reserve_probe_name("reserve-blocked")
+	if not assert_true(not blocked_name.is_empty(),
+			"fixture: a free blocked probe name was reserved"):
+		return
+	if not assert_true(dir.make_dir(blocked_name) == OK,
+			"fixture: directory created at the blocked probe name"):
+		return
+	assert_false(_create_link("user://" + blocked_name, "user://absent-reservation-target"),
+			"a link is refused when the destination holds a directory")
+	var blocked_dir := DirAccess.open("user://" + blocked_name)
+	if assert_true(blocked_dir != null, "fixture: the blocked directory is openable"):
+		var entries := 0
+		blocked_dir.list_dir_begin()
+		var entry := blocked_dir.get_next()
+		while entry != "":
+			entries += 1
+			entry = blocked_dir.get_next()
+		blocked_dir.list_dir_end()
+		assert_eq(entries, 0, "no link was dropped inside the directory")
+	dir.remove(blocked_name)
 
 
 ## A move never renames onto an occupied destination: a file, a directory, or
@@ -1048,15 +1149,10 @@ func _moves_refuse_occupied_destinations() -> void:
 				"fixture: isolation directory created for the link probe"):
 			_delete_probe_backup_if_mine(occupied_name, root_copy_text)
 			return
-		var iso_link_output: Array = []
-		var iso_link_code := OS.execute("ln",
-				["-s", ProjectSettings.globalize_path("user://absent-isolation-link-target"),
-						ProjectSettings.globalize_path(
-								"user://%s/%s" % [ISOLATION_DIR_NAME, occupied_name])],
-				iso_link_output)
-		if not assert_true(iso_link_code == 0,
-				"fixture: dangling link created at the quarantine destination",
-				str(iso_link_output)):
+		if not assert_true(_create_link(
+				"user://%s/%s" % [ISOLATION_DIR_NAME, occupied_name],
+				"user://absent-isolation-link-target"),
+				"fixture: dangling link created at the quarantine destination"):
 			dir.remove(ISOLATION_DIR_NAME)
 			_delete_probe_backup_if_mine(occupied_name, root_copy_text)
 			return
@@ -1107,15 +1203,10 @@ func _moves_refuse_occupied_destinations() -> void:
 			"the destination directory is left exactly where it was")
 	stash_dir.remove(occupied_name)
 	if links_supported:
-		var stash_link_output: Array = []
-		var stash_link_code := OS.execute("ln",
-				["-s", ProjectSettings.globalize_path("user://absent-stash-link-target"),
-						ProjectSettings.globalize_path(
-								"user://%s/%s" % [probe_stash, occupied_name])],
-				stash_link_output)
-		if not assert_true(stash_link_code == 0,
-				"fixture: dangling link created at the stash destination",
-				str(stash_link_output)):
+		if not assert_true(_create_link(
+				"user://%s/%s" % [probe_stash, occupied_name],
+				"user://absent-stash-link-target"),
+				"fixture: dangling link created at the stash destination"):
 			_clear_probe_fixtures()
 			_delete_probe_backup_if_mine(occupied_name, root_copy_text)
 			return
@@ -1132,14 +1223,9 @@ func _moves_refuse_occupied_destinations() -> void:
 	_write_text("user://%s/%s" % [probe_stash, occupied_name], rolled_text)
 	_note_probe_fixture("user://%s/%s" % [probe_stash, occupied_name])
 	if links_supported:
-		var root_link_output: Array = []
-		var root_link_code := OS.execute("ln",
-				["-s", ProjectSettings.globalize_path("user://absent-rollback-link-target"),
-						ProjectSettings.globalize_path("user://" + occupied_name)],
-				root_link_output)
-		if not assert_true(root_link_code == 0,
-				"fixture: dangling link created at the rollback destination",
-				str(root_link_output)):
+		if not assert_true(_create_link("user://" + occupied_name,
+				"user://absent-rollback-link-target"),
+				"fixture: dangling link created at the rollback destination"):
 			_clear_probe_fixtures()
 			return
 		_unstash_moved_backups([occupied_name], probe_stash)
@@ -1171,6 +1257,54 @@ func _moves_refuse_occupied_destinations() -> void:
 	_probe_fixtures.erase("user://%s/%s" % [probe_stash, occupied_name])
 	_note_probe_fixture("user://" + occupied_name)
 	_clear_probe_fixtures()
+
+
+## A link is never suite property (PR #607 review): it resolves to its
+## target, so a byte-identical target would let the cleanup unlink a
+## developer's link and let isolation trust it past quarantine. Ownership is
+## refused for a link before its bytes are even compared.
+func _ownership_never_claims_a_link() -> void:
+	print("")
+	print("--- ownership never claims a link (PR #607 review) ---")
+	_delete_suite_backups()
+	var dir := DirAccess.open("user://")
+	if not assert_true(dir != null, "fixture: user:// directory openable"):
+		return
+	var probe_name := _reserve_probe_backup_name("link-ownership")
+	var target_name := _reserve_probe_backup_name("link-target")
+	if not assert_true(not probe_name.is_empty() and not target_name.is_empty(),
+			"fixture: free link-ownership probe names were reserved"):
+		return
+	var probe_text := "suite created this backup"
+	_write_text("user://%s" % probe_name, probe_text)
+	_note_created_backup_with_expected(probe_name, probe_text.to_utf8_buffer())
+	_write_text("user://%s" % target_name, probe_text)
+	# The developer swaps the suite's backup for a link to a byte-identical
+	# copy: the bytes match, but the path is a link.
+	if OS.get_name() != "Windows":
+		dir.remove(probe_name)
+		if not assert_true(_create_link("user://%s" % probe_name, "user://%s" % target_name),
+				"fixture: the recorded backup replaced by a link to an identical copy"):
+			_delete_probe_backup_if_mine(target_name, probe_text)
+			return
+		_delete_suite_backups()
+		var root := DirAccess.open("user://")
+		assert_true(root != null and root.is_link(probe_name),
+				"a link is never deleted as suite-owned")
+		assert_eq(_read_text("user://%s" % target_name), probe_text,
+				"the link's target keeps its bytes")
+		if not assert_true(_isolate_foreign_backups(),
+				"the link is quarantined, not trusted as suite-owned"):
+			_delete_probe_backup_if_mine(target_name, probe_text)
+			return
+		assert_false(FileAccess.file_exists("user://%s" % probe_name),
+				"the link is out of production pruning's view")
+		assert_true(_restore_isolated_backups(), "the quarantine return completed")
+		root = DirAccess.open("user://")
+		if root != null and root.is_link(probe_name):
+			root.remove(probe_name)
+	_delete_probe_backup_if_mine(target_name, probe_text)
+	_delete_probe_backup_if_mine(probe_name, probe_text)
 
 
 ## Ownership proof comes only from successful byte reads (PR #607 review): a
@@ -1402,6 +1536,10 @@ func _clear_probe_fixtures() -> void:
 	for path in _probe_fixtures.keys():
 		var held: Variant = _probe_fixtures.get(path)
 		_probe_fixtures.erase(path)
+		if _path_is_link(path):
+			# A link resolves to its target, so its bytes are not the probe's (PR #607 review).
+			print("probe note: %s is a link; leaving it in place" % path)
+			continue
 		var present: Variant = _read_file_bytes(path)
 		if typeof(present) == TYPE_BOOL:
 			# Gone: the return moved or dropped it; nothing to remove or warn about.
@@ -1499,9 +1637,13 @@ func _reserve_probe_dir(stem: String) -> String:
 
 
 ## Record a probe fixture the suite just wrote at its full path, holding the
-## exact bytes. Only a successful read records ownership, so cleanup can never
-## delete a file whose bytes it could not verify (PR #607 review).
+## exact bytes. Only a successful read of a real file records ownership, so
+## cleanup can never delete a link or a file whose bytes it could not verify
+## (PR #607 review).
 func _note_probe_fixture(path: String) -> void:
+	if _path_is_link(path):
+		print("OWNERSHIP NOTE: %s is a link; the suite cannot claim it" % path)
+		return
 	var bytes: Variant = _read_file_bytes(path)
 	if typeof(bytes) != TYPE_PACKED_BYTE_ARRAY:
 		print("OWNERSHIP NOTE: %s could not be read; the suite cannot claim it" % path)
@@ -1510,10 +1652,15 @@ func _note_probe_fixture(path: String) -> void:
 
 
 ## Delete a probe backup only after verifying it still holds the probe's
-## bytes, so a file swapped in under a reserved name is never deleted
-## (PR #607 review).
+## bytes, so a file swapped in under a reserved name is never deleted. A link
+## is never deleted: it resolves to its target, so the bytes may match while
+## the path is someone else's (PR #607 review).
 func _delete_probe_backup_if_mine(name: String, expected_text: String) -> void:
-	if _read_text("user://%s" % name) != expected_text:
+	var path := "user://%s" % name
+	if _path_is_link(path):
+		print("probe note: %s is a link; leaving it in place" % path)
+		return
+	if _read_text(path) != expected_text:
 		print("probe note: %s no longer holds the probe bytes; leaving it in place" % name)
 		return
 	var dir := DirAccess.open("user://")
@@ -1555,6 +1702,10 @@ func _note_created_backup(name_or_path: String) -> void:
 	var bare_name := name_or_path.trim_prefix("user://")
 	if bare_name.is_empty():
 		return
+	if _path_is_link("user://%s" % bare_name):
+		# A link resolves to its target, so its bytes are not the suite's (PR #607 review).
+		print("OWNERSHIP NOTE: %s is a link; the suite cannot claim it" % bare_name)
+		return
 	var created_bytes: Variant = _read_file_bytes("user://%s" % bare_name)
 	if typeof(created_bytes) != TYPE_PACKED_BYTE_ARRAY:
 		# Ownership must be proven by bytes: a failed read records nothing, so
@@ -1575,6 +1726,10 @@ func _note_created_backup_with_expected(name_or_path: String, expected_bytes: Va
 	var bare_name := name_or_path.trim_prefix("user://")
 	if bare_name.is_empty():
 		return
+	if _path_is_link("user://%s" % bare_name):
+		# A link resolves to its target, so its bytes are not the suite's (PR #607 review).
+		print("OWNERSHIP NOTE: %s is a link; the suite cannot claim it" % bare_name)
+		return
 	if typeof(expected_bytes) != TYPE_PACKED_BYTE_ARRAY \
 			or _read_file_bytes("user://%s" % bare_name) != expected_bytes:
 		print("OWNERSHIP NOTE: %s does not hold the bytes the suite created; it cannot claim it" % bare_name)
@@ -1582,14 +1737,19 @@ func _note_created_backup_with_expected(name_or_path: String, expected_bytes: Va
 	_suite_created_backups[bare_name] = expected_bytes
 
 
-## True only when the ledger holds real bytes for the name and the file still
-## present reads byte-identical to them: only successful reads authorize
-## deleting the file or bypassing quarantine (PR #607 review).
+## True only when the ledger holds real bytes for the name, the path is not a
+## link, and the file still present reads byte-identical to them: only
+## successful reads authorize deleting the file or bypassing quarantine, and
+## a link resolves to its target, so a byte-identical target must never let
+## the suite claim a developer's link (PR #607 review).
 func _holds_recorded_bytes(backup_name: String) -> bool:
 	var held: Variant = _suite_created_backups.get(backup_name)
 	if typeof(held) != TYPE_PACKED_BYTE_ARRAY:
 		return false
-	return _read_file_bytes("user://%s" % backup_name) == held
+	var path := "user://%s" % backup_name
+	if _path_is_link(path):
+		return false
+	return _read_file_bytes(path) == held
 
 
 ## Records the exact backup file a production action reported in its event
@@ -1667,6 +1827,45 @@ func _foreign_backup_directories() -> Array[String]:
 		entry = dir.get_next()
 	dir.list_dir_end()
 	return names
+
+
+## True when the path itself is a symbolic link: a link resolves to its
+## target, so a byte comparison through it would claim a file the suite never
+## created, and cleanup could then unlink someone else's link (PR #607
+## review).
+func _path_is_link(path: String) -> bool:
+	var dir := DirAccess.open(path.get_base_dir())
+	return dir != null and dir.is_link(path.get_file())
+
+
+## Create a symbolic link at link_path pointing at target. A destination
+## holding a directory is refused: ln -s drops the link inside it instead of
+## rejecting the destination, leaving it behind in a directory the suite does
+## not own (PR #607 review).
+func _create_link(link_path: String, target: String) -> bool:
+	var parent := DirAccess.open(link_path.get_base_dir())
+	if parent == null:
+		print("fixture note: cannot open %s" % link_path.get_base_dir())
+		return false
+	if DirAccess.dir_exists_absolute(link_path):
+		print("fixture note: %s is a directory; refusing to link into it" % link_path)
+		return false
+	var output: Array = []
+	var code := OS.execute("ln",
+			["-s", ProjectSettings.globalize_path(target),
+					ProjectSettings.globalize_path(link_path)], output)
+	if code != 0:
+		print("fixture note: could not link %s (%s)" % [link_path, str(output)])
+		return false
+	if not parent.is_link(link_path.get_file()):
+		# The destination turned into a directory between the check and the
+		# call, so ln -s dropped the link inside it: remove that stray link
+		# instead of leaving it behind (PR #607 review).
+		var inner := DirAccess.open(link_path)
+		if inner != null and inner.is_link(target.get_file()):
+			inner.remove(target.get_file())
+		return false
+	return true
 
 
 ## True when a rename onto this path would land on anything: a file, a
