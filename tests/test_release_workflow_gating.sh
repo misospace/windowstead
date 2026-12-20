@@ -795,6 +795,8 @@ grep -qF 'windowstead-web.zip serves different bytes than this run staged' "$SIM
   || fail "digest verification did not name the attached archive that serves another build's bytes"
 grep -qF "does not serve this run's staged builds" "$SIM/stdout" \
   || fail "a mixed-build release the run could have produced did not abort the publish"
+grep -qF 'aborting publish; re-run this workflow to reconcile every asset with one build' "$SIM/stdout" \
+  || fail "the fatal mismatch error did not point at the rerun remedy"
 echo "OK: an attached archive from another build fails verification"
 
 # An asset whose listing carries no digest is verified by hashing the

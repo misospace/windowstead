@@ -704,7 +704,7 @@ jobs:
               for reason in "${MISMATCHES[@]}"; do
                 echo "::error::$reason"
               done
-              echo "::error::Release ${{ env.RELEASE_TAG }} does not serve this run's staged builds — aborting publish"
+              echo "::error::Release ${{ env.RELEASE_TAG }} does not serve this run's staged builds — aborting publish; re-run this workflow to reconcile every asset with one build"
               exit 1
             fi
           fi
