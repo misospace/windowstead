@@ -305,10 +305,8 @@ func position_startup_panel() -> void:
 		_center_overlay(startup_panel, 280.0)
 
 func _on_startup_new_game() -> void:
-	# New Game force-persists a fresh colony over SAVE_PATH (bootstrap_state).
-	# Back the current save up first (issue #178), and never erase a live colony
-	# whose snapshot never landed: empty backup_save() also means "no prior
-	# save", so gate on has_live_save() taken before the copy (issue #594).
+	# Check has_live_save() before the copy: an empty backup_save() also means
+	# "no prior save", so a failed snapshot must not erase a live colony (#178, #594).
 	var had_live_save := GameState.has_live_save()
 	var backup_path: String = GameState.backup_save()
 	if had_live_save and backup_path.is_empty():
@@ -1150,11 +1148,8 @@ func _on_dock_side_selected(index: int) -> void:
 	var chosen_anchor := dock_anchor_from_option(index)
 	var crossing_family := previous_family != LayoutMath.anchor_family_from_dock_anchor(chosen_anchor)
 	if crossing_family:
-		# A cross-family change rebuilds the world and force-persists a fresh
-		# colony over SAVE_PATH, so back the previous colony up first so a stray
-		# nudge stays restorable (issue #178, issue #515), and refuse to erase a
-		# live colony whose snapshot never landed: empty backup_save() also means
-		# "no prior save", hence the has_live_save() gate (issue #594).
+		# Check has_live_save() before the copy: an empty backup_save() also means
+		# "no prior save", so a failed snapshot must not erase a live colony (#178, #515, #594).
 		var had_live_save := GameState.has_live_save()
 		var backup_path: String = GameState.backup_save()
 		if had_live_save and backup_path.is_empty():
