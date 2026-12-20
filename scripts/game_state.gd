@@ -805,6 +805,24 @@ func clear_game() -> void:
 	clear_restore_undo()
 	_restore_pending = false
 
+## Deletes only the live save (issue #601): the in-app escape for when the
+## #594 backup gate blocks New Game and the save cannot be snapshotted.
+## Backups and settings stay on disk. The undo slot is restore staging for
+## this exact save, so a deleted colony discards it too (issue #525).
+## Returns false, with every file untouched, when the save could not be
+## removed.
+func delete_live_save() -> bool:
+	if use_local_storage:
+		_local_storage_remover.call(SAVE_KEY)
+	elif FileAccess.file_exists(SAVE_PATH):
+		if DirAccess.remove_absolute(ProjectSettings.globalize_path(SAVE_PATH)) != OK:
+			return false
+	if has_live_save():
+		return false
+	clear_restore_undo()
+	_restore_pending = false
+	return true
+
 
 # ── Timestamped backup / restore ─────────────────────────────────────────────
 

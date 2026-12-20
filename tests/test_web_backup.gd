@@ -40,6 +40,8 @@ func run_tests() -> void:
 	flow_unarmed_restore_drops_stale_undo_web()
 	flow_backup_pruning_web()
 	flow_clear_game_keeps_web_backups()
+	flow_delete_live_save_keeps_web_backups()
+	flow_delete_live_save_removal_failure_keeps_everything()
 	flow_backup_skips_when_no_live_save()
 	flow_backup_write_failure_returns_empty()
 	flow_restore_write_failure_returns_empty()
@@ -279,6 +281,44 @@ func flow_clear_game_keeps_web_backups() -> void:
 	assert_true(not restored.is_empty(), "web restore_backup works after clear_game")
 	var loaded: Dictionary = _gs.load_game()
 	assert_eq(int(loaded.get("tick", -1)), 7, "web restore_backup recovers the pre-clear save")
+
+# 5b) delete_live_save() (issue #601) is the save-only escape: like
+# clear_game() it removes the live save and the undo slot and leaves web
+# backups restorable, but it must NOT touch SETTINGS_KEY.
+func flow_delete_live_save_keeps_web_backups() -> void:
+	_ls.clear()
+	_gs._backup_counter = 0
+	_ls[GameState.SETTINGS_KEY] = JSON.stringify({"dock_anchor": "bottom"})
+	_gs.save_game(_valid_state(7))
+	assert_true(not _gs.backup_save().is_empty(), "web backup created before delete_live_save")
+	assert_false(_gs.snapshot_for_restore().is_empty(), "web undo slot seeded before delete_live_save")
+	_gs.restore_backup()
+	assert_true(_gs.restore_is_pending(), "web restore armed the revert flag")
+	assert_true(_gs.delete_live_save(), "web delete_live_save reports success")
+	assert_false(_ls.has(GameState.SAVE_KEY), "delete_live_save removes the live web save")
+	assert_false(_ls.has(GameState.UNDO_SAVE_KEY), "delete_live_save removes the web undo slot")
+	assert_false(_gs.restore_is_pending(), "delete_live_save clears the revert flag")
+	assert_true(_ls.has(GameState.SETTINGS_KEY), "delete_live_save keeps the web settings key")
+	assert_true(_ls.has(GameState.BACKUP_STORAGE_KEY), "delete_live_save keeps the web backup storage key")
+	assert_true(not _gs.list_backups().is_empty(), "web backups remain listable after delete_live_save")
+	var restored: String = _gs.restore_backup()
+	assert_true(not restored.is_empty(), "web restore_backup works after delete_live_save")
+	assert_eq(int(_gs.load_game().get("tick", -1)), 7, "web restore recovers the pre-delete save")
+
+# 5c) When the storage removal silently fails, delete_live_save reports
+# failure and keeps every key — including the undo staging for the save
+# that is still live (issue #601).
+func flow_delete_live_save_removal_failure_keeps_everything() -> void:
+	_ls.clear()
+	_gs._backup_counter = 0
+	_gs.save_game(_valid_state(9))
+	assert_false(_gs.snapshot_for_restore().is_empty(), "web undo slot seeded before failed delete")
+	var working_remover: Callable = _gs._local_storage_remover
+	_gs._local_storage_remover = func(_key: String) -> void: pass
+	assert_false(_gs.delete_live_save(), "web delete_live_save reports failure when removal silently fails")
+	_gs._local_storage_remover = working_remover
+	assert_true(_ls.has(GameState.SAVE_KEY), "failed delete_live_save leaves the live web save")
+	assert_true(_gs.has_restore_undo(), "failed delete_live_save keeps the undo slot")
 
 # 6) backup_save() is a no-op when there is no live save to back up.
 func flow_backup_skips_when_no_live_save() -> void:
