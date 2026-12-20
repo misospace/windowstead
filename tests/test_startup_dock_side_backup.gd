@@ -331,9 +331,10 @@ func _zero_byte_user_files_restore_verbatim() -> void:
 ## root copy — the realistic case, since the capture read the same file the
 ## stash holds — collapses to one root file and the stash duplicate is dropped;
 ## a root copy that only differs because teardown rewrote it from lossy decoded
-## text (invalid UTF-8) is replaced by the stashed original; a genuinely
-## different file keeps both copies for a later run instead of being overwritten
-## (PR #607 review). The probe name carries no BACKUP_PREFIX, so no
+## text (invalid UTF-8) is replaced by the stashed original, but only after the
+## new bytes read back identically — a blocked write leaves both copies alone; a
+## genuinely different file keeps both copies for a later run instead of being
+## overwritten (PR #607 review). The probe name carries no BACKUP_PREFIX, so no
 ## capture/restore path can adopt a stranded probe as player data even if an
 ## interrupted run leaves one behind.
 func _stash_return_resolves_root_collision() -> void:
@@ -387,6 +388,30 @@ func _stash_return_resolves_root_collision() -> void:
 		"a lossy root rewrite is replaced by the stashed original bytes")
 	assert_eq(_read_file_bytes(stash_path), false,
 		"the stashed duplicate is dropped once root holds the original")
+	_clear_probe_fixtures()
+
+	# A rewrite that cannot complete (read-only root file) keeps the stashed
+	# original and leaves the root file untouched: the duplicate is dropped only
+	# after the new bytes read back identically. Skipped on accounts that cannot
+	# deny themselves writes (root, or platforms without Unix permissions).
+	if not assert_true(dir.make_dir(PROBE_STASH_DIR_NAME) == OK,
+			"fixture: probe stash directory recreated for the blocked-rewrite case"):
+		return
+	_write_bytes(stash_path, PackedByteArray([0x61, 0xC3, 0x62]))
+	_write_bytes(root_path, PackedByteArray([0x61, 0xEF, 0xBF, 0xBD, 0x62]))
+	var denied := FileAccess.set_unix_permissions(root_path, 0o444) == OK
+	var blocked := denied and FileAccess.open(root_path, FileAccess.WRITE) == null
+	if not blocked:
+		FileAccess.set_unix_permissions(root_path, 0o644)
+		_clear_probe_fixtures()
+		print("--- blocked-rewrite case skipped: this account cannot deny writes ---")
+		return
+	_return_stashed_backups(PROBE_STASH_DIR_NAME)
+	assert_true(_read_file_bytes(root_path) == PackedByteArray([0x61, 0xEF, 0xBF, 0xBD, 0x62]),
+		"a blocked root rewrite leaves the root file untouched")
+	assert_true(_read_file_bytes(stash_path) == PackedByteArray([0x61, 0xC3, 0x62]),
+		"a blocked root rewrite keeps the stashed original")
+	FileAccess.set_unix_permissions(root_path, 0o644)
 	_clear_probe_fixtures()
 
 
@@ -566,7 +591,8 @@ func _return_stashed_backups(stash_dir_name := STASH_DIR_NAME) -> void:
 				# Unreadable stash copy: cannot verify it, so keep it as a leftover.
 				print("STASH NOTE: %s could not be verified; keeping it in the stash" % name)
 				continue
-			if stash_bytes == _read_file_bytes(root_path):
+			var root_bytes: Variant = _read_file_bytes(root_path)
+			if stash_bytes == root_bytes:
 				# Identical: root already holds the correct bytes. Drop the stash
 				# duplicate instead of delete-then-rename, which would strand the
 				# backup if the stash directory is not writable (PR #607 review).
@@ -583,6 +609,15 @@ func _return_stashed_backups(stash_dir_name := STASH_DIR_NAME) -> void:
 				if _write_bytes(root_path, stash_bytes):
 					if stash.remove(name) != OK:
 						print("STASH NOTE: could not drop duplicate %s; keeping it in the stash" % name)
+				elif typeof(root_bytes) == TYPE_PACKED_BYTE_ARRAY:
+					# The failed open may already have truncated root; restore the
+					# prior bytes best-effort, and keep the stashed original either way.
+					if _write_bytes(root_path, root_bytes):
+						print("STASH NOTE: %s root rewrite failed; previous bytes restored, stash copy kept" % name)
+					else:
+						print("STASH NOTE: %s root rewrite failed; keeping the stash original" % name)
+				else:
+					print("STASH NOTE: %s root rewrite failed; keeping the stash original" % name)
 				continue
 			print("STASH NOTE: %s differs from the root file; keeping it in the stash" % name)
 			continue
@@ -641,6 +676,9 @@ func _write_text(path: String, text: String) -> void:
 	file.close()
 
 
+## Writes `bytes` and verifies by re-reading. open(WRITE) truncates first, so
+## a partial write (disk full) must not report success to callers that drop
+## the stashed original on true (PR #607 review).
 func _write_bytes(path: String, bytes: PackedByteArray) -> bool:
 	var file := FileAccess.open(path, FileAccess.WRITE)
 	if file == null:
@@ -648,6 +686,9 @@ func _write_bytes(path: String, bytes: PackedByteArray) -> bool:
 		return false
 	file.store_buffer(bytes)
 	file.close()
+	if _read_file_bytes(path) != bytes:
+		print("test could not verify the write of %s" % path)
+		return false
 	return true
 
 
