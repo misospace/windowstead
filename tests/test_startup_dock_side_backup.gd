@@ -27,8 +27,11 @@ const SETTINGS_PATH := "user://windowstead.settings"
 const BACKUP_PREFIX := "windowstead-backup-"
 ## Must NOT start with BACKUP_PREFIX, or list_backups() would still see it.
 const STASH_DIR_NAME := "startup_dock_side_backup_suite_stash"
-## A scratch stash the return test drives without touching the real one.
+## A scratch stash the return test drives without touching the real one. Its
+## file name deliberately carries no BACKUP_PREFIX, so an interrupted run
+## cannot strand a probe that a later capture would adopt as player data.
 const PROBE_STASH_DIR_NAME := "stash_return_probe_suite_stash"
+const PROBE_FILE_NAME := "stash-return-probe.save"
 ## A tick value no bootstrapped colony can produce, so a recovered save is
 ## unmistakably the pre-change colony.
 const PREVIOUS_TICK := 99
@@ -43,6 +46,11 @@ var main: Node
 
 
 func run_tests() -> void:
+	# Return leftovers BEFORE capturing so the crash-recovery journal accounts
+	# for them: the harness restore deletes root backups it did not capture
+	# (PR #607 review).
+	_return_stashed_backups()
+
 	# Snapshot the player data this suite tramples FIRST, before any node is
 	# created that could write, so teardown can put the developer's real data
 	# back verbatim (PR #518 review). The shared harness guard (issue #522)
@@ -78,7 +86,7 @@ func run_tests() -> void:
 	await _new_game_backs_up_and_surfaces_notice()
 	await _captured_user_data_restores_verbatim()
 	await _zero_byte_user_files_restore_verbatim()
-	_stash_return_replaces_restored_copy()
+	_stash_return_resolves_root_collision()
 
 	_delete_suite_backups()
 	main.queue_free()
@@ -314,32 +322,68 @@ func _zero_byte_user_files_restore_verbatim() -> void:
 
 
 ## Teardown restores captured backups at the root right before returning the
-## stash, so the return can meet a copy of its own name there. A strict rename
-## that strands the original makes the next setup abort with STASH FAILED (PR
-## #607 review). Uses a probe stash so the developer's real one stays hidden.
-func _stash_return_replaces_restored_copy() -> void:
+## stash, so the return can meet a copy of its own name there. An identical
+## root copy — the realistic case, since the capture read the same file the
+## stash holds — is replaced and the stash emptied; a differing one keeps both
+## copies for a later run instead of being overwritten (PR #607 review). The
+## probe name carries no BACKUP_PREFIX, so no capture/restore path can adopt a
+## stranded probe as player data even if an interrupted run leaves one behind.
+func _stash_return_resolves_root_collision() -> void:
 	print("")
-	print("--- stash return replaces a restored copy at the same name (PR #607 review) ---")
-	var backup_name := "%sstash-return-probe" % BACKUP_PREFIX
-	var root_path := "user://%s" % backup_name
+	print("--- stash return resolves a root-name collision (PR #607 review) ---")
 	var dir := DirAccess.open("user://")
 	if not assert_true(dir != null, "fixture: user:// directory openable"):
 		return
-	# Clear a probe an earlier crashed run may have left behind.
-	dir.remove(PROBE_STASH_DIR_NAME)
+	var root_path := "user://%s" % PROBE_FILE_NAME
+	var stash_path := "user://%s/%s" % [PROBE_STASH_DIR_NAME, PROBE_FILE_NAME]
+
+	# Identical bytes: the collision resolves to one file and the stash is
+	# consumed, so the next setup cannot trip over a stranded name.
+	_clear_stash_return_probe()
 	if not assert_true(dir.make_dir(PROBE_STASH_DIR_NAME) == OK,
 			"fixture: probe stash directory created"):
 		return
-	_write_text("user://%s/%s" % [PROBE_STASH_DIR_NAME, backup_name], "stashed original")
-	_write_text(root_path, "harness-restored copy")
-
+	_write_text(stash_path, "identical bytes")
+	_write_text(root_path, "identical bytes")
 	_return_stashed_backups(PROBE_STASH_DIR_NAME)
-
-	assert_eq(_read_text(root_path), "stashed original",
-		"the stashed original replaces the copy the restore wrote")
+	assert_eq(_read_text(root_path), "identical bytes",
+		"an identical root copy collapses to the stashed file")
 	assert_true(DirAccess.open("user://%s" % PROBE_STASH_DIR_NAME) == null,
 		"the emptied probe stash directory is removed")
-	DirAccess.remove_absolute(ProjectSettings.globalize_path(root_path))
+
+	# Different bytes: both survive — the root file is untouched and the
+	# stashed copy stays in the stash for a later run to retry.
+	if not assert_true(dir.make_dir(PROBE_STASH_DIR_NAME) == OK,
+			"fixture: probe stash directory recreated"):
+		return
+	_write_text(stash_path, "stashed original")
+	_write_text(root_path, "a different root file")
+	_return_stashed_backups(PROBE_STASH_DIR_NAME)
+	assert_eq(_read_text(root_path), "a different root file",
+		"a differing root file is not overwritten")
+	assert_eq(_read_text(stash_path), "stashed original",
+		"the stashed copy is kept, not overwritten")
+	_clear_stash_return_probe()
+
+
+## Remove the probe's root file and probe stash (with contents) so an
+## interrupted run cannot strand them. Touches only probe-owned paths — never
+## player data or the real stash.
+func _clear_stash_return_probe() -> void:
+	var dir := DirAccess.open("user://")
+	if dir == null:
+		return
+	DirAccess.remove_absolute(ProjectSettings.globalize_path("user://%s" % PROBE_FILE_NAME))
+	var stash := DirAccess.open("user://%s" % PROBE_STASH_DIR_NAME)
+	if stash != null:
+		stash.list_dir_begin()
+		var entry := stash.get_next()
+		while entry != "":
+			if not stash.current_is_dir():
+				stash.remove(entry)
+			entry = stash.get_next()
+		stash.list_dir_end()
+		dir.remove(PROBE_STASH_DIR_NAME)
 
 
 ## Put the session in a known startup state: the given dock anchor applied,
@@ -388,21 +432,27 @@ func _backup_file_names(dir: DirAccess) -> Array[String]:
 
 
 ## Move every pre-existing backup into a subdirectory list_backups() cannot
-## see, instead of deleting it. Also returns the stash left behind by a
-## previously interrupted run before stashing again. Returns false when a
-## backup could not be stashed: a backup left at the user:// root would be
-## deleted by the suite's own cleanup, so the caller must refuse to run.
+## see, instead of deleting it. run_tests has already returned any stash
+## leftovers to the root before the capture (so the crash-recovery journal
+## accounts for them), so this only stashes. Returns false when a backup could
+## not be stashed — e.g. a collision with a differing leftover the return kept
+## — and the caller must then refuse to run rather than overwrite either copy.
 func _stash_preexisting_backups() -> bool:
 	var dir := DirAccess.open("user://")
 	if dir == null:
 		return false
-	_return_stashed_backups()
 	var mk := dir.make_dir(STASH_DIR_NAME)
 	if mk != OK and mk != ERR_ALREADY_EXISTS:
 		print("STASH FAILED: cannot create %s (%s)" % [STASH_DIR_NAME, error_string(mk)])
 		return false
 	for backup_name in _backup_file_names(dir):
-		var err := dir.rename(backup_name, "%s/%s" % [STASH_DIR_NAME, backup_name])
+		var dest := "%s/%s" % [STASH_DIR_NAME, backup_name]
+		if FileAccess.file_exists("user://" + dest):
+			# The return kept a differing collision in the stash; moving this
+			# would overwrite it, so refuse to run and leave both files alone.
+			print("STASH FAILED: %s collides with a stashed leftover; refusing to run" % backup_name)
+			return false
+		var err := dir.rename(backup_name, dest)
 		if err != OK:
 			print("STASH FAILED: cannot move %s (%s)" % [backup_name, error_string(err)])
 			return false
@@ -422,12 +472,16 @@ func _return_stashed_backups(stash_dir_name := STASH_DIR_NAME) -> void:
 		entry = stash.get_next()
 	stash.list_dir_end()
 	for name in names:
+		var root_path := "user://" + name
+		if FileAccess.file_exists(root_path):
+			var stash_text: Variant = _capture_user_file_text("user://%s/%s" % [stash_dir_name, name])
+			# The teardown restore guarantees an identical copy, but a setup
+			# collision can be a different file — both must survive.
+			if typeof(stash_text) != TYPE_STRING or stash_text != _capture_user_file_text(root_path):
+				print("STASH NOTE: %s differs from the root file; keeping it in the stash" % name)
+				continue
+			DirAccess.remove_absolute(ProjectSettings.globalize_path(root_path))
 		var err := stash.rename(name, "../" + name)
-		if err != OK and FileAccess.file_exists("user://" + name):
-			# A strict rename refuses an existing target; the harness-restored
-			# copy is byte-identical to the stashed original, so replace it.
-			DirAccess.remove_absolute(ProjectSettings.globalize_path("user://" + name))
-			err = stash.rename(name, "../" + name)
 		if err != OK:
 			# Safe-by-design leftover: the file stays in the stash where a
 			# later run's setup retries the return.
