@@ -20,13 +20,15 @@ extends "res://tests/test_case.gd"
 ## into a subdirectory list_backups() cannot see and teardown moves them
 ## back byte-exactly; the suite only ever deletes backup files it recorded
 ## creating itself — ownership comes from the action's own event report,
-## never from a directory diff — an incomplete stash return fails the run
-## rather than passing over hidden originals, its teardown restore skips
-## backups entirely, setup captures after stashing with the journal flagged
-## stash-owned so crash replay never touches backups, foreign backups are
-## quarantined out of production pruning's view while a backup-creating
-## action runs, and probe fixtures reserve fresh names instead of writing
-## fixed ones (PR #607 review).
+## never from a directory diff, and the ledger retires a name with its
+## file and verifies its bytes before deleting or trusting — an incomplete
+## stash or quarantine return fails the run rather than passing over hidden
+## originals, its teardown restore skips backups entirely, setup captures
+## after stashing with the journal flagged stash-owned so crash replay never
+## touches backups, foreign backups are quarantined out of production
+## pruning's view while a backup-creating action runs (with their leftovers
+## returned at startup), and probe fixtures reserve fresh names instead of
+## writing fixed ones (PR #607 review).
 
 const SAVE_PATH := "user://windowstead.save"
 const SETTINGS_PATH := "user://windowstead.settings"
@@ -66,6 +68,18 @@ func run_tests() -> void:
 	# silently over hidden originals (PR #607 review).
 	if not _return_stashed_backups():
 		print("SETUP FAILED: stashed backups could not be returned; refusing to run")
+		quit(1)
+		return
+
+	# Return a crashed run's quarantine leftover to the root before stashing,
+	# so it is hidden and returned byte-exactly like any other pre-existing
+	# backup; an incomplete return refuses the run rather than passing over a
+	# backup the game cannot see (PR #607 review).
+	if not _return_isolated_backups():
+		print("SETUP FAILED: quarantined backups could not be returned; refusing to run")
+		# Same journal disarm as the stash refusal: this run has not captured
+		# a snapshot, and a decoded-String apply could corrupt invalid UTF-8.
+		_remove_pending_snapshot()
 		quit(1)
 		return
 
@@ -118,12 +132,15 @@ func run_tests() -> void:
 	_journal_replay_honors_stash_ownership()
 	_cleanup_keeps_backups_the_suite_did_not_create()
 	await _backup_creation_cannot_prune_foreign_backups()
+	_retired_backup_names_are_free_again()
+	_quarantine_recovery_returns_leftovers_and_reports_incomplete()
 
 	_delete_suite_backups()
-	# Heal any isolation leftover (an early-returned test or a crashed run)
-	# so the developer's mid-run copies are back at the root before the
-	# stash return merges everything (PR #607 review).
-	_restore_isolated_backups()
+	# This run's isolated backups go back to the root before the stash return
+	# merges everything; an incomplete return fails the suite rather than
+	# letting a developer backup stay hidden behind a note (PR #607 review).
+	assert_true(_restore_isolated_backups(),
+		"every isolated backup returned to the root where the game can see it")
 	main.queue_free()
 	game_state.queue_free()
 	# The stash owns the developer's backups: restore the player files without
@@ -364,6 +381,11 @@ func _captured_user_data_restores_verbatim() -> void:
 		assert_eq(_read_text(String(backup_path)),
 			String(expected_contents[String(backup_path)]),
 			"backup content restored unchanged: %s" % String(backup_path).get_file())
+	# The restore recreated the suite's own backups under names the sweep
+	# had retired; re-record them so the teardown sweep still removes them
+	# (PR #607 review).
+	for backup_path in expected_backups:
+		_note_created_backup(String(backup_path))
 
 
 ## A pre-existing zero-byte save or backup must come back zero-byte, not be
@@ -706,6 +728,121 @@ func _backup_creation_cannot_prune_foreign_backups() -> void:
 		_delete_probe_backup_if_mine(foreign_name, foreign_text)
 
 
+## A removed file's name is free again (PR #607 review): the ledger records
+## the bytes a created file held and retires the name with the file, so a
+## backup a developer later drops at that name is never claimed by the next
+## sweep — and isolation never trusts a stale entry either.
+func _retired_backup_names_are_free_again() -> void:
+	print("")
+	print("--- retired backup names are free again (PR #607 review) ---")
+	_delete_suite_backups()
+	var suite_name := _reserve_probe_backup_name("retire-probe")
+	if not assert_true(not suite_name.is_empty(),
+			"fixture: a free suite probe name was reserved"):
+		return
+	var suite_text := "suite created this backup"
+	_write_text("user://%s" % suite_name, suite_text)
+	_note_created_backup(suite_name)
+	_delete_suite_backups()
+	assert_false(FileAccess.file_exists("user://%s" % suite_name),
+		"the suite removes its own recorded backup")
+	# A developer drops a different backup at the freed name: the next sweep
+	# must not claim it.
+	var replacement_text := "developer copy at the freed name"
+	_write_text("user://%s" % suite_name, replacement_text)
+	_delete_suite_backups()
+	assert_eq(_read_text("user://%s" % suite_name), replacement_text,
+		"a backup dropped at a retired name survives the next sweep")
+	# Isolation trusts only recorded bytes, not the name: the replacement is
+	# quarantined like any foreign file.
+	if not assert_true(_isolate_foreign_backups(),
+			"fixture: isolation succeeded for the replacement probe"):
+		_delete_probe_backup_if_mine(suite_name, replacement_text)
+		return
+	assert_false(FileAccess.file_exists("user://%s" % suite_name),
+		"the replacement at a retired name is quarantined, not trusted")
+	assert_true(_restore_isolated_backups(), "the quarantine return completed")
+	assert_eq(_read_text("user://%s" % suite_name), replacement_text,
+		"the quarantined replacement is back at the root")
+	# A recorded name whose bytes were swapped in place is not ours either.
+	var swap_name := _reserve_probe_backup_name("swap-probe")
+	if not assert_true(not swap_name.is_empty(),
+			"fixture: a free swap probe name was reserved"):
+		_delete_probe_backup_if_mine(suite_name, replacement_text)
+		return
+	_write_text("user://%s" % swap_name, "original suite bytes")
+	_note_created_backup(swap_name)
+	_write_text("user://%s" % swap_name, "developer swap-in bytes")
+	_delete_suite_backups()
+	assert_eq(_read_text("user://%s" % swap_name), "developer swap-in bytes",
+		"a recorded name whose bytes no longer match is left in place")
+	_delete_probe_backup_if_mine(swap_name, "developer swap-in bytes")
+	_delete_probe_backup_if_mine(suite_name, replacement_text)
+
+
+## Quarantine recovery (PR #607 review): a crashed run's isolation leftover
+## returns to the root at startup like any other pre-existing backup, and an
+## incomplete quarantine return — a name that reappeared at the root, or an
+## unexpected entry — fails the caller instead of passing silently.
+func _quarantine_recovery_returns_leftovers_and_reports_incomplete() -> void:
+	print("")
+	print("--- quarantine recovery returns leftovers and reports incomplete (PR #607 review) ---")
+	var dir := DirAccess.open("user://")
+	if not assert_true(dir != null, "fixture: user:// directory openable"):
+		return
+	# The leftover returns to the root and the directory is freed.
+	if not assert_true(dir.make_dir(ISOLATION_DIR_NAME) == OK,
+			"fixture: isolation directory created for the leftover probe"):
+		return
+	var leftover_name := _reserve_probe_backup_name("quarantine-leftover")
+	if not assert_true(not leftover_name.is_empty(),
+			"fixture: a free leftover probe name was reserved"):
+		return
+	var leftover_text := "stranded by a crashed run"
+	_write_text("user://%s/%s" % [ISOLATION_DIR_NAME, leftover_name], leftover_text)
+	assert_true(_return_isolated_backups(), "the leftover return completed")
+	assert_eq(_read_text("user://%s" % leftover_name), leftover_text,
+		"the crashed run's leftover is back at the root")
+	assert_true(DirAccess.open("user://%s" % ISOLATION_DIR_NAME) == null,
+		"the emptied isolation directory is removed")
+	# A name that reappeared at the root keeps its file: the isolated copy
+	# stays, and the return reports itself incomplete.
+	if not assert_true(dir.make_dir(ISOLATION_DIR_NAME) == OK,
+			"fixture: isolation directory recreated for the collision probe"):
+		return
+	_write_text("user://%s/%s" % [ISOLATION_DIR_NAME, leftover_name], leftover_text)
+	_write_text("user://%s" % leftover_name, "a different root file")
+	assert_false(_return_isolated_backups(),
+		"a reappeared root name makes the quarantine return incomplete")
+	assert_eq(_read_text("user://%s" % leftover_name), "a different root file",
+		"the reappeared root file is not overwritten")
+	assert_eq(_read_text("user://%s/%s" % [ISOLATION_DIR_NAME, leftover_name]), leftover_text,
+		"the isolated copy stays in the directory")
+	# An unexpected (non-backup) entry is left in place and reported.
+	_write_text("user://%s/not-a-backup.txt" % ISOLATION_DIR_NAME, "unrelated file")
+	assert_false(_return_isolated_backups(),
+		"an unexpected quarantine entry makes the return incomplete")
+	assert_eq(_read_text("user://%s/not-a-backup.txt" % ISOLATION_DIR_NAME), "unrelated file",
+		"the unexpected entry is left exactly where it was")
+	# The teardown restore reports completeness the same way: with the
+	# unexpected entry gone but the root name still occupied, it stays
+	# incomplete; once the reappeared file is cleared, the isolated copy
+	# returns and the directory is freed.
+	var iso := DirAccess.open("user://" + ISOLATION_DIR_NAME)
+	if iso != null:
+		iso.remove("not-a-backup.txt")
+	assert_false(_restore_isolated_backups(),
+		"the teardown restore stays incomplete while the root name is occupied")
+	_delete_probe_backup_if_mine(leftover_name, "a different root file")
+	assert_true(_restore_isolated_backups(),
+		"the teardown restore completes once the root name is free")
+	assert_eq(_read_text("user://%s" % leftover_name), leftover_text,
+		"the isolated leftover is back at the root")
+	assert_true(DirAccess.open("user://%s" % ISOLATION_DIR_NAME) == null,
+		"the isolation directory is freed")
+	_delete_probe_backup_if_mine(leftover_name, leftover_text)
+
+
 ## Remove every probe fixture (root file and probe stash with contents) so an
 ## interrupted run cannot strand them. Touches only probe-owned paths — never
 ## player data or the real stash.
@@ -780,16 +917,19 @@ func _select_dock_option(index: int) -> void:
 	main.dock_side_option.item_selected.emit(index)
 
 
-## Bare names of backups this suite wrote itself or that its own actions
-## named in their event report. Cleanup deletes only these, so a backup a
-## developer drops into user:// mid-run is never removed (PR #607 review).
+## Bare names of backups this suite created, mapped to the exact bytes the
+## file held at creation. Cleanup deletes and retires a name only when the
+## file still present matches those bytes; a replacement under a recorded
+## name is foreign — left alone by cleanup and quarantined by isolation,
+## never trusted (PR #607 review).
 var _suite_created_backups := {}
 
 
 func _note_created_backup(name_or_path: String) -> void:
 	var bare_name := name_or_path.trim_prefix("user://")
-	if not bare_name.is_empty():
-		_suite_created_backups[bare_name] = true
+	if bare_name.is_empty():
+		return
+	_suite_created_backups[bare_name] = _read_file_bytes("user://%s" % bare_name)
 
 
 ## Records the exact backup file a production action reported in its event
@@ -811,17 +951,29 @@ func _note_backups_reported_by_events(prefix: String) -> void:
 			return
 
 
-## Delete only the backups this suite recorded as its own. The developer's
-## pre-existing backups are hidden in the stash directory for the whole run,
-## and anything else that reaches the root (e.g. a file copied in mid-run) is
-## left untouched (issue #521 review convention, issue #606, PR #607 review).
+## Delete only the backups this suite recorded as its own, and only while
+## the file still present holds the exact bytes the suite recorded at
+## creation: a replacement under a recorded name is not ours to delete.
+## Ownership retires with the file — a name the suite removed (or that no
+## longer holds a file) is free again, so a backup a developer later drops
+## at that name is never claimed (PR #607 review).
 func _delete_suite_backups() -> void:
 	var dir := DirAccess.open("user://")
 	if dir == null:
 		return
 	for backup_name in _backup_file_names(dir):
-		if _suite_created_backups.has(backup_name):
-			dir.remove(backup_name)
+		if not _suite_created_backups.has(backup_name):
+			continue
+		var held: Variant = _suite_created_backups[backup_name]
+		_suite_created_backups.erase(backup_name)
+		var current: Variant = _read_file_bytes("user://%s" % backup_name)
+		if current != held:
+			print("CLEANUP NOTE: %s no longer holds the bytes the suite created; leaving it in place" % backup_name)
+			continue
+		dir.remove(backup_name)
+	for stale_name in _suite_created_backups.keys():
+		if not FileAccess.file_exists("user://%s" % stale_name):
+			_suite_created_backups.erase(stale_name)
 
 
 func _backup_file_names(dir: DirAccess) -> Array[String]:
@@ -861,7 +1013,10 @@ func _isolate_foreign_backups() -> bool:
 		return false
 	var moved: Array[String] = []
 	for backup_name in _backup_file_names(dir):
-		if _suite_created_backups.has(backup_name):
+		if _suite_created_backups.has(backup_name) \
+				and _read_file_bytes("user://%s" % backup_name) == _suite_created_backups[backup_name]:
+			# The suite's own file, byte-identical to what it created.
+			# A replacement under a recorded name is foreign: isolate it.
 			continue
 		var dest := "%s/%s" % [ISOLATION_DIR_NAME, backup_name]
 		if FileAccess.file_exists("user://" + dest):
@@ -879,33 +1034,78 @@ func _isolate_foreign_backups() -> bool:
 
 
 ## Move every isolated backup back to the root and remove the isolation
-## directory. A name that reappeared at the root keeps its file: the
-## isolated copy stays in the directory (reported, never overwritten) —
-## the same collision rule the stash return follows (PR #607 review).
-func _restore_isolated_backups() -> void:
+## directory. Returns false when a name that reappeared at the root keeps
+## its file (the isolated copy stays, reported, never overwritten — the
+## same collision rule the stash return follows) or the directory cannot be
+## freed: the caller must surface the incomplete return, because files still
+## in the directory are backups the game cannot see (PR #607 review).
+func _restore_isolated_backups() -> bool:
 	var dir := DirAccess.open("user://")
 	if dir == null:
-		return
+		return false
 	if dir.is_link(ISOLATION_DIR_NAME):
 		# A link stands in for someone else's directory: never enumerate
 		# and move through it (PR #607 review).
 		print("ISOLATION NOTE: %s is a link; leaving it and whatever it points at alone" % ISOLATION_DIR_NAME)
-		return
+		return false
 	var iso := DirAccess.open("user://" + ISOLATION_DIR_NAME)
 	if iso == null:
-		return
+		return true
+	var complete := true
 	iso.list_dir_begin()
 	var entry := iso.get_next()
 	while entry != "":
 		if not iso.current_is_dir():
 			if FileAccess.file_exists("user://%s" % entry):
 				print("ISOLATION NOTE: %s reappeared at the root; keeping the isolated copy" % entry)
+				complete = false
 			elif iso.rename(entry, "../%s" % entry) != OK:
 				print("ISOLATION NOTE: could not return %s; keeping it isolated" % entry)
+				complete = false
 		entry = iso.get_next()
 	iso.list_dir_end()
 	if dir.remove(ISOLATION_DIR_NAME) != OK:
 		print("ISOLATION NOTE: %s still holds files; a later run returns them" % ISOLATION_DIR_NAME)
+		complete = false
+	return complete
+
+
+## Startup quarantine recovery: return a crashed run's isolation leftover to
+## the root before stashing, so it is hidden and returned byte-exactly like
+## any other pre-existing backup. Entries that are not backups are left
+## exactly where they are (the stash's unexpected-entry rule). Returns false
+## when anything stays behind — the caller must refuse the run rather than
+## pass over a backup the game cannot see (PR #607 review).
+func _return_isolated_backups() -> bool:
+	var dir := DirAccess.open("user://")
+	if dir == null:
+		return false
+	if dir.is_link(ISOLATION_DIR_NAME):
+		print("QUARANTINE RETURN FAILED: %s is a link, not a suite-controlled directory" % ISOLATION_DIR_NAME)
+		return false
+	var iso := DirAccess.open("user://" + ISOLATION_DIR_NAME)
+	if iso == null:
+		return true
+	var complete := true
+	iso.list_dir_begin()
+	var entry := iso.get_next()
+	while entry != "":
+		if not iso.current_is_dir():
+			if not entry.begins_with(BACKUP_PREFIX):
+				print("QUARANTINE RETURN FAILED: unexpected entry %s; leaving it in place" % entry)
+				complete = false
+			elif FileAccess.file_exists("user://%s" % entry):
+				print("QUARANTINE RETURN FAILED: %s reappeared at the root; keeping the isolated copy" % entry)
+				complete = false
+			elif iso.rename(entry, "../%s" % entry) != OK:
+				print("QUARANTINE RETURN FAILED: could not return %s; keeping it isolated" % entry)
+				complete = false
+		entry = iso.get_next()
+	iso.list_dir_end()
+	if complete and dir.remove(ISOLATION_DIR_NAME) != OK:
+		print("QUARANTINE RETURN FAILED: could not free %s" % ISOLATION_DIR_NAME)
+		complete = false
+	return complete
 
 
 ## Move every pre-existing backup into a subdirectory list_backups() cannot
