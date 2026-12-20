@@ -331,6 +331,7 @@ func _on_startup_new_game() -> void:
 	# Check has_live_save() before the copy: an empty backup_save() also means
 	# "no prior save", so a failed snapshot must not erase a live colony (#178, #594).
 	var had_live_save := GameState.has_live_save()
+	var fingerprint_before := GameState.live_save_fingerprint()
 	var backup_path: String = GameState.backup_save()
 	if had_live_save and backup_path.is_empty():
 		# Latch persist() off: the colony may hold unsaved progress, and the
@@ -338,6 +339,11 @@ func _on_startup_new_game() -> void:
 		_reset_gate_blocked = true
 		_reveal_delete_save()
 		_push_startup_notice("New Game cancelled: the existing save could not be backed up, so nothing was changed. Free up space or check the save file, then try again — or use Delete Save to clear the un-backable save.")
+		return
+	if GameState.live_save_fingerprint() != fingerprint_before:
+		# Another writer replaced the save during the backup window, so the
+		# snapshot above is not the save this reset would overwrite (#594).
+		_push_startup_notice("New Game cancelled: the save changed while it was being backed up, so nothing was changed. Try New Game again to back up the newer save.")
 		return
 	_delete_save_revealed = false
 	_delete_save_fingerprint = ""
@@ -1301,11 +1307,19 @@ func _on_dock_side_selected(index: int) -> void:
 		# Check has_live_save() before the copy: an empty backup_save() also means
 		# "no prior save", so a failed snapshot must not erase a live colony (#178, #515, #594).
 		var had_live_save := GameState.has_live_save()
+		var fingerprint_before := GameState.live_save_fingerprint()
 		var backup_path: String = GameState.backup_save()
 		if had_live_save and backup_path.is_empty():
 			_reveal_delete_save()
 			sync_dock_option(String(settings.get("dock_anchor", "bottom")))
 			_push_startup_notice("Dock change cancelled: the existing save could not be backed up, so nothing was changed. Free up space or check the save file, then try again — or use Delete Save from the startup menu to clear the un-backable save.")
+			set_menu_mode(previous_mode)
+			return
+		if GameState.live_save_fingerprint() != fingerprint_before:
+			# Another writer replaced the save during the backup window, so
+			# the snapshot above is not the save this change would overwrite.
+			sync_dock_option(String(settings.get("dock_anchor", "bottom")))
+			_push_startup_notice("Dock change cancelled: the save changed while it was being backed up, so nothing was changed. Try the change again to back up the newer save.")
 			set_menu_mode(previous_mode)
 			return
 		_delete_save_revealed = false

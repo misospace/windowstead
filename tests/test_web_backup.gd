@@ -47,6 +47,8 @@ func run_tests() -> void:
 	flow_delete_live_save_keeps_web_backups()
 	flow_delete_live_save_removal_failure_keeps_everything()
 	flow_corrupt_payload_counts_as_live_save_web()
+	flow_restore_stages_unparseable_live_payload_web()
+	flow_failed_restore_reapplies_unparseable_capture_web()
 	flow_backup_skips_when_no_live_save()
 	flow_backup_write_failure_returns_empty()
 	flow_restore_write_failure_returns_empty()
@@ -502,6 +504,55 @@ func flow_corrupt_payload_counts_as_live_save_web() -> void:
 	# An empty-Dictionary payload holds no colony and keeps reading as absent.
 	_ls[GameState.SAVE_KEY] = "{}"
 	assert_false(_gs.has_live_save(), "an empty-Dictionary web payload reads as absent")
+
+# 5e) A restore over an unparseable live payload still stages it (PR #599
+# review): the raw text is kept as a wrapped capture under the undo key, so
+# the potentially recoverable slot is never overwritten without an undo copy,
+# and Undo Restore re-applies the raw text verbatim.
+func flow_restore_stages_unparseable_live_payload_web() -> void:
+	_ls.clear()
+	_gs._backup_counter = 0
+	_gs.save_game(_valid_state(10))
+	var backup: String = _gs.backup_save()
+	if not assert_true(not backup.is_empty(), "web backup exists for the unparseable-live flow"):
+		return
+	var raw := "{not json"
+	_ls[GameState.SAVE_KEY] = raw
+	var restored: String = _gs.restore_backup()
+	assert_eq(restored, backup, "restore proceeds over an unparseable live payload")
+	assert_eq(int(_gs.load_game().get("tick", -1)), 10, "the restore applied the backup")
+	assert_true(_gs.has_restore_undo(), "the raw live payload was captured for undo")
+	assert_true(_gs.restore_is_pending(), "a restore that captured the raw payload arms the revert flag")
+	var undone: String = _gs.undo_restore_backup()
+	if not assert_eq(undone, GameState.UNDO_SAVE_KEY, "undo consumes the wrapped raw capture"):
+		return
+	assert_eq(String(_ls.get(GameState.SAVE_KEY, "")), raw,
+		"undo re-applies the raw payload verbatim, not the wrapper")
+	assert_eq(_gs.undo_restore_backup(), "", "the consumed capture is never applied twice")
+
+# 5f) A failed restore over an unparseable live payload keeps the wrapped raw
+# capture in the staging key, and reapply_failed_restore_capture() puts the
+# raw payload back verbatim (PR #599 review).
+func flow_failed_restore_reapplies_unparseable_capture_web() -> void:
+	_ls.clear()
+	_gs._backup_counter = 0
+	_gs.save_game(_valid_state(10))
+	var backup: String = _gs.backup_save()
+	if not assert_true(not backup.is_empty(), "web backup exists for the reapply flow"):
+		return
+	var raw := "{not json"
+	_ls[GameState.SAVE_KEY] = raw
+	_fail_write_keys[GameState.SAVE_KEY] = true
+	assert_eq(_gs.restore_backup(), "", "restore fails when the live write fails")
+	_fail_write_keys.clear()
+	assert_true(_gs.has_restore_undo(), "the failed restore kept the raw capture")
+	assert_true(_ls.has(GameState.UNDO_STAGE_KEY), "the failed restore kept its staging capture")
+	var reapplied: String = _gs.reapply_failed_restore_capture()
+	if not assert_eq(reapplied, GameState.UNDO_STAGE_KEY, "reapply consumes the staging capture"):
+		return
+	assert_eq(String(_ls.get(GameState.SAVE_KEY, "")), raw,
+		"reapply re-applies the raw payload verbatim, not the wrapper")
+	assert_true(_ls.has(GameState.BACKUP_STORAGE_KEY), "the reapply leaves the backup set in place")
 
 # 6) backup_save() is a no-op when there is no live save to back up.
 func flow_backup_skips_when_no_live_save() -> void:

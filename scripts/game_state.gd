@@ -39,6 +39,12 @@ const UNDO_SAVE_PATH := "user://windowstead-undo.save"
 const UNDO_STAGE_KEY := "windowstead-save-v2-undo-stage"
 const UNDO_STAGE_PATH := "user://windowstead-undo-stage.save"
 
+# Wrapper for a web live payload that exists but cannot be parsed (PR #599
+# review): the raw text is kept in the undo slots as {key: raw} so every
+# slot reader still sees a parseable capture, and the apply sites write the
+# raw text back verbatim instead of losing a potentially recoverable save.
+const UNDO_RAW_PAYLOAD_KEY := "__raw_unparseable_payload__"
+
 # Prefix for path-routed localStorage slots. The empty path keeps using
 # SAVE_KEY so existing web saves load unchanged; any non-empty path maps to a
 # distinct slot so save_game/load_game honor `path` on web exactly as the
@@ -1252,9 +1258,17 @@ func restore_backup(path: String = "") -> String:
 	var staged := false
 	var staged_json := ""
 	if use_local_storage:
-		var live := _read_storage_payload(SAVE_KEY)
-		if not live.is_empty():
+		# The production reader hands back a Dictionary or the raw String of
+		# an unparseable payload; a present-but-unparseable one is captured as
+		# wrapped raw text so the restore never overwrites recoverable data
+		# with no undo copy (PR #599 review). Any other read stays unarmed,
+		# matching the old {} degradation (#525 review).
+		var live: Variant = _local_storage_reader.call(SAVE_KEY)
+		if live is String:
+			staged_json = JSON.stringify({UNDO_RAW_PAYLOAD_KEY: String(live)})
+		elif live is Dictionary and not (live as Dictionary).is_empty():
 			staged_json = JSON.stringify(live)
+		if not staged_json.is_empty():
 			staged = bool(_local_storage_writer.call(UNDO_STAGE_KEY, staged_json))
 			if not staged:
 				return ""
@@ -1382,7 +1396,7 @@ func undo_restore_backup() -> String:
 			payload = _read_storage_payload(slot)
 		if payload.is_empty():
 			return ""
-		if not bool(_local_storage_writer.call(SAVE_KEY, JSON.stringify(payload))):
+		if not bool(_local_storage_writer.call(SAVE_KEY, _undo_payload_text(payload))):
 			return ""
 		_local_storage_remover.call(slot)
 		_restore_pending = false
@@ -1420,7 +1434,7 @@ func reapply_failed_restore_capture() -> String:
 		var payload := _read_storage_payload(UNDO_STAGE_KEY)
 		if payload.is_empty():
 			return ""
-		if not bool(_local_storage_writer.call(SAVE_KEY, JSON.stringify(payload))):
+		if not bool(_local_storage_writer.call(SAVE_KEY, _undo_payload_text(payload))):
 			return ""
 		_local_storage_remover.call(UNDO_STAGE_KEY)
 		return UNDO_STAGE_KEY
@@ -1467,6 +1481,14 @@ func _read_stage_payload() -> Dictionary:
 		return _read_storage_payload(UNDO_STAGE_KEY)
 	var parsed: Variant = _read_json_file(UNDO_STAGE_PATH)
 	return parsed if parsed is Dictionary else {}
+
+## Text to write a slot capture back over SAVE_KEY: a wrapped raw capture
+## (UNDO_RAW_PAYLOAD_KEY) re-applies its original unparseable text verbatim;
+## anything else serializes normally (PR #599 review).
+static func _undo_payload_text(payload: Dictionary) -> String:
+	if payload.size() == 1 and payload.has(UNDO_RAW_PAYLOAD_KEY):
+		return String(payload[UNDO_RAW_PAYLOAD_KEY])
+	return JSON.stringify(payload)
 
 ## Writes a capture into the undo slot (issue #595 review): a kept
 ## promotion-failure capture a failed restore's staging write overwrote moves

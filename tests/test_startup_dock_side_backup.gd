@@ -72,6 +72,8 @@ func run_tests() -> void:
 	await _new_game_blocked_when_backup_fails()
 	await _orientation_change_blocked_when_backup_fails()
 	await _new_game_on_web_blocks_when_payload_is_corrupt()
+	await _new_game_cancels_when_the_save_changes_during_backup()
+	await _orientation_change_cancels_when_the_save_changes_during_backup()
 	await _new_game_without_prior_save_bootstraps_anyway()
 	await _captured_user_data_restores_verbatim()
 	await _zero_byte_user_files_restore_verbatim()
@@ -369,6 +371,82 @@ func _restore_web_hooks(autoload_state: Node, prior_use: bool, prior_reader: Cal
 	autoload_state._local_storage_reader = prior_reader
 	autoload_state._local_storage_writer = prior_writer
 	autoload_state._local_storage_remover = prior_remover
+
+
+## (PR #599 review) Another writer replacing the live save during the backup
+## window must cancel the reset: the snapshot taken is of a save that no
+## longer exists, so proceeding would overwrite the newer save without ever
+## backing it up. The cancel leaves the replacement byte-identical, seeds no
+## colony, and a retry over the now-stable slot proceeds normally.
+func _new_game_cancels_when_the_save_changes_during_backup() -> void:
+	print("")
+	print("--- new game cancels when the save changes during backup (PR #599 review) ---")
+	_reset_session("bottom")
+	game_state.save_game(_previous_colony_save())
+	var autoload_state := _autoload_game_state()
+	var previous_hook: Callable = autoload_state._copy_write_hook
+	# Dict holder: GDScript lambdas capture by value, so the replacement text
+	# has to travel out through a shared Dictionary.
+	var race := {"replacement_text": ""}
+	# The backup copies normally, but the slot is replaced mid-copy — the
+	# other-tab race this guard exists for.
+	autoload_state._copy_write_hook = func(tmp_path: String, content: String) -> bool:
+		var ok := bool(previous_hook.call(tmp_path, content))
+		var replacement := _previous_colony_save()
+		replacement["tick"] = PREVIOUS_TICK + 7
+		game_state.save_game(replacement)
+		race["replacement_text"] = _read_text(SAVE_PATH)
+		return ok
+	main.show_startup_menu()
+	main.select_startup_anchor("bottom")
+	main._on_startup_new_game()
+	autoload_state._copy_write_hook = previous_hook
+
+	assert_true(_events_mention("changed while it was being backed up"),
+		"a save that changed during the backup surfaces the cancel notice")
+	assert_false(main.game_active,
+		"a cancelled New Game starts no colony")
+	assert_eq(_read_text(SAVE_PATH), String(race["replacement_text"]),
+		"the save replaced mid-backup is left byte-identical")
+	assert_eq(int(game_state.load_game().get("tick", -1)), PREVIOUS_TICK + 7,
+		"the cancelled New Game keeps the newer colony on disk")
+
+	main._on_startup_new_game()
+	await process_frame
+	assert_true(main.game_active,
+		"a New Game retry over the now-stable slot proceeds")
+
+## Same race through the startup orientation-change entry point: the cancel
+## reverts the dropdown and persists no new dock anchor.
+func _orientation_change_cancels_when_the_save_changes_during_backup() -> void:
+	print("")
+	print("--- orientation change cancels when the save changes during backup (PR #599 review) ---")
+	_reset_session("bottom")
+	game_state.save_game(_previous_colony_save())
+	var autoload_state := _autoload_game_state()
+	var previous_hook: Callable = autoload_state._copy_write_hook
+	var race := {"replacement_text": ""}
+	autoload_state._copy_write_hook = func(tmp_path: String, content: String) -> bool:
+		var ok := bool(previous_hook.call(tmp_path, content))
+		var replacement := _previous_colony_save()
+		replacement["tick"] = PREVIOUS_TICK + 7
+		game_state.save_game(replacement)
+		race["replacement_text"] = _read_text(SAVE_PATH)
+		return ok
+	_select_dock_option(DOCK_OPTION_RIGHT)
+	await process_frame
+	autoload_state._copy_write_hook = previous_hook
+
+	assert_true(_events_mention("changed while it was being backed up"),
+		"a save that changed during the backup surfaces the cancel notice")
+	assert_false(main.game_active,
+		"a cancelled orientation change bootstraps no colony")
+	assert_eq(_read_text(SAVE_PATH), String(race["replacement_text"]),
+		"the save replaced mid-backup is left byte-identical")
+	assert_eq(String(main.settings.get("dock_anchor", "")), "bottom",
+		"a cancelled orientation change does not persist the new dock anchor")
+	assert_eq(main.dock_side_option.selected, DOCK_OPTION_BOTTOM,
+		"a cancelled orientation change reverts the dropdown")
 
 
 ## First run through the New Game entry point (no save on disk): a failed copy
