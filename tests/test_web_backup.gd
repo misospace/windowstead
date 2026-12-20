@@ -452,7 +452,11 @@ func flow_delete_live_save_keeps_web_backups() -> void:
 	assert_false(_gs.snapshot_for_restore().is_empty(), "web undo slot seeded before delete_live_save")
 	_gs.restore_backup()
 	assert_true(_gs.restore_is_pending(), "web restore armed the revert flag")
-	assert_true(_gs.delete_live_save(), "web delete_live_save reports success")
+	assert_false(_gs.delete_live_save("stale-fingerprint"),
+		"web delete_live_save refuses a fingerprint that is not the live save")
+	assert_true(_ls.has(GameState.SAVE_KEY), "the refused delete leaves the live web save")
+	assert_true(_gs.delete_live_save(_gs.live_save_fingerprint()),
+		"web delete_live_save reports success for the verified save")
 	assert_false(_ls.has(GameState.SAVE_KEY), "delete_live_save removes the live web save")
 	assert_false(_ls.has(GameState.UNDO_SAVE_KEY), "delete_live_save removes the web undo slot")
 	assert_false(_gs.restore_is_pending(), "delete_live_save clears the revert flag")
@@ -473,7 +477,8 @@ func flow_delete_live_save_removal_failure_keeps_everything() -> void:
 	assert_false(_gs.snapshot_for_restore().is_empty(), "web undo slot seeded before failed delete")
 	var working_remover: Callable = _gs._local_storage_remover
 	_gs._local_storage_remover = func(_key: String) -> void: pass
-	assert_false(_gs.delete_live_save(), "web delete_live_save reports failure when removal silently fails")
+	assert_false(_gs.delete_live_save(_gs.live_save_fingerprint()),
+		"web delete_live_save reports failure when removal silently fails")
 	_gs._local_storage_remover = working_remover
 	assert_true(_ls.has(GameState.SAVE_KEY), "failed delete_live_save leaves the live web save")
 	assert_true(_gs.has_restore_undo(), "failed delete_live_save keeps the undo slot")
@@ -497,7 +502,8 @@ func flow_corrupt_payload_counts_as_live_save_web() -> void:
 	assert_false(_ls.has(GameState.BACKUP_STORAGE_KEY), "the refused snapshot writes no backup entry")
 	assert_eq(String(_ls[GameState.SAVE_KEY]), "{not json",
 		"the refused snapshot leaves the unparseable payload untouched")
-	assert_true(_gs.delete_live_save(), "Delete Save clears an unparseable web payload")
+	assert_true(_gs.delete_live_save(_gs.live_save_fingerprint()),
+		"Delete Save clears an unparseable web payload")
 	assert_false(_ls.has(GameState.SAVE_KEY), "the unparseable slot is gone after the delete")
 	assert_false(_gs.has_live_save(), "the deleted slot reads as absent")
 	assert_eq(_gs.live_save_fingerprint(), "", "the deleted slot has no fingerprint")

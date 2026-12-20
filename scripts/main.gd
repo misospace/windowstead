@@ -343,6 +343,9 @@ func _on_startup_new_game() -> void:
 	if GameState.live_save_fingerprint() != fingerprint_before:
 		# Another writer replaced the save during the backup window, so the
 		# snapshot above is not the save this reset would overwrite (#594).
+		# A loaded colony may still be in memory behind the menu; latch
+		# persist() so the quit flush cannot write it over that newer save.
+		_reset_gate_blocked = true
 		_push_startup_notice("New Game cancelled: the save changed while it was being backed up, so nothing was changed. Try New Game again to back up the newer save.")
 		return
 	_delete_save_revealed = false
@@ -551,19 +554,23 @@ func _on_delete_save_pressed() -> void:
 func _confirm_delete_save() -> void:
 	_close_delete_confirm()
 	# Bind the confirmation to the save the gate warned about: cancel untouched
-	# unless the slot still verifiably holds that save. A save that exists but
-	# whose fingerprint cannot be read (unreadable on desktop) counts as "not the
-	# warned save" rather than being deleted blind — removal needs no read
-	# permission, so skipping the check could unlink an un-backable save the
-	# player was never shown (PR #599 review). An absent save falls through to
-	# the "No save to delete" notice below.
+	# unless the slot verifiably still holds it. Two empty fingerprints match
+	# without proving identity — an unreadable desktop save hashes to "" like a
+	# different unreadable replacement — so an unverifiable save is never
+	# deleted: removal needs no read permission (PR #599 review). An absent
+	# save falls through to the "No save to delete" notice below.
 	var live_fingerprint := GameState.live_save_fingerprint()
 	var had_live_save := GameState.has_live_save()
-	if _delete_save_revealed and had_live_save \
-			and live_fingerprint != _delete_save_fingerprint:
-		_push_startup_notice("The save changed since this warning, so nothing was deleted. Try New Game again to re-check it.")
-		return
-	if not GameState.delete_live_save():
+	if _delete_save_revealed and had_live_save:
+		if live_fingerprint != _delete_save_fingerprint:
+			_push_startup_notice("The save changed since this warning, so nothing was deleted. Try New Game again to re-check it.")
+			return
+		if live_fingerprint.is_empty():
+			_push_startup_notice("The save on disk cannot be read, so its identity cannot be verified and nothing was deleted. Remove the save file by hand only if you are sure it can be lost.")
+			return
+	# delete_live_save re-verifies this fingerprint at the moment of removal,
+	# so a replacement written after the check above is not deleted either.
+	if not GameState.delete_live_save(live_fingerprint):
 		_push_startup_notice("Delete failed: the save could not be removed. Nothing was changed.")
 		return
 	# Discard the loaded colony with the save: the quit flush (exit_game,

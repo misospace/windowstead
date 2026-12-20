@@ -377,12 +377,26 @@ func _restore_web_hooks(autoload_state: Node, prior_use: bool, prior_reader: Cal
 ## window must cancel the reset: the snapshot taken is of a save that no
 ## longer exists, so proceeding would overwrite the newer save without ever
 ## backing it up. The cancel leaves the replacement byte-identical, seeds no
-## colony, and a retry over the now-stable slot proceeds normally.
+## colony, and a retry over the now-stable slot proceeds normally. With a
+## loaded colony in memory behind the menu the cancel also latches persist()
+## off, so the quit flush cannot write the stale colony over the newer save.
 func _new_game_cancels_when_the_save_changes_during_backup() -> void:
 	print("")
 	print("--- new game cancels when the save changes during backup (PR #599 review) ---")
 	_reset_session("bottom")
-	game_state.save_game(_previous_colony_save())
+	# The load gate measures tiles against the save's anchor, so the loaded-
+	# colony fixture carries a full bottom grid (the shared fixture does not).
+	var loaded_save := _previous_colony_save()
+	var dims: Vector2i = main.grid_dims_for_dock_anchor("bottom")
+	var tiles: Array = []
+	for _i in dims.x * dims.y:
+		tiles.append({"kind": "ground", "amount": 0, "resource": "", "build_kind": ""})
+	loaded_save["tiles"] = tiles
+	game_state.save_game(loaded_save)
+	if not assert_true(main.load_saved_game(),
+			"fixture: the colony loads through the normal path"):
+		return
+	main.open_startup_menu()
 	var autoload_state := _autoload_game_state()
 	var previous_hook: Callable = autoload_state._copy_write_hook
 	# Dict holder: GDScript lambdas capture by value, so the replacement text
@@ -410,6 +424,17 @@ func _new_game_cancels_when_the_save_changes_during_backup() -> void:
 		"the save replaced mid-backup is left byte-identical")
 	assert_eq(int(game_state.load_game().get("tick", -1)), PREVIOUS_TICK + 7,
 		"the cancelled New Game keeps the newer colony on disk")
+
+	# The review's quit-flush scenario: the loaded colony stays in memory,
+	# but persist() is latched so exit cannot write it over the newer save.
+	assert_true(main.has_persistable_colony(),
+		"the cancelled New Game keeps the loaded colony in memory")
+	main.save_game()
+	assert_true(_events_mention("Save refused while the reset is blocked"),
+		"the explicit Save refuses while the cancelled reset latches persistence")
+	main.persist(true)
+	assert_eq(_read_text(SAVE_PATH), String(race["replacement_text"]),
+		"the quit flush does not write the loaded colony over the newer save")
 
 	main._on_startup_new_game()
 	await process_frame

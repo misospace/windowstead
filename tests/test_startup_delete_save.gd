@@ -22,7 +22,11 @@ extends "res://tests/test_case.gd"
 ## reset keeps the colony but latches persist() off until the block ends, so
 ## the quit flush cannot write it over the un-backable live save (PR #599
 ## review); a save removed outside the app while the confirmation is open is
-## never reported as deleted.
+## never reported as deleted; a save whose identity reads empty — unreadable
+## on desktop — is never deleted, matching empty fingerprints notwithstanding
+## (PR #599 review), and delete_live_save re-verifies its expected
+## fingerprint at the moment of removal so a replacement that lands after
+## the confirmation's check survives too.
 ##
 ## Developer data safety (issue #521 review convention): the suite must
 ## never delete the developer's own user:// backups, the only recovery
@@ -100,6 +104,8 @@ func run_tests() -> void:
 	await _confirm_after_an_external_replace_cancels()
 	await _blocked_reset_keeps_colony_and_latches_persist()
 	await _confirm_after_an_unverifiable_replace_cancels()
+	await _confirm_after_an_unreadable_replace_of_an_unreadable_save_cancels()
+	await _delete_live_save_demands_a_verified_fingerprint()
 
 	_delete_suite_backups()
 	main.queue_free()
@@ -593,6 +599,95 @@ func _confirm_after_an_unverifiable_replace_cancels() -> void:
 		"the notice does not claim a deletion")
 	assert_eq(autoload_state.list_backups().size(), 0,
 		"the cancelled delete creates no backup")
+
+
+## Flow 14 (PR #599 review): when the warned save is itself unreadable its
+## fingerprint is "", and two empty fingerprints match without proving
+## identity. A different unreadable save that replaces the warned one while
+## the confirmation is open must not be deleted.
+## (Platforms without chmod skip the scenario.)
+func _confirm_after_an_unreadable_replace_of_an_unreadable_save_cancels() -> void:
+	print("")
+	print("--- confirm after an unreadable replace of an unreadable save cancels (PR #599 review) ---")
+	_reset_session("bottom")
+	game_state.save_game(_previous_colony_save())
+	if not _chmod_save(false):
+		print("SKIP: chmod unavailable; cannot make the warned save unreadable here")
+		return
+	main.show_startup_menu()
+	main.select_startup_anchor("bottom")
+	main._on_startup_new_game()
+	await process_frame
+	if not assert_true(main.startup_delete_button.visible,
+			"fixture: the unreadable save blocked the gate and revealed the escape"):
+		_chmod_save(true)
+		return
+	assert_eq(main._delete_save_fingerprint, "",
+		"fixture: the warned unreadable save fingerprints empty")
+	main._on_delete_save_pressed()
+	var delete_button: Button = main.delete_confirm_panel.find_child(
+		"DeleteConfirmDelete", true, false) as Button
+	if not assert_not_null(delete_button,
+			"fixture: the confirmation opens over the warned save"):
+		_chmod_save(true)
+		return
+
+	# A different save replaces the warned one, then goes unreadable again:
+	# the fingerprint matches the warned "" without verifying anything.
+	if not _chmod_save(true):
+		_chmod_save(true)
+		return
+	var replacement := _previous_colony_save()
+	replacement["tick"] = PREVIOUS_TICK + 1
+	game_state.save_game(replacement)
+	var replacement_text := _read_text(SAVE_PATH)
+	_chmod_save(false)
+
+	delete_button.pressed.emit()
+	# Readability goes back before any teardown touches the file.
+	_chmod_save(true)
+
+	assert_true(FileAccess.file_exists(SAVE_PATH),
+		"the replacement unreadable save is not unlinked")
+	assert_eq(_read_text(SAVE_PATH), replacement_text,
+		"the replacement unreadable save's content is untouched")
+	assert_true(_events_mention("identity cannot be verified"),
+		"the notice says the save's identity could not be verified")
+	assert_false(_events_mention("Save deleted"),
+		"the notice does not claim a deletion")
+	assert_eq(_autoload_game_state().list_backups().size(), 0,
+		"the cancelled delete creates no backup")
+
+
+## Flow 15 (PR #599 review): the removal itself is bound to the verified
+## save. delete_live_save re-reads the fingerprint at the moment of removal
+## and refuses a stale binding, as well as a present save whose identity
+## reads empty.
+func _delete_live_save_demands_a_verified_fingerprint() -> void:
+	print("")
+	print("--- delete_live_save re-verifies at the moment of removal (PR #599 review) ---")
+	_reset_session("bottom")
+	game_state.save_game(_previous_colony_save())
+	var save_text := _read_text(SAVE_PATH)
+
+	assert_false(game_state.delete_live_save("not-the-live-save"),
+		"delete_live_save refuses a fingerprint the live save does not hold")
+	assert_eq(_read_text(SAVE_PATH), save_text,
+		"the refused delete leaves the save byte-identical")
+
+	if not _chmod_save(false):
+		print("SKIP: chmod unavailable; cannot test the unverifiable save here")
+		return
+	assert_false(game_state.delete_live_save(""),
+		"delete_live_save refuses an empty binding over a present save")
+	assert_true(FileAccess.file_exists(SAVE_PATH),
+		"the unverifiable save is not unlinked")
+	_chmod_save(true)
+
+	assert_true(game_state.delete_live_save(game_state.live_save_fingerprint()),
+		"delete_live_save removes the save matching the expected fingerprint")
+	assert_false(FileAccess.file_exists(SAVE_PATH),
+		"the verified delete removes the save")
 
 
 ## Put the session in a known startup state: bottom anchor, no colony in

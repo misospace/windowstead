@@ -837,9 +837,16 @@ func clear_game() -> void:
 ## #594 backup gate blocks New Game and the save cannot be snapshotted.
 ## Backups and settings stay on disk. The undo slot is restore staging for
 ## this exact save, so a deleted colony discards it too (issue #525).
-## Returns false, with every file untouched, when the save could not be
-## removed.
-func delete_live_save() -> bool:
+## expected_fingerprint binds the removal to the save a caller verified:
+## the fingerprint is re-read at the moment of removal and must match, so
+## a replacement that lands after the caller's check is not deleted. An
+## existing save with no readable identity ("" on desktop) is never
+## removed (PR #599 review). Returns false, with every file untouched,
+## when the save could not be removed.
+func delete_live_save(expected_fingerprint: String) -> bool:
+	if live_save_fingerprint() != expected_fingerprint \
+			or (expected_fingerprint.is_empty() and has_live_save()):
+		return false
 	if use_local_storage:
 		_local_storage_remover.call(SAVE_KEY)
 	elif FileAccess.file_exists(SAVE_PATH):
