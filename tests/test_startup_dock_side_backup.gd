@@ -41,13 +41,23 @@ extends "res://tests/test_case.gd"
 ## files and keeps the backups that are on disk, and the nested round-trips
 ## restore only the backups the suite owns, never overwriting an occupied
 ## name — every link fixture takes a freshly reserved name so ln -s can never
-## drop a link inside a developer's directory (PR #607 review).
+## drop a link inside a developer's directory, ownership also rides on a
+## claim stamp the suite puts on the file it created so a byte-identical
+## copy is never deleted or trusted past the quarantine, and the probe's
+## scratch stash moves only the probe's own fixture so a developer's backup
+## never disappears into a directory startup recovery does not scan
+## (PR #607 review).
 
 const SAVE_PATH := "user://windowstead.save"
 const SETTINGS_PATH := "user://windowstead.settings"
 ## Mirrors GameState.BACKUP_PREFIX (scripts/game_state.gd): the capture must
 ## run before the GameState node exists, so it lists user:// directly.
 const BACKUP_PREFIX := "windowstead-backup-"
+## Extended attribute the suite stamps on a backup it created. The stamp is
+## the identity proof content cannot give: a developer copy of the same
+## bytes carries no stamp, so the suite never deletes it and never trusts it
+## past the quarantine (PR #607 review).
+const CLAIM_ATTRIBUTE := "windowstead.suite.claim"
 ## Must NOT start with BACKUP_PREFIX, or list_backups() would still see it.
 const STASH_DIR_NAME := "startup_dock_side_backup_suite_stash"
 ## Quarantine for root backups the suite did not record creating, used while
@@ -88,6 +98,17 @@ func _journal_replay_keeps_existing_backups() -> bool:
 
 
 func run_tests() -> void:
+	# The suite deletes only the backups it can identify as its own, and it
+	# identifies them by a stamp it puts on the file it created: content
+	# alone cannot tell the original from a byte-identical copy. A user
+	# directory that cannot carry the stamp leaves the suite unable to
+	# prove ownership, so it refuses the run rather than delete a file that
+	# might be the developer's (PR #607 review).
+	if not _claim_stamp_supported():
+		print("SETUP FAILED: this user directory cannot store the suite's claim stamp; refusing to run")
+		quit(1)
+		return
+
 	# A backup-prefixed DIRECTORY at the root is the one foreign entry the
 	# stash and quarantine cannot hide: list_backups() includes it and
 	# pruning removes oldest entries beyond MAX_BACKUPS. Refuse the run
@@ -177,7 +198,9 @@ func run_tests() -> void:
 	_retired_backup_names_are_free_again()
 	_reservations_refuse_links_and_directories()
 	_ownership_never_claims_a_link()
+	_byte_identical_replacement_is_never_claimed()
 	_moves_refuse_occupied_destinations()
+	_probe_stash_moves_only_its_own_fixture()
 	_unreadable_backups_cannot_be_claimed()
 	_unopenable_suite_directories_fail_recovery()
 	_quarantine_recovery_returns_leftovers_and_reports_incomplete()
@@ -1260,7 +1283,7 @@ func _moves_refuse_occupied_destinations() -> void:
 		_clear_probe_fixtures()
 		_delete_probe_backup_if_mine(occupied_name, root_copy_text)
 		return
-	assert_false(_stash_preexisting_backups(probe_stash),
+	assert_false(_stash_preexisting_backups(probe_stash, [occupied_name]),
 			"stashing refuses a destination occupied by a directory")
 	assert_eq(_read_text("user://%s" % occupied_name), root_copy_text,
 			"the root backup survives the refused stash")
@@ -1276,7 +1299,7 @@ func _moves_refuse_occupied_destinations() -> void:
 			_clear_probe_fixtures()
 			_delete_probe_backup_if_mine(occupied_name, root_copy_text)
 			return
-		assert_false(_stash_preexisting_backups(probe_stash),
+		assert_false(_stash_preexisting_backups(probe_stash, [occupied_name]),
 				"stashing refuses a destination occupied by a dangling link")
 		assert_eq(_read_text("user://%s" % occupied_name), root_copy_text,
 				"the root backup survives the refused linked-destination stash")
@@ -1371,6 +1394,84 @@ func _ownership_never_claims_a_link() -> void:
 			root.remove(probe_name)
 	_delete_probe_backup_if_mine(target_name, probe_text)
 	_delete_probe_backup_if_mine(probe_name, probe_text)
+
+
+## A byte-identical copy is not the suite's file (PR #607 review): content
+## alone cannot tell the original from a developer's copy of the same bytes,
+## so ownership also rides on the stamp the suite put on the file it
+## created. A replacement under a recorded name is neither deleted nor
+## trusted past the quarantine.
+func _byte_identical_replacement_is_never_claimed() -> void:
+	print("")
+	print("--- a byte-identical replacement is never claimed (PR #607 review) ---")
+	_delete_suite_backups()
+	var dir := DirAccess.open("user://")
+	if not assert_true(dir != null, "fixture: user:// directory openable"):
+		return
+	var probe_name := _reserve_probe_backup_name("identical-replacement")
+	if not assert_true(not probe_name.is_empty(),
+			"fixture: a free replacement probe name was reserved"):
+		return
+	var probe_text := "suite created this backup"
+	_write_text("user://%s" % probe_name, probe_text)
+	_note_created_backup_with_expected(probe_name, probe_text.to_utf8_buffer())
+	# The developer swaps the suite's backup for a separate copy of the same
+	# bytes: the content still matches, the file is not the suite's.
+	dir.remove(probe_name)
+	_write_text("user://%s" % probe_name, probe_text)
+	_delete_suite_backups()
+	assert_true(FileAccess.file_exists("user://%s" % probe_name),
+			"a byte-identical replacement is not deleted as suite-owned")
+	assert_eq(_read_text("user://%s" % probe_name), probe_text,
+			"the replacement keeps its bytes")
+	if not assert_true(_isolate_foreign_backups(),
+			"the replacement is quarantined, not trusted as suite-owned"):
+		_delete_probe_backup_if_mine(probe_name, probe_text)
+		return
+	assert_false(FileAccess.file_exists("user://%s" % probe_name),
+			"the replacement is out of production pruning's view")
+	assert_true(_restore_isolated_backups(), "the quarantine return completed")
+	_delete_probe_backup_if_mine(probe_name, probe_text)
+
+
+## The probe's scratch stash is not a hiding place for a developer's backup
+## (PR #607 review): startup recovery scans the suite's own stash, never a
+## probe directory, so a backup moved in there would stay invisible to the
+## game. The probe therefore stashes its own fixture and nothing else.
+func _probe_stash_moves_only_its_own_fixture() -> void:
+	print("")
+	print("--- the probe stash moves only its own fixture (PR #607 review) ---")
+	_delete_suite_backups()
+	var dir := DirAccess.open("user://")
+	if not assert_true(dir != null, "fixture: user:// directory openable"):
+		return
+	var probe_stash := _reserve_probe_dir(PROBE_STASH_DIR_NAME)
+	var fixture_name := _reserve_probe_backup_name("probe-stash-fixture")
+	var foreign_name := _reserve_probe_backup_name("probe-stash-foreign")
+	if not assert_true(not probe_stash.is_empty() and not fixture_name.is_empty() \
+			and not foreign_name.is_empty(),
+			"fixture: a fresh probe stash and names were reserved"):
+		return
+	if not assert_true(dir.make_dir(probe_stash) == OK,
+			"fixture: probe stash directory created"):
+		return
+	_probe_dirs[probe_stash] = true
+	var foreign_text := "a developer backup imported mid-run"
+	var fixture_text := "the probe's own fixture"
+	_write_text("user://%s" % foreign_name, foreign_text)
+	_write_text("user://%s" % fixture_name, fixture_text)
+	_note_probe_fixture("user://%s" % fixture_name)
+	assert_true(_stash_preexisting_backups(probe_stash, [fixture_name]),
+			"the probe stashes its own fixture")
+	assert_false(FileAccess.file_exists("user://%s" % fixture_name),
+			"the probe's own fixture sits in the probe stash")
+	assert_true(FileAccess.file_exists("user://%s" % foreign_name),
+			"a developer's backup stays at the root, never hidden in the probe stash")
+	assert_eq(_read_text("user://%s" % foreign_name), foreign_text,
+			"the developer's backup keeps its bytes")
+	_unstash_moved_backups([fixture_name], probe_stash)
+	_delete_probe_backup_if_mine(foreign_name, foreign_text)
+	_clear_probe_fixtures()
 
 
 ## Ownership proof comes only from successful byte reads (PR #607 review): a
@@ -1757,11 +1858,51 @@ func _select_dock_option(index: int) -> void:
 
 
 ## Bare names of backups this suite created, mapped to the exact bytes the
-## file held at creation. Cleanup deletes and retires a name only when the
-## file still present matches those bytes; a replacement under a recorded
-## name is foreign — left alone by cleanup and quarantined by isolation,
-## never trusted (PR #607 review).
+## file held at creation and the claim stamp it carries. Cleanup deletes and
+## retires a name only when the file still present is the one the suite
+## stamped; a replacement under a recorded name is foreign — left alone by
+## cleanup and quarantined by isolation, never trusted (PR #607 review).
 var _suite_created_backups := {}
+## Counter that keeps every stamp of this run distinct, so a file can never
+## be claimed by another file's stamp.
+var _claim_counter := 0
+
+
+## Stamp the file with a token only this run knows. An empty result means
+## the platform cannot store the stamp (no extended attributes on this
+## filesystem), and the suite must then treat the file as foreign rather
+## than delete a file it cannot identify (PR #607 review).
+func _stamp_claim(path: String) -> String:
+	_claim_counter += 1
+	var token := "%s:%d:%d" % [path.get_file(), OS.get_process_id(), _claim_counter]
+	if FileAccess.set_extended_attribute_string(path, CLAIM_ATTRIBUTE, token) != OK:
+		print("OWNERSHIP NOTE: %s cannot carry the suite's claim stamp; the suite cannot claim it" % path)
+		return ""
+	return token
+
+
+## True when this user directory can carry the claim stamp. Without it the
+## suite cannot tell its own backup from a byte-identical copy, so it must
+## not touch any backup at all (PR #607 review).
+func _claim_stamp_supported() -> bool:
+	var probe_name := _reserve_probe_name("claim-stamp-probe")
+	if probe_name.is_empty():
+		return false
+	var path := "user://%s" % probe_name
+	_write_text(path, "probe")
+	var stamped := not _stamp_claim(path).is_empty()
+	DirAccess.remove_absolute(ProjectSettings.globalize_path(path))
+	return stamped
+
+
+## Record the backup as the suite's own: its bytes and the stamp it now
+## carries. A file that cannot take the stamp is never recorded, so no
+## cleanup can later act on a file the suite cannot identify.
+func _claim_backup(bare_name: String, bytes: PackedByteArray) -> void:
+	var token := _stamp_claim("user://%s" % bare_name)
+	if token.is_empty():
+		return
+	_suite_created_backups[bare_name] = {"bytes": bytes, "claim": token}
 
 
 func _note_created_backup(name_or_path: String) -> void:
@@ -1779,7 +1920,7 @@ func _note_created_backup(name_or_path: String) -> void:
 		# (PR #607 review).
 		print("OWNERSHIP NOTE: %s could not be read; the suite cannot claim it" % bare_name)
 		return
-	_suite_created_backups[bare_name] = created_bytes
+	_claim_backup(bare_name, created_bytes)
 
 
 ## Record a created backup holding the exact bytes its creation was supposed
@@ -1800,22 +1941,30 @@ func _note_created_backup_with_expected(name_or_path: String, expected_bytes: Va
 			or _read_file_bytes("user://%s" % bare_name) != expected_bytes:
 		print("OWNERSHIP NOTE: %s does not hold the bytes the suite created; it cannot claim it" % bare_name)
 		return
-	_suite_created_backups[bare_name] = expected_bytes
+	_claim_backup(bare_name, expected_bytes)
 
 
-## True only when the ledger holds real bytes for the name, the path is not a
-## link, and the file still present reads byte-identical to them: only
-## successful reads authorize deleting the file or bypassing quarantine, and
-## a link resolves to its target, so a byte-identical target must never let
-## the suite claim a developer's link (PR #607 review).
-func _holds_recorded_bytes(backup_name: String) -> bool:
-	var held: Variant = _suite_created_backups.get(backup_name)
-	if typeof(held) != TYPE_PACKED_BYTE_ARRAY:
+## True only when the ledger holds a claim for the name, the path is not a
+## link, the file still present reads byte-identical to the recorded bytes,
+## and it still carries the stamp the suite put on it: only such a file is
+## the suite's own, so only it may be deleted or trusted past the
+## quarantine. Content alone cannot tell a byte-identical copy from the
+## original, and a link resolves to its target, so neither may let the suite
+## claim a developer's file (PR #607 review).
+func _still_owns_backup(backup_name: String) -> bool:
+	var entry: Variant = _suite_created_backups.get(backup_name)
+	if typeof(entry) != TYPE_DICTIONARY:
+		return false
+	var held: Variant = entry.get("bytes")
+	var claim: Variant = entry.get("claim")
+	if typeof(held) != TYPE_PACKED_BYTE_ARRAY or typeof(claim) != TYPE_STRING:
 		return false
 	var path := "user://%s" % backup_name
 	if _path_is_link(path):
 		return false
-	return _read_file_bytes(path) == held
+	if _read_file_bytes(path) != held:
+		return false
+	return FileAccess.get_extended_attribute_string(path, CLAIM_ATTRIBUTE) == claim
 
 
 ## Records the exact backup file a production action reported in its event
@@ -1841,11 +1990,11 @@ func _note_backups_reported_by_events(prefix: String, expected_bytes: Variant) -
 
 
 ## Delete only the backups this suite recorded as its own, and only while
-## the file still present holds the exact bytes the suite recorded at
-## creation: a replacement under a recorded name is not ours to delete.
-## Ownership retires with the file — a name the suite removed (or that no
-## longer holds a file) is free again, so a backup a developer later drops
-## at that name is never claimed (PR #607 review).
+## the file still present is the one the suite stamped: a replacement under
+## a recorded name is not ours to delete. Ownership retires with the file —
+## a name the suite removed (or that no longer holds a file) is free again,
+## so a backup a developer later drops at that name is never claimed
+## (PR #607 review).
 func _delete_suite_backups() -> void:
 	var dir := DirAccess.open("user://")
 	if dir == null:
@@ -1853,10 +2002,10 @@ func _delete_suite_backups() -> void:
 	for backup_name in _backup_file_names(dir):
 		if not _suite_created_backups.has(backup_name):
 			continue
-		var mine := _holds_recorded_bytes(backup_name)
+		var mine := _still_owns_backup(backup_name)
 		_suite_created_backups.erase(backup_name)
 		if not mine:
-			print("CLEANUP NOTE: %s no longer holds the bytes the suite created; leaving it in place" % backup_name)
+			print("CLEANUP NOTE: %s is no longer the file the suite created; leaving it in place" % backup_name)
 			continue
 		dir.remove(backup_name)
 	for stale_name in _suite_created_backups.keys():
@@ -1975,10 +2124,11 @@ func _isolate_foreign_backups() -> bool:
 		return false
 	var moved: Array[String] = []
 	for backup_name in _backup_file_names(dir):
-		if _holds_recorded_bytes(backup_name):
-			# The suite's own file, byte-identical to what it created.
-			# A replacement under a recorded name, or a file whose bytes
-			# cannot be read at all, is foreign: isolate it.
+		if _still_owns_backup(backup_name):
+			# The suite's own file, byte-identical to what it created and
+			# still carrying its claim stamp. A replacement under a
+			# recorded name, or a file whose bytes cannot be read at all,
+			# is foreign: isolate it.
 			continue
 		var dest := "%s/%s" % [ISOLATION_DIR_NAME, backup_name]
 		if _path_is_occupied("user://" + dest):
@@ -2101,14 +2251,17 @@ func _return_isolated_backups() -> bool:
 	return complete
 
 
-## Move every pre-existing backup into a subdirectory list_backups() cannot
-## see, instead of deleting it. run_tests has already returned any stash
-## leftovers to the root, so this only stashes. Returns false when a backup
-## could not be stashed — e.g. a collision with a differing leftover the
-## return kept — and the caller must then refuse to run rather than overwrite
-## either copy. A failed stash rolls back the moves it already made, leaving
-## the root inventory exactly as it found it (PR #607 review).
-func _stash_preexisting_backups(stash_dir_name := STASH_DIR_NAME) -> bool:
+## Move pre-existing backups into a subdirectory list_backups() cannot see,
+## instead of deleting them. run_tests has already returned any stash
+## leftovers to the root, so this only stashes. only_names limits the move to
+## the named backups: a probe must never sweep a developer's backup into a
+## scratch directory that startup recovery does not scan (PR #607 review).
+## Returns false when a backup could not be stashed — e.g. a collision with a
+## differing leftover the return kept — and the caller must then refuse to
+## run rather than overwrite either copy. A failed stash rolls back the
+## moves it already made, leaving the root inventory exactly as it found it
+## (PR #607 review).
+func _stash_preexisting_backups(stash_dir_name := STASH_DIR_NAME, only_names: Array[String] = []) -> bool:
 	var dir := DirAccess.open("user://")
 	if dir == null:
 		return false
@@ -2123,6 +2276,10 @@ func _stash_preexisting_backups(stash_dir_name := STASH_DIR_NAME) -> bool:
 		return false
 	var moved: Array[String] = []
 	for backup_name in _backup_file_names(dir):
+		if not only_names.is_empty() and not only_names.has(backup_name):
+			# Not one of the named backups: the developer's own file stays
+			# at the root, where the game can see it (PR #607 review).
+			continue
 		var dest := "%s/%s" % [stash_dir_name, backup_name]
 		if _path_is_occupied("user://" + dest):
 			# The return kept a differing collision in the stash; moving this
