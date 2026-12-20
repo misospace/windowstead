@@ -1162,7 +1162,6 @@ func _on_dock_side_selected(index: int) -> void:
 			_push_startup_notice("Dock change cancelled: the existing save could not be backed up, so nothing was changed. Free up space or check the save file, then try again.")
 			set_menu_mode(previous_mode)
 			return
-		settings["dock_anchor"] = chosen_anchor
 		save_settings()
 		apply_dock_position()
 		build_world()
@@ -1176,7 +1175,6 @@ func _on_dock_side_selected(index: int) -> void:
 			push_event("Backup saved before the change: %s" % backup_path.get_file())
 		render_all()
 	else:
-		settings["dock_anchor"] = chosen_anchor
 		save_settings()
 		apply_dock_position()
 	# Restore whatever popup mode was active before the dock change.
