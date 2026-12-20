@@ -18,10 +18,11 @@ extends "res://tests/test_case.gd"
 ## suite must never delete the developer's own user:// backups, the only
 ## recovery path for a real save. Setup MOVES every pre-existing backup
 ## into a subdirectory list_backups() cannot see and teardown moves them
-## back byte-exactly; the suite only ever deletes backup files it created
-## itself, its teardown restore skips backups entirely, and setup captures
-## after stashing with the journal flagged stash-owned, so crash replay never
-## touches backups (PR #607 review).
+## back byte-exactly; the suite only ever deletes backup files it recorded
+## creating itself, an incomplete stash return fails the run rather than
+## passing over hidden originals, its teardown restore skips backups
+## entirely, and setup captures after stashing with the journal flagged
+## stash-owned, so crash replay never touches backups (PR #607 review).
 
 const SAVE_PATH := "user://windowstead.save"
 const SETTINGS_PATH := "user://windowstead.settings"
@@ -52,8 +53,13 @@ func run_tests() -> void:
 	# Return leftovers BEFORE stashing so they merge into the stash and stay
 	# hidden for the whole run: a leftover returned after stashing would sit
 	# visible at the root, where the suite's backup cleanup could remove it
-	# (PR #607 review).
-	_return_stashed_backups()
+	# (PR #607 review). An incomplete return means the stash holds backups
+	# the game cannot see and this run cannot free — refuse rather than pass
+	# silently over hidden originals (PR #607 review).
+	if not _return_stashed_backups():
+		print("SETUP FAILED: stashed backups could not be returned; refusing to run")
+		quit(1)
+		return
 
 	# Hide (never delete) the developer's backups before anything in this
 	# suite writes or removes one, including anything main.tscn does on
@@ -102,6 +108,7 @@ func run_tests() -> void:
 	_stash_return_resolves_root_collision()
 	_stash_refusal_rolls_back_partial_moves()
 	_journal_replay_honors_stash_ownership()
+	_cleanup_keeps_backups_the_suite_did_not_create()
 
 	_delete_suite_backups()
 	main.queue_free()
@@ -112,8 +119,11 @@ func run_tests() -> void:
 	# The owner restore still clears the crash-recovery journal.
 	restore_non_backup_user_data(previous_user_data)
 	# The only backup writer at teardown: the restore above never touches
-	# backups, so the return puts the stash back byte-exactly.
-	_return_stashed_backups()
+	# backups, so the return puts the stash back byte-exactly. Anything that
+	# cannot return must fail the suite, not hide behind a note (PR #607
+	# review).
+	assert_true(_return_stashed_backups(),
+			"every stashed backup returned to the root where the game can see it")
 	assert_false(FileAccess.file_exists(_pending_snapshot_path()),
 			"the teardown restore cleared the crash-recovery journal")
 
@@ -129,8 +139,10 @@ func _orientation_change_backs_up_existing_save() -> void:
 		return
 	assert_eq(game_state.list_backups().size(), 0, "fixture: no backups yet")
 
+	var names_before_change := _backup_file_names_at_root()
 	_select_dock_option(DOCK_OPTION_RIGHT)
 	await process_frame
+	_note_backups_created_since(names_before_change)
 
 	var overwritten: Dictionary = game_state.load_game()
 	assert_eq(int(overwritten.get("tick", -1)), 0,
@@ -162,8 +174,10 @@ func _bootstrapped_colony_locks_further_orientation_changes() -> void:
 	_reset_session("bottom")
 	game_state.save_game(_previous_colony_save())
 
+	var names_before_change := _backup_file_names_at_root()
 	_select_dock_option(DOCK_OPTION_RIGHT)
 	await process_frame
+	_note_backups_created_since(names_before_change)
 	if not assert_eq(game_state.list_backups().size(), 1,
 			"fixture: first change took the one backup"):
 		return
@@ -238,8 +252,10 @@ func _new_game_backs_up_and_surfaces_notice() -> void:
 	game_state.save_game(_previous_colony_save())
 
 	main.select_startup_anchor("bottom")
+	var names_before_reset := _backup_file_names_at_root()
 	main._on_startup_new_game()
 	await process_frame
+	_note_backups_created_since(names_before_reset)
 
 	assert_eq(game_state.list_backups().size(), 1,
 		"new game creates exactly one backup")
@@ -263,10 +279,12 @@ func _captured_user_data_restores_verbatim() -> void:
 	_reset_session("bottom")
 	game_state.save_game(_previous_colony_save())
 	var first_backup: String = String(game_state.backup_save())
+	_note_created_backup(first_backup)
 	var later_colony: Dictionary = _previous_colony_save()
 	later_colony["tick"] = PREVIOUS_TICK + 1
 	game_state.save_game(later_colony)
 	var second_backup: String = String(game_state.backup_save())
+	_note_created_backup(second_backup)
 	if not assert_true(not first_backup.is_empty() and not second_backup.is_empty(),
 			"fixture: two backups created"):
 		return
@@ -316,6 +334,7 @@ func _zero_byte_user_files_restore_verbatim() -> void:
 	_write_text(SAVE_PATH, "")
 	var zero_backup_path := "user://%szero-byte.save" % BACKUP_PREFIX
 	_write_text(zero_backup_path, "")
+	_note_created_backup(zero_backup_path)
 	if not assert_true(FileAccess.file_exists(SAVE_PATH)
 			and FileAccess.file_exists(zero_backup_path),
 			"fixture: zero-byte save and backup on disk"):
@@ -325,6 +344,7 @@ func _zero_byte_user_files_restore_verbatim() -> void:
 	# Trample exactly how the suite does: overwrite the save, add a backup.
 	game_state.save_game(_previous_colony_save())
 	var created_backup: String = String(game_state.backup_save())
+	_note_created_backup(created_backup)
 	if not assert_true(not created_backup.is_empty(),
 			"fixture: run overwrote the save and created a backup"):
 		return
@@ -406,6 +426,30 @@ func _stash_return_resolves_root_collision() -> void:
 		"the stashed copy is kept when root differs in bytes")
 	_clear_probe_fixtures()
 
+	# A root symlink pointing at the stashed file reads byte-identical, and
+	# dropping the stash copy would dangle the link: the return keeps both
+	# files and reports itself incomplete (PR #607 review).
+	if OS.get_name() != "Windows":
+		if not assert_true(dir.make_dir(PROBE_STASH_DIR_NAME) == OK,
+				"fixture: probe stash directory created for the symlink case"):
+			return
+		_write_text(stash_path, "the only copy")
+		var link_output: Array = []
+		var link_code := OS.execute("ln",
+				["-s", ProjectSettings.globalize_path(stash_path),
+						ProjectSettings.globalize_path(root_path)], link_output)
+		if not assert_true(link_code == 0,
+				"fixture: root symlink to the stash file created", str(link_output)):
+			_clear_probe_fixtures()
+			return
+		assert_false(_return_stashed_backups(PROBE_STASH_DIR_NAME),
+				"a symlinked root file makes the return incomplete")
+		assert_eq(_read_text(stash_path), "the only copy",
+				"a symlinked root never costs the stash its only copy")
+		assert_eq(_read_text(root_path), "the only copy",
+				"the root link still resolves to the stashed backup")
+		_clear_probe_fixtures()
+
 
 ## A refused stash must leave the root inventory exactly as the capture
 ## journaled it: every file the failed attempt already moved goes back, so a
@@ -463,6 +507,7 @@ func _journal_replay_honors_stash_ownership() -> void:
 	_clear_probe_fixtures()
 	var replay_backup_name := "%sreplay-probe.save" % BACKUP_PREFIX
 	_write_text("user://%s" % replay_backup_name, "moved out of the stash")
+	_note_created_backup(replay_backup_name)
 	if not assert_true(dir.make_dir(PROBE_STASH_DIR_NAME) == OK,
 			"fixture: probe stash directory created"):
 		return
@@ -497,6 +542,24 @@ func _journal_replay_honors_stash_ownership() -> void:
 	assert_false(FileAccess.file_exists(probe_journal),
 			"the probe journal was consumed")
 	_clear_probe_fixtures()
+
+
+## Backup-prefixed files the suite cannot prove it created are left alone by
+## cleanup: a backup copied into user:// during the run must survive every
+## reset and the teardown sweep (PR #607 review). The probe removes its own
+## file explicitly, the way a developer's file would never be removed.
+func _cleanup_keeps_backups_the_suite_did_not_create() -> void:
+	print("")
+	print("--- cleanup keeps backups the suite did not create (PR #607 review) ---")
+	_delete_suite_backups()
+	var foreign_name := "%sforeign-probe.save" % BACKUP_PREFIX
+	_write_text("user://%s" % foreign_name, "developer backup dropped mid-run")
+	_delete_suite_backups()
+	assert_true(FileAccess.file_exists("user://%s" % foreign_name),
+			"an unrecorded backup survives the suite cleanup")
+	var dir := DirAccess.open("user://")
+	if dir != null:
+		dir.remove(foreign_name)
 
 
 ## Remove every probe fixture (root file and probe stash with contents) so an
@@ -541,15 +604,43 @@ func _select_dock_option(index: int) -> void:
 	main.dock_side_option.item_selected.emit(index)
 
 
-## Delete only the backup files the suite itself wrote. The developer's
-## pre-existing backups are hidden in the stash directory for the whole run
-## and are never listed here (issue #521 review convention, issue #606).
+## Bare names of backups this suite wrote itself or watched appear directly
+## after one of its own creation triggers. Cleanup deletes only these, so a
+## backup a developer drops into user:// mid-run is never removed (PR #607
+## review).
+var _suite_created_backups := {}
+
+
+func _note_created_backup(name_or_path: String) -> void:
+	var bare_name := name_or_path.trim_prefix("user://")
+	if not bare_name.is_empty():
+		_suite_created_backups[bare_name] = true
+
+
+func _note_backups_created_since(before: Array[String]) -> void:
+	for backup_name in _backup_file_names_at_root():
+		if not before.has(backup_name):
+			_note_created_backup(backup_name)
+
+
+func _backup_file_names_at_root() -> Array[String]:
+	var dir := DirAccess.open("user://")
+	if dir == null:
+		return []
+	return _backup_file_names(dir)
+
+
+## Delete only the backups this suite recorded as its own. The developer's
+## pre-existing backups are hidden in the stash directory for the whole run,
+## and anything else that reaches the root (e.g. a file copied in mid-run) is
+## left untouched (issue #521 review convention, issue #606, PR #607 review).
 func _delete_suite_backups() -> void:
 	var dir := DirAccess.open("user://")
 	if dir == null:
 		return
 	for backup_name in _backup_file_names(dir):
-		dir.remove(backup_name)
+		if _suite_created_backups.has(backup_name):
+			dir.remove(backup_name)
 
 
 func _backup_file_names(dir: DirAccess) -> Array[String]:
@@ -615,10 +706,17 @@ func _unstash_moved_backups(moved: Array[String], stash_dir_name := STASH_DIR_NA
 			print("STASH NOTE: could not roll back %s; keeping it in the stash" % backup_name)
 
 
-func _return_stashed_backups(stash_dir_name := STASH_DIR_NAME) -> void:
+## Move every stashed file back to the root. Returns false when anything
+## stays behind or a leftover could not be verified: the caller must surface
+## an incomplete return, because files still in the stash are backups the game
+## cannot see (PR #607 review).
+func _return_stashed_backups(stash_dir_name := STASH_DIR_NAME) -> bool:
 	var stash := DirAccess.open("user://" + stash_dir_name)
 	if stash == null:
-		return
+		return true
+	var root_dir := DirAccess.open("user://")
+	if root_dir == null:
+		return false
 	var names: Array[String] = []
 	stash.list_dir_begin()
 	var entry := stash.get_next()
@@ -627,6 +725,7 @@ func _return_stashed_backups(stash_dir_name := STASH_DIR_NAME) -> void:
 			names.append(entry)
 		entry = stash.get_next()
 	stash.list_dir_end()
+	var complete := true
 	for name in names:
 		var root_path := "user://" + name
 		if FileAccess.file_exists(root_path):
@@ -635,30 +734,38 @@ func _return_stashed_backups(stash_dir_name := STASH_DIR_NAME) -> void:
 			if typeof(stash_bytes) != TYPE_PACKED_BYTE_ARRAY:
 				# Unreadable stash copy: cannot verify it, so keep it as a leftover.
 				print("STASH NOTE: %s could not be verified; keeping it in the stash" % name)
+				complete = false
 				continue
 			var root_bytes: Variant = _read_file_bytes(root_path)
-			if stash_bytes == root_bytes:
+			if root_dir.is_link(name):
+				# A root symlink may point at the stashed file itself: matching
+				# bytes would then mean removing the only copy. Keep the stash.
+				print("STASH NOTE: %s exists at the root as a link; keeping it in the stash" % name)
+				complete = false
+				continue
+			if root_bytes != null and stash_bytes == root_bytes:
 				# Identical: root already holds the correct bytes. Drop the stash
 				# duplicate instead of delete-then-rename, which would strand the
 				# backup if the stash directory is not writable (PR #607 review).
 				if stash.remove(name) != OK:
 					print("STASH NOTE: could not drop duplicate %s; keeping it in the stash" % name)
+					complete = false
 				continue
-			# Any byte difference keeps both copies: overwriting root on a
-			# decoded-text match alone could destroy a byte-distinct developer
-			# file (PR #607 review). Lossy text rewrites no longer arise —
-			# teardown restores player files only, and stash-owned journal
-			# replay leaves backups alone.
+			# Any byte difference (or unreadable root) keeps both copies:
+			# overwriting root could destroy a byte-distinct developer file
+			# (PR #607 review).
 			print("STASH NOTE: %s differs from the root file; keeping it in the stash" % name)
+			complete = false
 			continue
 		var err := stash.rename(name, "../" + name)
 		if err != OK:
 			# Safe-by-design leftover: the file stays in the stash where a
 			# later run's setup retries the return.
 			print("STASH NOTE: could not return %s yet; keeping it in the stash" % name)
-	var dir := DirAccess.open("user://")
-	if dir != null:
-		dir.remove(stash_dir_name)
+			complete = false
+	if root_dir.remove(stash_dir_name) != OK:
+		complete = false
+	return complete
 
 
 func _previous_colony_save() -> Dictionary:
@@ -723,17 +830,20 @@ func _write_bytes(path: String, bytes: PackedByteArray) -> bool:
 
 
 ## Tri-state raw-bytes read mirroring _capture_user_file_text: false when the
-## file is absent, null when it exists but could not be read, otherwise the
-## exact bytes. The collision guard uses this to spot a byte-identical root
-## copy before falling back to a decoded-text check for lossy rewrites.
+## file is absent, null when it exists but could not be fully read (a short
+## read is "unverified", never a basis for dropping a stash copy), otherwise
+## the exact bytes.
 func _read_file_bytes(path: String) -> Variant:
 	if not FileAccess.file_exists(path):
 		return false
 	var file := FileAccess.open(path, FileAccess.READ)
 	if file == null:
 		return null
-	var bytes := file.get_buffer(file.get_length())
+	var length := file.get_length()
+	var bytes := file.get_buffer(length)
 	file.close()
+	if bytes.size() != length:
+		return null
 	return bytes
 
 
