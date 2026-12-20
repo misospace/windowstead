@@ -565,7 +565,12 @@ jobs:
                     fi
                   fi
                 done
-                # A name-only asset check cannot see the two-build mix earlier uploads created.
+                # Maintainer note: a keep-path repair can leave the tag serving
+                # two builds at once — archives this run replaced plus the ones
+                # the previous publish uploaded — and Verify release assets
+                # checks names only, so the release still reports complete.
+                # Treat the mixed-count warning as blocking: re-run Manual
+                # Release until the publish step succeeds end to end.
                 if [ "$THIS_RUN_UPLOADS" -gt 0 ]; then
                   echo "::warning::$THIS_RUN_UPLOADS of ${#ASSETS[@]} archives on ${{ env.RELEASE_TAG }} now come from this run while the rest still come from the previously published build — re-run this workflow to a successful publish so the tag serves one consistent build"
                 fi
