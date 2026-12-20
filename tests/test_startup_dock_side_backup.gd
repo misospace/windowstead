@@ -65,10 +65,10 @@ func run_tests() -> void:
 	# risk deleting them.
 	if not _stash_preexisting_backups():
 		print("SETUP FAILED: developer backups could not be stashed; refusing to run")
-		# Disarm the crash journal before exiting: a replay on the next launch
-		# would delete root backups the developer renamed while resolving the
-		# collision (PR #607 review). After the rollback the apply is a no-op.
-		restore_user_data(previous_user_data)
+		# Disarm the crash journal WITHOUT re-applying the snapshot: the rollback
+		# already restored every file byte-exactly, and the decoded-String apply
+		# would corrupt a backup holding invalid UTF-8 (PR #607 review).
+		_remove_pending_snapshot()
 		quit(1)
 		return
 
@@ -329,13 +329,13 @@ func _zero_byte_user_files_restore_verbatim() -> void:
 ## Teardown restores captured backups at the root right before returning the
 ## stash, so the return can meet a copy of its own name there. An identical
 ## root copy — the realistic case, since the capture read the same file the
-## stash holds — is replaced and the stash emptied; a differing one keeps both
-## copies for a later run instead of being overwritten (PR #607 review). The
-## guard compares bytes, not decoded text: lossy UTF-8 decoding can merge
-## files that differ in bytes, and collapsing those would delete the root copy.
-## The probe name carries no BACKUP_PREFIX, so no capture/restore path can
-## adopt a stranded probe as player data even if an interrupted run leaves one
-## behind.
+## stash holds — collapses to one root file and the stash duplicate is dropped;
+## a root copy that only differs because teardown rewrote it from lossy decoded
+## text (invalid UTF-8) is replaced by the stashed original; a genuinely
+## different file keeps both copies for a later run instead of being overwritten
+## (PR #607 review). The probe name carries no BACKUP_PREFIX, so no
+## capture/restore path can adopt a stranded probe as player data even if an
+## interrupted run leaves one behind.
 func _stash_return_resolves_root_collision() -> void:
 	print("")
 	print("--- stash return resolves a root-name collision (PR #607 review) ---")
@@ -345,8 +345,9 @@ func _stash_return_resolves_root_collision() -> void:
 	var root_path := "user://%s" % PROBE_FILE_NAME
 	var stash_path := "user://%s/%s" % [PROBE_STASH_DIR_NAME, PROBE_FILE_NAME]
 
-	# Identical bytes: the collision resolves to one file and the stash is
-	# consumed, so the next setup cannot trip over a stranded name.
+	# Identical bytes: the root copy is already correct, so the stash duplicate
+	# is dropped and the stash consumed — without deleting root first, which
+	# would strand the backup if the stash directory is not writable.
 	_clear_probe_fixtures()
 	if not assert_true(dir.make_dir(PROBE_STASH_DIR_NAME) == OK,
 			"fixture: probe stash directory created"):
@@ -355,7 +356,7 @@ func _stash_return_resolves_root_collision() -> void:
 	_write_text(root_path, "identical bytes")
 	_return_stashed_backups(PROBE_STASH_DIR_NAME)
 	assert_eq(_read_text(root_path), "identical bytes",
-		"an identical root copy collapses to the stashed file")
+		"an identical root copy collapses to a single root file")
 	assert_true(DirAccess.open("user://%s" % PROBE_STASH_DIR_NAME) == null,
 		"the emptied probe stash directory is removed")
 
@@ -374,17 +375,18 @@ func _stash_return_resolves_root_collision() -> void:
 	_clear_probe_fixtures()
 
 	# Equal decoded text, different bytes (invalid UTF-8 decodes lossily onto
-	# U+FFFD): the guard compares bytes, so both copies still survive.
+	# U+FFFD): root is a lossy rewrite of the stashed original, so the guard puts
+	# the original back at root and drops the duplicate instead of stranding it.
 	if not assert_true(dir.make_dir(PROBE_STASH_DIR_NAME) == OK,
-			"fixture: probe stash directory recreated for the byte case"):
+			"fixture: probe stash directory recreated for the lossy-rewrite case"):
 		return
 	_write_bytes(stash_path, PackedByteArray([0x61, 0xC3, 0x62]))
 	_write_bytes(root_path, PackedByteArray([0x61, 0xEF, 0xBF, 0xBD, 0x62]))
 	_return_stashed_backups(PROBE_STASH_DIR_NAME)
-	assert_true(_read_file_bytes(root_path) == PackedByteArray([0x61, 0xEF, 0xBF, 0xBD, 0x62]),
-		"a root file whose decoded text matches but bytes differ is not overwritten")
-	assert_true(_read_file_bytes(stash_path) == PackedByteArray([0x61, 0xC3, 0x62]),
-		"the stashed copy is kept when only the decoded text matches")
+	assert_true(_read_file_bytes(root_path) == PackedByteArray([0x61, 0xC3, 0x62]),
+		"a lossy root rewrite is replaced by the stashed original bytes")
+	assert_eq(_read_file_bytes(stash_path), false,
+		"the stashed duplicate is dropped once root holds the original")
 	_clear_probe_fixtures()
 
 
@@ -558,14 +560,32 @@ func _return_stashed_backups(stash_dir_name := STASH_DIR_NAME) -> void:
 	for name in names:
 		var root_path := "user://" + name
 		if FileAccess.file_exists(root_path):
-			var stash_bytes: Variant = _read_file_bytes("user://%s/%s" % [stash_dir_name, name])
-			# Byte-exact on purpose: decoded text can merge files that differ
-			# in bytes (lossy UTF-8), and collapsing those deletes the root copy.
-			if typeof(stash_bytes) != TYPE_PACKED_BYTE_ARRAY \
-					or stash_bytes != _read_file_bytes(root_path):
-				print("STASH NOTE: %s differs from the root file; keeping it in the stash" % name)
+			var stash_path := "user://%s/%s" % [stash_dir_name, name]
+			var stash_bytes: Variant = _read_file_bytes(stash_path)
+			if typeof(stash_bytes) != TYPE_PACKED_BYTE_ARRAY:
+				# Unreadable stash copy: cannot verify it, so keep it as a leftover.
+				print("STASH NOTE: %s could not be verified; keeping it in the stash" % name)
 				continue
-			DirAccess.remove_absolute(ProjectSettings.globalize_path(root_path))
+			if stash_bytes == _read_file_bytes(root_path):
+				# Identical: root already holds the correct bytes. Drop the stash
+				# duplicate instead of delete-then-rename, which would strand the
+				# backup if the stash directory is not writable (PR #607 review).
+				if stash.remove(name) != OK:
+					print("STASH NOTE: could not drop duplicate %s; keeping it in the stash" % name)
+				continue
+			# Different bytes, but equal decoded text means root is a lossy rewrite
+			# of the stashed original: teardown restore wrote root from decoded
+			# capture text before the return, so an invalid-UTF-8 backup decodes
+			# identically yet differs in bytes. Put the original back at root, then
+			# drop the duplicate. Only a genuinely different file is kept side by
+			# side, so a decode collision cannot strand the original or re-collide.
+			if _capture_user_file_text(stash_path) == _capture_user_file_text(root_path):
+				if _write_bytes(root_path, stash_bytes):
+					if stash.remove(name) != OK:
+						print("STASH NOTE: could not drop duplicate %s; keeping it in the stash" % name)
+				continue
+			print("STASH NOTE: %s differs from the root file; keeping it in the stash" % name)
+			continue
 		var err := stash.rename(name, "../" + name)
 		if err != OK:
 			# Safe-by-design leftover: the file stays in the stash where a
@@ -621,19 +641,20 @@ func _write_text(path: String, text: String) -> void:
 	file.close()
 
 
-func _write_bytes(path: String, bytes: PackedByteArray) -> void:
+func _write_bytes(path: String, bytes: PackedByteArray) -> bool:
 	var file := FileAccess.open(path, FileAccess.WRITE)
 	if file == null:
 		print("test could not write %s" % path)
-		return
+		return false
 	file.store_buffer(bytes)
 	file.close()
+	return true
 
 
 ## Tri-state raw-bytes read mirroring _capture_user_file_text: false when the
 ## file is absent, null when it exists but could not be read, otherwise the
-## exact bytes. The collision guard compares bytes, not decoded text, so two
-## files that differ only in invalid UTF-8 are not collapsed.
+## exact bytes. The collision guard uses this to spot a byte-identical root
+## copy before falling back to a decoded-text check for lossy rewrites.
 func _read_file_bytes(path: String) -> Variant:
 	if not FileAccess.file_exists(path):
 		return false
