@@ -20,18 +20,25 @@
 # 7. Permissions are job-scoped (#446): the workflow level grants no
 #    contents:write, validate and the export jobs run with contents:read, and
 #    publish alone holds contents:write.
-# 8. Upload rollback (#453): if a "gh release upload" fails, the upload step
-#    removes every expected asset still attached to the release — including
-#    pre-existing assets left by an earlier failed publish — so a partial
-#    asset set is never left published. The sweep must not depend on being
-#    able to list the release's assets first, and a deletion that fails must
-#    fail the job loudly instead of being ignored.
+# 8. Upload rollback (#453 + #596): if a "gh release upload" fails, a partial
+#    asset set must never be left published. When the release was not already
+#    complete before the run, every expected asset still attached is removed —
+#    including leftovers from an earlier failed publish. When the release
+#    already carried the complete verified set, a failed rerun must leave it
+#    in place instead of taking live downloads offline (#596). The sweep must
+#    not depend on being able to list the release's assets first, and a
+#    deletion that fails must fail the job loudly instead of being ignored.
 # 9. App split (#462): the workflow that opens pull requests
 #    (release-please.yaml) must not mint its token from the same GitHub App
 #    as the workflow that publishes the AI PR review (ai-pr-review.yaml),
 #    because GitHub rejects a native APPROVE from the app that authored the
 #    PR (PR #459 failed its review check with "Native approval failed." for
 #    exactly this reason).
+# 10. Behavioral publish simulation (#596): the upload step's extracted run
+#     script is executed against a stubbed gh backed by a mock asset state,
+#     asserting that a failed rerun onto a complete release leaves that set
+#     intact, a failed first publication leaves no partial set, and a normal
+#     first publication attaches all four archives.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -86,6 +93,16 @@ steps_with() {
 # check on their own).
 step_code() {
   printf '%s\n' "$1" | grep -v -E '^[[:space:]]*#' || true
+}
+
+# Print the body of a step block's "run: |" scalar, dedented by 10 columns.
+extract_run_script() {
+  printf '%s\n' "$1" | awk '
+    /^[[:space:]]*run:[[:space:]]*\|[[:space:]]*$/ { in_run = 1; next }
+    in_run && /^[[:space:]]*$/ { print ""; next }
+    in_run && !/^          / { exit }
+    in_run { sub(/^          /, ""); print }
+  '
 }
 
 # Print the job names listed under a job's "needs:" key. Handles both the
@@ -334,12 +351,12 @@ fi
 if ! printf '%s\n' "$ROLLBACK_CODE" | grep -q -E 'if ! gh release upload|trap [^ ]+.*ERR'; then
   fail "the upload loop is not guarded on failure — a failed upload would skip the rollback"
 fi
-# The rollback must sweep the release's current assets, not only the uploads
-# this run recorded: on a rerun against a release left populated by an earlier
-# failed publish, pre-existing assets must be removed too.
+# The step must snapshot the release's assets before uploading anything, so
+# the rollback can tell this attempt's uploads apart from a complete set
+# published by an earlier run (#596).
 if ! printf '%s\n' "$ROLLBACK_CODE" | grep -q -F -- '--json assets' \
   || ! printf '%s\n' "$ROLLBACK_CODE" | grep -q -F '.assets[].name'; then
-  fail "the rollback does not list the release's current assets — pre-existing assets from an earlier failed publish would survive a failed rerun"
+  fail "the upload step does not list the release's current assets — the rollback could not tell a rerun onto an already-complete release apart from a first publish"
 fi
 if ! printf '%s\n' "$ROLLBACK_CODE" | grep -q -F 'basename "$asset"'; then
   fail "the rollback does not enumerate the expected asset names — it could not remove every asset a failed publish left behind"
@@ -348,14 +365,21 @@ fi
 if ! printf '%s\n' "$ROLLBACK_CODE" | grep -q -F -- '--yes'; then
   fail "gh release delete-asset is missing --yes — it would prompt on a CI runner"
 fi
-# Deletion must not depend on a successful asset listing: if the listing
-# fails, the sweep must still attempt to remove every expected name. The
-# delete loop therefore precedes the asset listing in the step code.
+# The pre-upload snapshot must precede the first upload, and the sweep's
+# verification listing must come after its deletes: deletion must not depend
+# on a successful listing, or a failed listing would skip the sweep and leave
+# a partial asset set published.
+SNAPSHOT_LINE="$(printf '%s\n' "$ROLLBACK_CODE" | grep -n -F -- '--json assets' | head -n1 | cut -d: -f1)"
+UPLOAD_FIRST_LINE="$(printf '%s\n' "$ROLLBACK_CODE" | grep -n -F 'gh release upload' | head -n1 | cut -d: -f1)"
 DELETE_LINE="$(printf '%s\n' "$ROLLBACK_CODE" | grep -n -F 'gh release delete-asset' | head -n1 | cut -d: -f1)"
-ASSET_LIST_LINE="$(printf '%s\n' "$ROLLBACK_CODE" | grep -n -F -- '--json assets' | head -n1 | cut -d: -f1)"
+VERIFY_LIST_LINE="$(printf '%s\n' "$ROLLBACK_CODE" | grep -n -F -- '--json assets' | tail -n1 | cut -d: -f1)"
+[ -n "$SNAPSHOT_LINE" ] || fail "could not locate the pre-upload asset snapshot in the upload step"
+[ -n "$UPLOAD_FIRST_LINE" ] || fail "could not locate the release upload call in the upload step"
 [ -n "$DELETE_LINE" ] || fail "could not locate the delete-asset call in the upload step"
-[ -n "$ASSET_LIST_LINE" ] || fail "could not locate the asset listing in the upload step"
-[ "$DELETE_LINE" -lt "$ASSET_LIST_LINE" ] \
+[ -n "$VERIFY_LIST_LINE" ] || fail "could not locate the verification asset listing in the upload step"
+[ "$SNAPSHOT_LINE" -lt "$UPLOAD_FIRST_LINE" ] \
+  || fail "the upload step uploads before snapshotting the release's assets — a failed rerun could not protect an already-complete asset set"
+[ "$DELETE_LINE" -lt "$VERIFY_LIST_LINE" ] \
   || fail "the rollback deletes only after a successful asset listing — a failed listing would skip the sweep and leave a partial asset set published"
 # A failed deletion is not ignored: after the sweep, the release's actual
 # asset list is checked and anything still attached fails the job loudly.
@@ -389,5 +413,188 @@ SHARED_APP_SECRETS="$(comm -12 \
   || fail "release-please.yaml and ai-pr-review.yaml mint their tokens from the same GitHub App (shared secrets: $(printf '%s ' $SHARED_APP_SECRETS)) — the reviewer app would author the PR it reviews and the native APPROVE would fail (see PR #459)"
 
 echo "OK: the PR-authoring workflow and the review workflow mint tokens from different GitHub Apps"
+
+# 10. Behavioral publish simulation (#596): execute the upload step's real
+#     script against a stubbed gh whose release state is a plain file of
+#     attached asset names.
+UPLOAD_SCRIPT="$(extract_run_script "$UPLOAD_STEP" | sed 's/\${{ env\.RELEASE_TAG }}/$RELEASE_TAG/g')"
+[ -n "$UPLOAD_SCRIPT" ] || fail "could not extract the upload step's run script"
+if printf '%s\n' "$UPLOAD_SCRIPT" | grep -q -F '${{'; then
+  fail "the extracted upload script still contains a workflow expression the harness cannot evaluate"
+fi
+
+SIM="$(mktemp -d "${TMPDIR:-/tmp}/windowstead-release-sim.XXXXXX")"
+trap 'rm -rf "$SIM"' EXIT
+printf '%s\n' "$UPLOAD_SCRIPT" > "$SIM/upload_step.sh"
+for platform in "${PLATFORMS[@]}"; do
+  mkdir -p "$SIM/build/assets/$platform"
+  printf 'stub archive\n' > "$SIM/build/assets/$platform/windowstead-$platform.zip"
+done
+
+cat > "$SIM/gh" <<'STUB'
+#!/usr/bin/env bash
+# Fake GitHub CLI: attached asset names live one per line in $FAKE_GH_STATE,
+# every call is journaled to $FAKE_GH_LOG, and the FAKE_GH_* knobs inject
+# failures.
+set -u
+printf '%s\n' "$*" >> "$FAKE_GH_LOG"
+if [ "${1:-}" != "release" ]; then
+  echo "stub gh: unsupported command: $*" >&2
+  exit 2
+fi
+shift
+action="${1:-}"
+shift
+case "$action" in
+  view)
+    if [ "${FAKE_GH_VIEW_FAIL:-0}" = "1" ]; then
+      echo "stub gh: asset listing failed" >&2
+      exit 1
+    fi
+    [ -f "$FAKE_GH_STATE" ] && cat "$FAKE_GH_STATE"
+    ;;
+  upload)
+    # Remaining args: TAG FILE --clobber --repo REPO
+    name="$(basename "${2:-}")"
+    if printf '%s\n' "${FAKE_GH_UPLOAD_FAIL:-}" | grep -qxF -e "$name"; then
+      # --clobber can detach the asset it replaces before the upload fails.
+      if [ "${FAKE_GH_DETACH_ON_FAIL:-0}" = "1" ] && [ -f "$FAKE_GH_STATE" ]; then
+        grep -vxF -e "$name" "$FAKE_GH_STATE" > "$FAKE_GH_STATE.tmp" || true
+        mv "$FAKE_GH_STATE.tmp" "$FAKE_GH_STATE"
+      fi
+      echo "stub gh: upload of $name failed" >&2
+      exit 1
+    fi
+    { [ -f "$FAKE_GH_STATE" ] && grep -vxF -e "$name" "$FAKE_GH_STATE" || true; echo "$name"; } > "$FAKE_GH_STATE.tmp"
+    mv "$FAKE_GH_STATE.tmp" "$FAKE_GH_STATE"
+    ;;
+  delete-asset)
+    # Remaining args: TAG NAME --yes --repo REPO
+    name="${2:-}"
+    if [ -f "$FAKE_GH_STATE" ] && grep -qxF -e "$name" "$FAKE_GH_STATE"; then
+      grep -vxF -e "$name" "$FAKE_GH_STATE" > "$FAKE_GH_STATE.tmp" || true
+      mv "$FAKE_GH_STATE.tmp" "$FAKE_GH_STATE"
+    else
+      echo "stub gh: $name is not attached" >&2
+      exit 1
+    fi
+    ;;
+  *)
+    echo "stub gh: unsupported release subcommand: $action" >&2
+    exit 2
+    ;;
+esac
+STUB
+chmod +x "$SIM/gh"
+
+ALL_ASSETS=(
+  "windowstead-linux.zip"
+  "windowstead-windows.zip"
+  "windowstead-macos.zip"
+  "windowstead-web.zip"
+)
+
+seed_state() {
+  : > "$SIM/state"
+  local asset
+  for asset in "$@"; do
+    printf '%s\n' "$asset" >> "$SIM/state"
+  done
+}
+
+run_publish_case() {
+  local case_name="$1" expect="$2" rc=0
+  : > "$SIM/log"
+  (
+    cd "$SIM"
+    PATH="$SIM:$PATH" \
+    RELEASE_TAG="0.0.0-test" \
+    GITHUB_REPOSITORY="misospace/windowstead" \
+    GH_TOKEN="stub-token" \
+    FAKE_GH_STATE="$SIM/state" \
+    FAKE_GH_LOG="$SIM/log" \
+    bash "$SIM/upload_step.sh" > "$SIM/stdout" 2> "$SIM/stderr"
+  ) || rc=$?
+  case "$expect" in
+    zero)
+      [ "$rc" -eq 0 ] \
+        || fail "$case_name: expected exit 0, got $rc (stderr: $(tr '\n' ' ' < "$SIM/stderr"))"
+      ;;
+    nonzero)
+      [ "$rc" -ne 0 ] || fail "$case_name: expected the publish to fail, but the step exited 0"
+      ;;
+    *) fail "$case_name: harness bug, unknown expectation '$expect'" ;;
+  esac
+}
+
+assert_state() {
+  local case_name="$1" want got
+  shift
+  want="$( [ "$#" -eq 0 ] || printf '%s\n' "$@" | sort )"
+  got="$(sort "$SIM/state" 2>/dev/null || true)"
+  [ "$got" = "$want" ] \
+    || fail "$case_name: expected release assets [$(printf '%s ' "$@")], state holds [$(tr '\n' ' ' < "$SIM/state")]"
+}
+
+# A rerun against a release that already has the complete verified set keeps
+# that set attached even when the very first upload fails before writing.
+seed_state "${ALL_ASSETS[@]}"
+export FAKE_GH_UPLOAD_FAIL="windowstead-linux.zip" FAKE_GH_DETACH_ON_FAIL=0 FAKE_GH_VIEW_FAIL=0
+run_publish_case "failed rerun onto a complete release" nonzero
+assert_state "failed rerun onto a complete release" "${ALL_ASSETS[@]}"
+grep -qF 'already carried the complete asset set' "$SIM/stdout" \
+  || fail "failed rerun onto a complete release: the rollback deleted instead of keeping the published set"
+echo "OK: a failed rerun onto a complete release leaves the published asset set intact"
+
+# The same rerun failing mid-loop, after --clobber already replaced one
+# archive, still leaves all four assets attached.
+seed_state "${ALL_ASSETS[@]}"
+export FAKE_GH_UPLOAD_FAIL="windowstead-windows.zip" FAKE_GH_DETACH_ON_FAIL=0 FAKE_GH_VIEW_FAIL=0
+run_publish_case "mid-loop failed rerun onto a complete release" nonzero
+assert_state "mid-loop failed rerun onto a complete release" "${ALL_ASSETS[@]}"
+echo "OK: a mid-loop failed rerun onto a complete release keeps all four assets attached"
+
+# A failed --clobber upload that detached the asset it replaced leaves the
+# rest in place and names the missing one loudly.
+seed_state "${ALL_ASSETS[@]}"
+export FAKE_GH_UPLOAD_FAIL="windowstead-macos.zip" FAKE_GH_DETACH_ON_FAIL=1 FAKE_GH_VIEW_FAIL=0
+run_publish_case "rerun upload that detached a live asset" nonzero
+assert_state "rerun upload that detached a live asset" \
+  windowstead-linux.zip windowstead-windows.zip windowstead-web.zip
+grep -qF 'windowstead-macos.zip was detached by the failed upload' "$SIM/stdout" \
+  || fail "the rollback did not name the asset a failed upload detached from a complete release"
+echo "OK: a rerun that detaches a live asset keeps the rest and reports the gap"
+
+# A first publication that fails part-way must leave no partial set (#453).
+seed_state
+export FAKE_GH_UPLOAD_FAIL="windowstead-windows.zip" FAKE_GH_DETACH_ON_FAIL=0 FAKE_GH_VIEW_FAIL=0
+run_publish_case "failed first publication" nonzero
+assert_state "failed first publication"
+echo "OK: a failed first publication leaves no partial asset set"
+
+# A rerun onto a release left partial by an earlier failed publish still
+# sweeps the leftovers when it fails too (#453).
+seed_state windowstead-linux.zip windowstead-windows.zip
+run_publish_case "failed rerun onto a partial release" nonzero
+assert_state "failed rerun onto a partial release"
+echo "OK: a failed rerun onto a partial release sweeps the leftover assets"
+
+# A normal first-time successful publish attaches all four archives.
+seed_state
+export FAKE_GH_UPLOAD_FAIL="" FAKE_GH_DETACH_ON_FAIL=0 FAKE_GH_VIEW_FAIL=0
+run_publish_case "first successful publication" zero
+assert_state "first successful publication" "${ALL_ASSETS[@]}"
+echo "OK: a normal first publication attaches all four archives"
+
+# When the pre-upload snapshot cannot be listed, the step must refuse to
+# upload at all instead of sweeping blind over a possibly-live release.
+seed_state "${ALL_ASSETS[@]}"
+export FAKE_GH_UPLOAD_FAIL="" FAKE_GH_DETACH_ON_FAIL=0 FAKE_GH_VIEW_FAIL=1
+run_publish_case "unlistable release refuses upload" nonzero
+assert_state "unlistable release refuses upload" "${ALL_ASSETS[@]}"
+if grep -qF 'release upload' "$SIM/log"; then
+  fail "the step uploaded to a release whose existing assets it could not list"
+fi
+echo "OK: an unlistable release is refused before any upload touches it"
 
 echo "All release asset gating checks passed"
