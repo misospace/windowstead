@@ -65,6 +65,10 @@ func run_tests() -> void:
 	# risk deleting them.
 	if not _stash_preexisting_backups():
 		print("SETUP FAILED: developer backups could not be stashed; refusing to run")
+		# Disarm the crash journal before exiting: a replay on the next launch
+		# would delete root backups the developer renamed while resolving the
+		# collision (PR #607 review). After the rollback the apply is a no-op.
+		restore_user_data(previous_user_data)
 		quit(1)
 		return
 
@@ -87,6 +91,7 @@ func run_tests() -> void:
 	await _captured_user_data_restores_verbatim()
 	await _zero_byte_user_files_restore_verbatim()
 	_stash_return_resolves_root_collision()
+	_stash_refusal_rolls_back_partial_moves()
 
 	_delete_suite_backups()
 	main.queue_free()
@@ -326,8 +331,11 @@ func _zero_byte_user_files_restore_verbatim() -> void:
 ## root copy — the realistic case, since the capture read the same file the
 ## stash holds — is replaced and the stash emptied; a differing one keeps both
 ## copies for a later run instead of being overwritten (PR #607 review). The
-## probe name carries no BACKUP_PREFIX, so no capture/restore path can adopt a
-## stranded probe as player data even if an interrupted run leaves one behind.
+## guard compares bytes, not decoded text: lossy UTF-8 decoding can merge
+## files that differ in bytes, and collapsing those would delete the root copy.
+## The probe name carries no BACKUP_PREFIX, so no capture/restore path can
+## adopt a stranded probe as player data even if an interrupted run leaves one
+## behind.
 func _stash_return_resolves_root_collision() -> void:
 	print("")
 	print("--- stash return resolves a root-name collision (PR #607 review) ---")
@@ -339,7 +347,7 @@ func _stash_return_resolves_root_collision() -> void:
 
 	# Identical bytes: the collision resolves to one file and the stash is
 	# consumed, so the next setup cannot trip over a stranded name.
-	_clear_stash_return_probe()
+	_clear_probe_fixtures()
 	if not assert_true(dir.make_dir(PROBE_STASH_DIR_NAME) == OK,
 			"fixture: probe stash directory created"):
 		return
@@ -363,13 +371,65 @@ func _stash_return_resolves_root_collision() -> void:
 		"a differing root file is not overwritten")
 	assert_eq(_read_text(stash_path), "stashed original",
 		"the stashed copy is kept, not overwritten")
-	_clear_stash_return_probe()
+	_clear_probe_fixtures()
+
+	# Equal decoded text, different bytes (invalid UTF-8 decodes lossily onto
+	# U+FFFD): the guard compares bytes, so both copies still survive.
+	if not assert_true(dir.make_dir(PROBE_STASH_DIR_NAME) == OK,
+			"fixture: probe stash directory recreated for the byte case"):
+		return
+	_write_bytes(stash_path, PackedByteArray([0x61, 0xC3, 0x62]))
+	_write_bytes(root_path, PackedByteArray([0x61, 0xEF, 0xBF, 0xBD, 0x62]))
+	_return_stashed_backups(PROBE_STASH_DIR_NAME)
+	assert_true(_read_file_bytes(root_path) == PackedByteArray([0x61, 0xEF, 0xBF, 0xBD, 0x62]),
+		"a root file whose decoded text matches but bytes differ is not overwritten")
+	assert_true(_read_file_bytes(stash_path) == PackedByteArray([0x61, 0xC3, 0x62]),
+		"the stashed copy is kept when only the decoded text matches")
+	_clear_probe_fixtures()
 
 
-## Remove the probe's root file and probe stash (with contents) so an
+## A refused stash must leave the root inventory exactly as the capture
+## journaled it: every file the failed attempt already moved goes back, so a
+## crash-recovery journal replayed on the next launch can never delete a backup
+## the developer renamed in the gap (PR #607 review). This drives the rollback
+## helper setup failure calls; the un-prefixed probe name means a stranded
+## fixture is never adopted as player data.
+func _stash_refusal_rolls_back_partial_moves() -> void:
+	print("")
+	print("--- a refused stash rolls back its partial moves (PR #607 review) ---")
+	var dir := DirAccess.open("user://")
+	if not assert_true(dir != null, "fixture: user:// directory openable"):
+		return
+	_clear_probe_fixtures()
+	if not assert_true(dir.make_dir(PROBE_STASH_DIR_NAME) == OK,
+			"fixture: probe stash directory created"):
+		return
+	# The failed attempt moved this file into the stash before hitting the
+	# collision; the rollback must put it back with its content.
+	_write_text("user://%s" % PROBE_FILE_NAME, "moved before the collision")
+	dir.rename(PROBE_FILE_NAME, "%s/%s" % [PROBE_STASH_DIR_NAME, PROBE_FILE_NAME])
+	_unstash_moved_backups([PROBE_FILE_NAME], PROBE_STASH_DIR_NAME)
+	assert_eq(_read_text("user://%s" % PROBE_FILE_NAME), "moved before the collision",
+		"a moved backup is rolled back to the root with its content")
+	assert_false(FileAccess.file_exists("user://%s/%s" % [PROBE_STASH_DIR_NAME, PROBE_FILE_NAME]),
+		"the rolled-back file leaves the stash")
+
+	# A root name that reappeared keeps its file: the stashed copy is the safe
+	# leftover, never an overwrite of what now sits at the root.
+	_write_text("user://%s/%s" % [PROBE_STASH_DIR_NAME, PROBE_FILE_NAME], "stashed original")
+	_write_text("user://%s" % PROBE_FILE_NAME, "a different root file")
+	_unstash_moved_backups([PROBE_FILE_NAME], PROBE_STASH_DIR_NAME)
+	assert_eq(_read_text("user://%s" % PROBE_FILE_NAME), "a different root file",
+		"a reappeared root file is not overwritten by the rollback")
+	assert_eq(_read_text("user://%s/%s" % [PROBE_STASH_DIR_NAME, PROBE_FILE_NAME]), "stashed original",
+		"the stashed copy stays in the stash when the root file reappeared")
+	_clear_probe_fixtures()
+
+
+## Remove every probe fixture (root file and probe stash with contents) so an
 ## interrupted run cannot strand them. Touches only probe-owned paths — never
 ## player data or the real stash.
-func _clear_stash_return_probe() -> void:
+func _clear_probe_fixtures() -> void:
 	var dir := DirAccess.open("user://")
 	if dir == null:
 		return
@@ -437,26 +497,50 @@ func _backup_file_names(dir: DirAccess) -> Array[String]:
 ## accounts for them), so this only stashes. Returns false when a backup could
 ## not be stashed — e.g. a collision with a differing leftover the return kept
 ## — and the caller must then refuse to run rather than overwrite either copy.
-func _stash_preexisting_backups() -> bool:
+## A failed stash rolls back the moves it already made, so the root inventory
+## is exactly what the capture journaled (PR #607 review).
+func _stash_preexisting_backups(stash_dir_name := STASH_DIR_NAME) -> bool:
 	var dir := DirAccess.open("user://")
 	if dir == null:
 		return false
-	var mk := dir.make_dir(STASH_DIR_NAME)
+	var mk := dir.make_dir(stash_dir_name)
 	if mk != OK and mk != ERR_ALREADY_EXISTS:
-		print("STASH FAILED: cannot create %s (%s)" % [STASH_DIR_NAME, error_string(mk)])
+		print("STASH FAILED: cannot create %s (%s)" % [stash_dir_name, error_string(mk)])
 		return false
+	var moved: Array[String] = []
 	for backup_name in _backup_file_names(dir):
-		var dest := "%s/%s" % [STASH_DIR_NAME, backup_name]
+		var dest := "%s/%s" % [stash_dir_name, backup_name]
 		if FileAccess.file_exists("user://" + dest):
 			# The return kept a differing collision in the stash; moving this
 			# would overwrite it, so refuse to run and leave both files alone.
 			print("STASH FAILED: %s collides with a stashed leftover; refusing to run" % backup_name)
+			_unstash_moved_backups(moved, stash_dir_name)
 			return false
 		var err := dir.rename(backup_name, dest)
 		if err != OK:
 			print("STASH FAILED: cannot move %s (%s)" % [backup_name, error_string(err)])
+			_unstash_moved_backups(moved, stash_dir_name)
 			return false
+		moved.append(backup_name)
 	return true
+
+
+## Move back whatever a failed stash already took, so a refused run leaves the
+## root inventory exactly as the capture journaled it. A file that cannot move
+## back stays in the stash — the safe leftover a later run's return retries.
+func _unstash_moved_backups(moved: Array[String], stash_dir_name := STASH_DIR_NAME) -> void:
+	var dir := DirAccess.open("user://")
+	if dir == null:
+		return
+	for backup_name in moved:
+		var root_path := "user://" + backup_name
+		if FileAccess.file_exists(root_path):
+			# Unreachable here; the guard spares a future caller from clobbering a root file.
+			print("STASH NOTE: %s reappeared at the root; keeping the stashed copy" % backup_name)
+			continue
+		var err := dir.rename("%s/%s" % [stash_dir_name, backup_name], backup_name)
+		if err != OK:
+			print("STASH NOTE: could not roll back %s; keeping it in the stash" % backup_name)
 
 
 func _return_stashed_backups(stash_dir_name := STASH_DIR_NAME) -> void:
@@ -474,10 +558,11 @@ func _return_stashed_backups(stash_dir_name := STASH_DIR_NAME) -> void:
 	for name in names:
 		var root_path := "user://" + name
 		if FileAccess.file_exists(root_path):
-			var stash_text: Variant = _capture_user_file_text("user://%s/%s" % [stash_dir_name, name])
-			# The teardown restore guarantees an identical copy, but a setup
-			# collision can be a different file — both must survive.
-			if typeof(stash_text) != TYPE_STRING or stash_text != _capture_user_file_text(root_path):
+			var stash_bytes: Variant = _read_file_bytes("user://%s/%s" % [stash_dir_name, name])
+			# Byte-exact on purpose: decoded text can merge files that differ
+			# in bytes (lossy UTF-8), and collapsing those deletes the root copy.
+			if typeof(stash_bytes) != TYPE_PACKED_BYTE_ARRAY \
+					or stash_bytes != _read_file_bytes(root_path):
 				print("STASH NOTE: %s differs from the root file; keeping it in the stash" % name)
 				continue
 			DirAccess.remove_absolute(ProjectSettings.globalize_path(root_path))
@@ -534,5 +619,29 @@ func _write_text(path: String, text: String) -> void:
 		return
 	file.store_string(text)
 	file.close()
+
+
+func _write_bytes(path: String, bytes: PackedByteArray) -> void:
+	var file := FileAccess.open(path, FileAccess.WRITE)
+	if file == null:
+		print("test could not write %s" % path)
+		return
+	file.store_buffer(bytes)
+	file.close()
+
+
+## Tri-state raw-bytes read mirroring _capture_user_file_text: false when the
+## file is absent, null when it exists but could not be read, otherwise the
+## exact bytes. The collision guard compares bytes, not decoded text, so two
+## files that differ only in invalid UTF-8 are not collapsed.
+func _read_file_bytes(path: String) -> Variant:
+	if not FileAccess.file_exists(path):
+		return false
+	var file := FileAccess.open(path, FileAccess.READ)
+	if file == null:
+		return null
+	var bytes := file.get_buffer(file.get_length())
+	file.close()
+	return bytes
 
 
