@@ -515,6 +515,7 @@ func _on_delete_save_pressed() -> void:
 
 func _confirm_delete_save() -> void:
 	_close_delete_confirm()
+	var had_live_save := GameState.has_live_save()
 	if not GameState.delete_live_save():
 		_push_startup_notice("Delete failed: the save could not be removed. Nothing was changed.")
 		return
@@ -525,7 +526,12 @@ func _confirm_delete_save() -> void:
 	state = {}
 	_delete_save_revealed = false
 	refresh_save_action_buttons()
-	_push_startup_notice("Save deleted. Backups stay on disk if you want Restore Backup.")
+	if had_live_save:
+		_push_startup_notice("Save deleted. Backups stay on disk if you want Restore Backup.")
+	else:
+		# The save was removed while the confirmation was open; the notice
+		# must not claim a deletion that removed nothing (PR #604 review).
+		_push_startup_notice("No save to delete.")
 
 func open_startup_menu() -> void:
 	close_menu()

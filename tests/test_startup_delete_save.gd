@@ -18,7 +18,9 @@ extends "res://tests/test_case.gd"
 ## once the #594 gate has blocked a reset (issue #601), and the reveal ends
 ## with the block: confirmed delete, successful New Game, Load Game, or
 ## restore. A confirmed delete also discards the in-memory colony so the
-## quit flush cannot write the deleted save back (PR #604 review).
+## quit flush cannot write the deleted save back (PR #604 review); a save
+## removed outside the app while the confirmation is open is never reported
+## as deleted.
 ##
 ## Developer data safety (issue #521 review convention): the suite must
 ## never delete the developer's own user:// backups, the only recovery
@@ -78,6 +80,7 @@ func run_tests() -> void:
 	await _startup_menu_dismisses_delete_confirm()
 	await _load_game_after_a_blocked_gate_rehides_the_escape()
 	await _escape_dismisses_delete_confirm()
+	await _confirm_after_an_external_delete_claims_no_deletion()
 
 	_delete_suite_backups()
 	main.queue_free()
@@ -368,6 +371,50 @@ func _escape_dismisses_delete_confirm() -> void:
 		"Escape dismisses the delete confirmation panel")
 	assert_eq(_read_text(SAVE_PATH), save_before,
 		"dismissing with Escape leaves the live save byte-identical")
+
+
+## Flow 10 (PR #604 review, info): the save can be removed outside the app
+## while the confirmation is open, and delete_live_save() reports success
+## even when there was nothing to remove. Confirming must not claim a
+## deletion that removed nothing; the loaded colony is still discarded so
+## the quit flush cannot write a save back.
+func _confirm_after_an_external_delete_claims_no_deletion() -> void:
+	print("")
+	print("--- confirm after an external delete claims no deletion (PR #604 review) ---")
+	_reset_session("bottom")
+	game_state.save_game(_previous_colony_save())
+	if not assert_true(main.load_saved_game(),
+			"fixture: the colony loads through the normal path"):
+		return
+	main.game_active = false
+	if not assert_true(main.has_persistable_colony(),
+			"fixture: a loaded colony is in memory behind the startup menu"):
+		return
+	main._on_delete_save_pressed()
+	if not assert_true(main.delete_confirm_panel.visible,
+			"fixture: the confirmation opens while the save exists"):
+		return
+
+	# The save disappears outside the app while the confirmation is open.
+	game_state.clear_game()
+	if not assert_false(FileAccess.file_exists(SAVE_PATH),
+			"fixture: the save file is gone before confirming"):
+		return
+
+	var delete_button: Button = main.delete_confirm_panel.find_child(
+		"DeleteConfirmDelete", true, false) as Button
+	assert_not_null(delete_button, "confirmation overlay names its Delete button")
+	delete_button.pressed.emit()
+
+	assert_false(main.has_persistable_colony(),
+		"confirming discards the loaded colony against the quit flush")
+	main.persist(true)
+	assert_false(FileAccess.file_exists(SAVE_PATH),
+		"the quit flush does not write a save back after the external delete")
+	assert_false(_events_mention("Save deleted"),
+		"the notice does not claim a deletion that removed nothing")
+	assert_true(_events_mention("No save to delete"),
+		"the notice says there was nothing to delete")
 
 
 ## Put the session in a known startup state: bottom anchor, no colony in
