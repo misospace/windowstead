@@ -583,11 +583,11 @@ func flow_cold_restore_rejection_notices_reach_drawer() -> void:
 	_fake_fail_write_keys[GameStateScript.UNDO_STAGE_KEY] = true
 	main._confirm_restore_backup()
 	assert_true(
-		_events_contain(main.state.get("events", []), "could not be read"),
+		_events_contain(main.state.get("events", []), "could not be captured or overwritten"),
 		"the aborted-restore notice lands in state.events from a cold {} state"
 	)
 	assert_true(
-		main.event_drawer_label.text.contains("could not be read"),
+		main.event_drawer_label.text.contains("could not be captured or overwritten"),
 		"the event drawer shows the latest rejection notice"
 	)
 	assert_false(

@@ -44,6 +44,7 @@ func run_tests() -> void:
 	flow_restore_landed_but_promotion_fails(gs)
 	flow_failed_restore_keeps_foreign_staging_capture(gs)
 	flow_failed_restore_restores_kept_staging_capture(gs)
+	flow_double_failure_keeps_staging_capture(gs)
 
 	flow_copy_failure_preserves_destination(gs)
 	flow_rename_failure_preserves_destination(gs)
@@ -516,8 +517,8 @@ func flow_failed_restore_preserves_undo_slot(gs: Node) -> void:
 			continue
 		assert_eq(int(gs.load_game().get("tick", -1)), 100,
 			"undo recovers the previous snapshot past the failed restore (%s)" % label)
-		assert_false(FileAccess.file_exists(String(gs.UNDO_STAGE_PATH)),
-			"failed restore discards its staging file (%s)" % label)
+		assert_true(FileAccess.file_exists(String(gs.UNDO_STAGE_PATH)),
+			"the failed restore keeps its staging capture (%s)" % label)
 		assert_false(FileAccess.file_exists(String(gs._copy_stale_path(String(gs.SAVE_PATH)))),
 			"the staged replace's rollback left no .old sibling behind (%s)" % label)
 
@@ -701,6 +702,67 @@ func flow_failed_restore_restores_kept_staging_capture(gs: Node) -> void:
 	assert_true(gs.has_restore_undo(), "the kept capture is still surfaced as an undo")
 	_clear_backups(gs)
 	_clear_undo(gs)
+
+# ---------------------------------------------------------------------------
+# Flow 3g6: a replace double-failure keeps the pre-restore capture in-app
+# (issue #595 review)
+# ---------------------------------------------------------------------------
+# The reviewer's arm: _replace_file moves the live save aside, then both
+# the move into the destination and the rollback rename fail, so the live
+# save survives only in the .old sibling. The failed restore must keep the
+# capture it wrote — the pre-restore save — so the undo fallback still
+# recovers it in-app instead of leaving manual recovery only.
+
+func flow_double_failure_keeps_staging_capture(gs: Node) -> void:
+	print("\n=== Flow 3g6: a replace double-failure keeps the staging capture recoverable (issue #595) ===")
+	gs.clear_game()
+	_clear_backups(gs)
+	_clear_undo(gs)
+
+	gs.save_game({"tick": 5, "resources": {"wood": 1}, "harvested": {}, "workers": [], "tiles": [], "builds": [], "events": [], "save_version": 2})
+	var backup: String = gs.backup_save()
+	if not assert_true(not backup.is_empty(), "backup exists for the double-failure flow"):
+		return
+	gs.save_game({"tick": 200, "resources": {"wood": 1}, "harvested": {}, "workers": [], "tiles": [], "builds": [], "events": [], "save_version": 2})
+
+	# Windows-shaped double failure (flow 3i case 4): the live save is
+	# staged aside, then the move into it and the rollback rename both
+	# fail, so the live save is absent and its bytes survive only in the
+	# .old sibling.
+	var save_stale := String(gs._copy_stale_path(String(gs.SAVE_PATH)))
+	var previous_os_hook: Callable = gs._os_has_feature_hook
+	gs._os_has_feature_hook = func(feature: String) -> bool: return feature == "windows"
+	var previous_rename: Callable = gs._rename_hook
+	gs._rename_hook = func(from_path: String, to_path: String) -> int:
+		if to_path == String(gs.SAVE_PATH) and from_path != String(gs.SAVE_PATH):
+			return ERR_FILE_CANT_WRITE
+		return gs._rename_file(from_path, to_path)
+	assert_eq(gs.restore_backup(backup), "", "the restore fails when move and rollback both fail")
+	gs._rename_hook = previous_rename
+	gs._os_has_feature_hook = previous_os_hook
+
+	assert_false(FileAccess.file_exists(String(gs.SAVE_PATH)),
+		"the live save is absent after the double failure")
+	assert_true(FileAccess.file_exists(save_stale),
+		"the live save's previous bytes survive only in the .old sibling")
+	assert_true(FileAccess.file_exists(String(gs.UNDO_STAGE_PATH)),
+		"the failed restore keeps the staging capture it wrote")
+	assert_eq(int(gs.load_game(String(gs.UNDO_STAGE_PATH)).get("tick", -1)), 200,
+		"the kept capture holds the pre-restore save")
+	assert_true(gs.has_restore_undo(), "the kept capture is surfaced as an undo")
+	assert_false(gs.restore_is_pending(), "a failed restore arms nothing")
+	var undone: String = gs.undo_restore_backup()
+	if not assert_eq(undone, String(gs.UNDO_STAGE_PATH),
+			"undo falls back to the kept staging capture"):
+		_clear_backups(gs)
+		_clear_undo(gs)
+		_remove_if_exists_path(save_stale)
+		return
+	assert_eq(int(gs.load_game().get("tick", -1)), 200,
+		"undo recovers the pre-restore save past the double failure")
+	_clear_backups(gs)
+	_clear_undo(gs)
+	_remove_if_exists_path(save_stale)
 
 # ---------------------------------------------------------------------------
 # Flow 3h: a failed copy never destroys the destination (issue #526)

@@ -267,7 +267,8 @@ func flow_failed_restore_preserves_undo_slot_web() -> void:
 	assert_eq(int(_gs.load_game().get("tick", -1)), 200, "failed web restore leaves the live save untouched")
 	assert_true(_gs.has_restore_undo(), "failed web restore keeps the previous undo snapshot")
 	assert_false(_gs.restore_is_pending(), "a failed web restore arms nothing")
-	assert_false(_ls.has(GameState.UNDO_STAGE_KEY), "failed web restore discards its staging key")
+	assert_true(_ls.has(GameState.UNDO_STAGE_KEY),
+		"failed web restore keeps its staging capture as the only in-app copy")
 	var undone: String = _gs.undo_restore_backup()
 	if not assert_eq(undone, GameState.UNDO_SAVE_KEY, "undo still available after the failed web restore"):
 		return

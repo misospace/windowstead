@@ -424,7 +424,9 @@ func _confirm_restore_backup() -> void:
 		return
 	var restored: String = GameState.restore_backup()
 	if restored.is_empty():
-		_push_startup_notice("Restore failed: the backup could not be read.")
+		# The abort can be a failed staging write or live write; name no
+		# single cause (issue #595).
+		_push_startup_notice("Restore failed: the live save could not be captured or overwritten.")
 		return
 	# The backup file itself survives restore_backup(); if the load gate
 	# rejects the restored save anyway, say so instead of claiming a restore
