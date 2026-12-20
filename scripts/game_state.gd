@@ -29,7 +29,8 @@ const UNDO_SAVE_PATH := "user://windowstead-undo.save"
 # previous undo snapshot under a half-captured one. Also outside
 # BACKUP_PREFIX / BACKUP_STORAGE_KEY. restore_backup() drops it once
 # consumed, except when a failed promotion leaves it as the only copy of
-# the replaced save (recoverable like the ".old" siblings of issue #534).
+# the replaced save; has_restore_undo()/undo_restore_backup() then fall
+# back to it so Undo Restore still recovers that save.
 const UNDO_STAGE_KEY := "windowstead-save-v2-undo-stage"
 const UNDO_STAGE_PATH := "user://windowstead-undo-stage.save"
 
@@ -1203,10 +1204,10 @@ func restore_backup(path: String = "") -> String:
 		_discard_undo_staging()
 	if not armed:
 		# A failed promotion keeps the staged capture: after the landed
-		# restore it is the only copy of the replaced save, recoverable
-		# until the next restore supersedes it or clear_restore_undo()
-		# drops it with the colony (same rule as the ".old" siblings of
-		# issue #534).
+		# restore it is the only copy of the replaced save, and
+		# has_restore_undo()/undo_restore_backup() fall back to it so
+		# Undo Restore recovers it in-app until the next restore
+		# supersedes it or clear_restore_undo() drops it with the colony.
 		_clear_undo_slot()
 	_restore_pending = armed
 	return restored
@@ -1234,37 +1235,51 @@ func _snapshot_live_save() -> Dictionary:
 	return {"found": true, "snapshot": UNDO_SAVE_PATH if _copy_file(SAVE_PATH, UNDO_SAVE_PATH) else ""}
 
 func has_restore_undo() -> bool:
-	"""Whether an undo snapshot is available in the undo slot."""
+	"""Whether a pre-restore snapshot is available: in the undo slot, or
+	in the staging slot when a failed promotion kept it (issue #595)."""
 	if use_local_storage:
-		return not _read_storage_payload(UNDO_SAVE_KEY).is_empty()
-	return FileAccess.file_exists(UNDO_SAVE_PATH)
+		return not _read_storage_payload(UNDO_SAVE_KEY).is_empty() \
+			or not _read_storage_payload(UNDO_STAGE_KEY).is_empty()
+	return FileAccess.file_exists(UNDO_SAVE_PATH) or FileAccess.file_exists(UNDO_STAGE_PATH)
 
 ## Copies the pre-restore snapshot back over the live save, undoing the
 ## most recent restore. The snapshot is consumed: a second undo finds no
 ## slot and returns empty rather than re-applying stale data. Returns the
-## undo slot path/key on success, empty string when there is no snapshot
-## or the write fails.
+## consumed slot path/key on success, empty string when there is no
+## snapshot or the write fails.
+##
+## Prefers the undo slot and falls back to the staging slot, which only
+## holds a snapshot after a promotion failure kept the capture (issue
+## #595) — the sole in-app recovery path for the save that restore
+## replaced.
 ##
 ## This only rewrites the disk/storage side. A session with a running
 ## in-memory colony must reload the save afterwards (or exit), or its next
 ## persist overwrites the undo (issue #525).
 func undo_restore_backup() -> String:
 	if use_local_storage:
-		var payload := _read_storage_payload(UNDO_SAVE_KEY)
+		var slot := UNDO_SAVE_KEY
+		var payload := _read_storage_payload(slot)
+		if payload.is_empty():
+			slot = UNDO_STAGE_KEY
+			payload = _read_storage_payload(slot)
 		if payload.is_empty():
 			return ""
 		if not bool(_local_storage_writer.call(SAVE_KEY, JSON.stringify(payload))):
 			return ""
-		_local_storage_remover.call(UNDO_SAVE_KEY)
+		_local_storage_remover.call(slot)
 		_restore_pending = false
-		return UNDO_SAVE_KEY
-	if not FileAccess.file_exists(UNDO_SAVE_PATH):
+		return slot
+	var source := UNDO_SAVE_PATH
+	if not FileAccess.file_exists(source):
+		source = UNDO_STAGE_PATH
+	if not FileAccess.file_exists(source):
 		return ""
-	if not _copy_file(UNDO_SAVE_PATH, SAVE_PATH):
+	if not _copy_file(source, SAVE_PATH):
 		return ""
-	DirAccess.remove_absolute(ProjectSettings.globalize_path(UNDO_SAVE_PATH))
+	DirAccess.remove_absolute(ProjectSettings.globalize_path(source))
 	_restore_pending = false
-	return UNDO_SAVE_PATH
+	return source
 
 func restore_is_pending() -> bool:
 	return _restore_pending
