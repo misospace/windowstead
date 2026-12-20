@@ -1,0 +1,279 @@
+extends "res://tests/test_case.gd"
+## Issue #601: the startup menu's "Delete Save" escape for a save that
+## cannot be backed up.
+##
+## Issue #594 gates New Game and startup orientation changes on a successful
+## backup of the live save. When the snapshot fails (disk full, unreadable
+## save file), the gate leaves the live save untouched — and, with no in-app
+## way to clear it, the player was locked out until they deleted the save
+## file by hand. This suite drives the real main.tscn scene through the
+## Delete Save button and its confirmation overlay, and pins the end-to-end
+## escape: after a confirmed deletion, New Game proceeds even while the
+## backup path is still failing.
+##
+## The deletion rule under test: only the live save is removed. Backups and
+## settings stay on disk (issue #404), and the restore undo slot — staging
+## for the deleted save — is discarded with it (issue #525).
+
+const SAVE_PATH := "user://windowstead.save"
+const SETTINGS_PATH := "user://windowstead.settings"
+## Mirrors GameState.BACKUP_PREFIX (scripts/game_state.gd).
+const BACKUP_PREFIX := "windowstead-backup-"
+## A tick value no bootstrapped colony can produce.
+const PREVIOUS_TICK := 99
+
+var game_state: Node
+var main: Node
+
+
+func run_tests() -> void:
+	# Snapshot the player data this suite tramples FIRST, before any node is
+	# created that could write (issue #522 harness rule).
+	var previous_user_data := capture_user_data()
+
+	game_state = load("res://scripts/game_state.gd").new()
+	root.add_child(game_state)
+	await process_frame
+
+	game_state.save_settings({"dock_anchor": "bottom", "tick_speed": 0})
+	main = load("res://scenes/main.tscn").instantiate()
+	root.add_child(main)
+	await process_frame
+	# The colony tick timer would persist state over the fixture saves.
+	main.tick_timer.stop()
+
+	await _delete_button_gated_on_live_save()
+	await _cancel_keeps_the_live_save()
+	await _confirm_deletes_save_keeps_backups_and_settings()
+	await _delete_discards_restore_undo_slot()
+	await _deleted_save_unblocks_new_game_when_backup_fails()
+	await _startup_menu_dismisses_delete_confirm()
+
+	main.queue_free()
+	game_state.queue_free()
+	restore_user_data(previous_user_data)
+
+
+## Flow 1: the startup menu carries Delete Save, and it is disabled exactly
+## when there is no live save — the mirror of the Restore Backup rule.
+func _delete_button_gated_on_live_save() -> void:
+	print("")
+	print("--- delete save button gated on a live save (issue #601) ---")
+	_reset_session("bottom")
+	main.show_startup_menu()
+
+	assert_not_null(main.startup_delete_button,
+		"startup menu builds the delete button")
+	assert_eq(main.startup_delete_button.text, "Delete Save",
+		"startup delete button is labeled 'Delete Save'")
+	assert_true(main.startup_delete_button.disabled,
+		"delete button is disabled when no save exists")
+
+	game_state.save_game(_previous_colony_save())
+	main.refresh_save_action_buttons()
+	assert_false(main.startup_delete_button.disabled,
+		"delete button is enabled once a live save exists")
+
+
+## Flow 2: pressing the button asks first; Cancel leaves the save alone.
+func _cancel_keeps_the_live_save() -> void:
+	print("")
+	print("--- cancel keeps the live save (issue #601) ---")
+	_reset_session("bottom")
+	game_state.save_game(_previous_colony_save())
+	var save_before := _read_text(SAVE_PATH)
+
+	main._on_delete_save_pressed()
+	assert_true(main.delete_confirm_panel.visible,
+		"pressing Delete Save opens the confirmation overlay")
+	assert_true(FileAccess.file_exists(SAVE_PATH),
+		"the save is still on disk while confirmation is pending")
+
+	var cancel_button: Button = main.delete_confirm_panel.find_child(
+		"DeleteConfirmCancel", true, false) as Button
+	assert_not_null(cancel_button, "confirmation overlay names its Cancel button")
+	cancel_button.pressed.emit()
+
+	assert_false(main.delete_confirm_panel.visible,
+		"cancelling hides the confirmation overlay")
+	assert_eq(_read_text(SAVE_PATH), save_before,
+		"cancelling leaves the live save byte-identical")
+
+
+## Flow 3: confirming removes only the live save. The backup, its content,
+## and the settings file all survive, and the button re-disables.
+func _confirm_deletes_save_keeps_backups_and_settings() -> void:
+	print("")
+	print("--- confirm deletes the save, keeps backups and settings (issue #601) ---")
+	_reset_session("bottom")
+	game_state.save_game(_previous_colony_save())
+	var backup_path: String = String(game_state.backup_save())
+	if not assert_true(not backup_path.is_empty(), "fixture: backup created"):
+		return
+	var backup_before := _read_text(backup_path)
+	var settings_before := _read_text(SETTINGS_PATH)
+
+	main._on_delete_save_pressed()
+	assert_true(main.delete_confirm_panel.visible,
+		"pressing Delete Save opens the confirmation overlay")
+	var delete_button: Button = main.delete_confirm_panel.find_child(
+		"DeleteConfirmDelete", true, false) as Button
+	assert_not_null(delete_button, "confirmation overlay names its Delete button")
+	delete_button.pressed.emit()
+
+	assert_false(main.delete_confirm_panel.visible,
+		"confirming hides the confirmation overlay")
+	assert_false(FileAccess.file_exists(SAVE_PATH),
+		"confirming removes the live save")
+	assert_false(_autoload_game_state().has_live_save(),
+		"the gate predicate sees no live save after deletion")
+	assert_eq(game_state.list_backups(), [backup_path],
+		"the backup survives deletion under its original name")
+	assert_eq(_read_text(backup_path), backup_before,
+		"the backup content is untouched by deletion")
+	assert_eq(_read_text(SETTINGS_PATH), settings_before,
+		"deleting the save leaves the settings file byte-identical")
+	assert_true(main.startup_delete_button.disabled,
+		"delete button re-disables after the save is gone")
+	assert_true(_events_mention("Save deleted"),
+		"deletion surfaces a notice")
+
+
+## Flow 4: the undo slot is restore staging for the deleted save, so a
+## confirmed deletion discards it (issue #525 invariant).
+func _delete_discards_restore_undo_slot() -> void:
+	print("")
+	print("--- confirm discards the restore undo slot (issue #601) ---")
+	_reset_session("bottom")
+	game_state.save_game(_previous_colony_save())
+	game_state.snapshot_for_restore()
+	if not assert_true(game_state.has_restore_undo(), "fixture: undo slot seeded"):
+		return
+
+	main._on_delete_save_pressed()
+	var delete_button: Button = main.delete_confirm_panel.find_child(
+		"DeleteConfirmDelete", true, false) as Button
+	delete_button.pressed.emit()
+
+	assert_false(game_state.has_restore_undo(),
+		"deleting the save discards the undo slot")
+
+
+## Flow 5, the core escape (issue #601): a live save whose snapshot fails
+## blocks New Game (#594); a confirmed Delete Save unblocks it even while
+## the backup path is still failing.
+func _deleted_save_unblocks_new_game_when_backup_fails() -> void:
+	print("")
+	print("--- confirmed deletion unblocks a backup-blocked New Game (issue #601) ---")
+	_reset_session("bottom")
+	game_state.save_game(_previous_colony_save())
+	var autoload_state := _autoload_game_state()
+	var previous_hook: Callable = autoload_state._copy_write_hook
+	autoload_state._copy_write_hook = func(_tmp_path: String, _content: String) -> bool: return false
+
+	main.select_startup_anchor("bottom")
+	main._on_startup_new_game()
+	if not assert_true(_events_mention("could not be backed up"),
+			"fixture: New Game blocked while the snapshot fails"):
+		autoload_state._copy_write_hook = previous_hook
+		return
+	assert_false(main.game_active, "fixture: blocked New Game activated no colony")
+
+	main._on_delete_save_pressed()
+	var delete_button: Button = main.delete_confirm_panel.find_child(
+		"DeleteConfirmDelete", true, false) as Button
+	delete_button.pressed.emit()
+	assert_false(FileAccess.file_exists(SAVE_PATH),
+		"the escape deletes the un-backable save")
+
+	main._on_startup_new_game()
+	autoload_state._copy_write_hook = previous_hook
+
+	assert_true(main.game_active,
+		"New Game bootstraps once the un-backable save is deleted")
+	assert_true(FileAccess.file_exists(SAVE_PATH),
+		"the escape leaves a fresh colony on disk")
+	assert_eq(int(autoload_state.load_game().get("tick", -1)), 0,
+		"the fresh colony, not the old one, is persisted")
+	assert_false(_events_mention("could not be backed up"),
+		"the unblocked New Game raises no backup failure again")
+
+
+## Flow 6: a confirmation belongs to the menu that opened it; leaving the
+## startup menu dismisses it without touching the save.
+func _startup_menu_dismisses_delete_confirm() -> void:
+	print("")
+	print("--- startup menu transition dismisses the delete confirm (issue #601) ---")
+	_reset_session("bottom")
+	game_state.save_game(_previous_colony_save())
+	var save_before := _read_text(SAVE_PATH)
+
+	main._on_delete_save_pressed()
+	assert_true(main.delete_confirm_panel.visible,
+		"pressing Delete Save opens the confirmation overlay")
+	main.hide_startup_menu()
+
+	assert_false(main.delete_confirm_panel.visible,
+		"leaving the startup menu dismisses the pending confirmation")
+	assert_eq(_read_text(SAVE_PATH), save_before,
+		"dismissal leaves the live save byte-identical")
+
+
+## Put the session in a known startup state: bottom anchor, no colony in
+## memory, no save or backups on disk.
+func _reset_session(anchor: String) -> void:
+	main.settings["dock_anchor"] = anchor
+	main.sync_dock_option(anchor)
+	main.apply_dock_position()
+	main.state = {}
+	main.game_active = false
+	game_state.clear_game()
+	_clear_backups()
+	main.refresh_save_action_buttons()
+
+
+## main.gd calls the GameState autoload, not this suite's own game_state
+## node; the two share user:// files but not hook overrides (issue #594).
+func _autoload_game_state() -> Node:
+	return root.get_node("GameState")
+
+
+func _clear_backups() -> void:
+	for backup_path in game_state.list_backups():
+		DirAccess.remove_absolute(ProjectSettings.globalize_path(String(backup_path)))
+
+
+func _previous_colony_save() -> Dictionary:
+	return {
+		"tick": PREVIOUS_TICK,
+		"resources": {"wood": 42, "stone": 7, "food": 3},
+		"harvested": {"wood": 0, "stone": 0, "food": 0},
+		"priority_order": ["build", "haul", "gather"],
+		"colony_stance": "balanced",
+		"workers": [],
+		"tiles": [],
+		"builds": [],
+		"next_build_id": 1,
+		"events": [{"tick": 0, "text": "Colony worth deleting."}],
+		"dock_anchor": "bottom",
+		"save_version": 2,
+	}
+
+
+func _events_mention(needle: String) -> bool:
+	var events: Array = main.state.get("events", [])
+	for entry in events:
+		if entry is Dictionary and String(entry.get("text", "")).find(needle) != -1:
+			return true
+	return false
+
+
+func _read_text(path: String) -> String:
+	if not FileAccess.file_exists(path):
+		return ""
+	var file := FileAccess.open(path, FileAccess.READ)
+	if file == null:
+		return ""
+	var text := file.get_as_text()
+	file.close()
+	return text

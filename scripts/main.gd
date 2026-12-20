@@ -146,8 +146,10 @@ var worker_overlay_nodes: Dictionary = {}
 var startup_panel: PanelContainer
 var startup_anchor_buttons: Dictionary = {}
 var startup_restore_button: Button
+var startup_delete_button: Button
 var restore_backup_button: Button
 var restore_confirm_panel: PanelContainer
+var delete_confirm_panel: PanelContainer
 var startup_selected_anchor := "bottom"
 var side_header_row: HBoxContainer
 var side_button_row: HBoxContainer
@@ -176,6 +178,10 @@ func _ready() -> void:
 	dock_theme.apply_theme(self)
 	create_startup_menu()
 	create_restore_confirm_panel()
+	create_delete_confirm_panel()
+	# Overlays are positioned on press; keep them centered when the dock's
+	# geometry changes underneath them while one is open (issue #521 review).
+	backdrop.resized.connect(_on_backdrop_resized)
 
 	# Focus Mode and Zoom Controls (Issue #19) — widgets live in main.tscn.
 	wire_settings_controls()
@@ -249,7 +255,7 @@ func create_startup_menu() -> void:
 	startup_panel = PanelContainer.new()
 	var box := _build_overlay_panel(
 		startup_panel,
-		Vector2(380, 300),
+		Vector2(380, 336),
 		"Windowstead",
 		"Choose how this colony lives on your desktop. The dock style is locked for the save.",
 		22
@@ -282,6 +288,9 @@ func create_startup_menu() -> void:
 
 	# Restore Backup entry point on the startup menu (issue #521).
 	startup_restore_button = _add_startup_button(box, "Restore Backup", _on_restore_backup_pressed)
+	# Deliberately last of the save actions and confirmation-gated: it only
+	# exists to unblock the #594 reset gate, never to sit in a normal flow.
+	startup_delete_button = _add_startup_button(box, "Delete Save", _on_delete_save_pressed)
 	_add_startup_button(box, "Settings", _open_settings_from_startup)
 	_add_startup_button(box, "Exit", exit_game)
 
@@ -289,20 +298,21 @@ func show_startup_menu() -> void:
 	if startup_panel:
 		position_startup_panel()
 		startup_panel.visible = true
-		# Nothing to restore until a backup exists (issue #521).
-		refresh_restore_buttons()
+		# Nothing to restore until a backup exists; nothing to delete until
+		# a save does (issue #521, issue #601).
+		refresh_save_action_buttons()
 
 func hide_startup_menu() -> void:
-	# A pending restore confirmation belongs to the menu that opened it;
-	# any startup-menu transition dismisses it (issue #521).
-	_close_restore_confirm()
+	# A pending confirmation belongs to the menu that opened it; any
+	# startup-menu transition dismisses it (issue #521, issue #601).
+	_close_confirm_overlays()
 	if startup_panel:
 		startup_panel.visible = false
 		apply_dock_position()
 
 func position_startup_panel() -> void:
 	if startup_panel:
-		_center_overlay(startup_panel, 280.0)
+		_center_overlay(startup_panel, 316.0)
 
 func _on_startup_new_game() -> void:
 	# Check has_live_save() before the copy: an empty backup_save() also means
@@ -347,54 +357,73 @@ func _open_settings_from_startup() -> void:
 	open_settings()
 
 ## Build the "Restore Backup?" confirmation overlay once at startup (issue #521).
-## A top_level PanelContainer on backdrop, like startup_panel: native dialogs
-## are not embedded (embed_subwindows=false).
 func create_restore_confirm_panel() -> void:
-	restore_confirm_panel = PanelContainer.new()
-	var box := _build_overlay_panel(
-		restore_confirm_panel,
-		Vector2(360, 140),
+	restore_confirm_panel = _create_confirm_overlay(
+		"RestoreConfirmCancel",
+		"RestoreConfirmRestore",
 		"Restore Backup?",
 		"Restore the latest backup? Your current save will be overwritten.",
-		18
+		"Restore",
+		_confirm_restore_backup
 	)
+
+## Build the "Delete Save?" confirmation overlay once at startup (issue #601).
+func create_delete_confirm_panel() -> void:
+	delete_confirm_panel = _create_confirm_overlay(
+		"DeleteConfirmCancel",
+		"DeleteConfirmDelete",
+		"Delete Save?",
+		"Delete the current save? Your backups stay on disk. This cannot be undone.",
+		"Delete",
+		_confirm_delete_save
+	)
+
+## Shared scaffold for the confirmation overlays: a top_level PanelContainer
+## on backdrop, like startup_panel — native dialogs are not embedded
+## (embed_subwindows=false) — with Cancel and a named confirm action.
+func _create_confirm_overlay(
+	cancel_name: String,
+	confirm_name: String,
+	title_text: String,
+	hint_text: String,
+	confirm_label: String,
+	on_confirm: Callable
+) -> PanelContainer:
+	var panel := PanelContainer.new()
+	var box := _build_overlay_panel(panel, Vector2(360, 140), title_text, hint_text, 18)
 
 	var actions := HBoxContainer.new()
 	actions.add_theme_constant_override("separation", 8)
 	box.add_child(actions)
 
 	var cancel_button := Button.new()
-	cancel_button.name = "RestoreConfirmCancel"
+	cancel_button.name = cancel_name
 	cancel_button.text = "Cancel"
-	cancel_button.pressed.connect(_close_restore_confirm)
+	cancel_button.pressed.connect(_close_confirm_overlays)
 	actions.add_child(cancel_button)
 
-	var restore_button := Button.new()
-	restore_button.name = "RestoreConfirmRestore"
-	restore_button.text = "Restore"
-	restore_button.pressed.connect(_confirm_restore_backup)
-	actions.add_child(restore_button)
+	var confirm_button := Button.new()
+	confirm_button.name = confirm_name
+	confirm_button.text = confirm_label
+	confirm_button.pressed.connect(on_confirm)
+	actions.add_child(confirm_button)
 
-	restore_confirm_panel.visible = false
-	# The overlay is positioned on press; keep it centered when the dock's
-	# geometry changes underneath it while it is open (issue #521 review).
-	backdrop.resized.connect(_on_backdrop_resized)
-
-## Center the confirmation overlay on the backdrop (issue #521).
-func position_restore_confirm_panel() -> void:
-	if restore_confirm_panel:
-		_center_overlay(restore_confirm_panel, restore_confirm_panel.custom_minimum_size.y)
+	panel.visible = false
+	return panel
 
 ## Issue #521: both Restore Backup entry points follow the same rule — no
 ## backup means nothing to restore, so the buttons are disabled until one
-## exists. Called on every menu-mode transition and startup-menu refresh so
-## the startup and in-game states can never drift apart.
-func refresh_restore_buttons() -> void:
+## exists. Issue #601 adds the mirror rule for Delete Save: no live save,
+## nothing to delete. Called on every menu-mode transition and startup-menu
+## refresh so the startup and in-game states can never drift apart.
+func refresh_save_action_buttons() -> void:
 	var has_backups: bool = not GameState.list_backups().is_empty()
 	if startup_restore_button:
 		startup_restore_button.disabled = not has_backups
 	if restore_backup_button:
 		restore_backup_button.disabled = not has_backups
+	if startup_delete_button:
+		startup_delete_button.disabled = not GameState.has_live_save()
 
 ## Ask before overwriting the active save; a missing backup is reported
 ## instead of opening the dialog (issue #521).
@@ -402,17 +431,33 @@ func _on_restore_backup_pressed() -> void:
 	if GameState.list_backups().is_empty():
 		push_event("No save backup found to restore.")
 		return
-	position_restore_confirm_panel()
-	restore_confirm_panel.visible = true
+	_show_confirm_overlay(restore_confirm_panel)
 
 func _close_restore_confirm() -> void:
 	if restore_confirm_panel:
 		restore_confirm_panel.visible = false
 
+func _close_delete_confirm() -> void:
+	if delete_confirm_panel:
+		delete_confirm_panel.visible = false
+
+func _close_confirm_overlays() -> void:
+	_close_restore_confirm()
+	_close_delete_confirm()
+
+## Open one confirmation overlay centered on the backdrop; only ever one is
+## up at a time, so the other is dismissed first (issue #521, issue #601).
+func _show_confirm_overlay(panel: PanelContainer) -> void:
+	_close_confirm_overlays()
+	if panel:
+		_center_overlay(panel, panel.custom_minimum_size.y)
+		panel.visible = true
+
 ## Re-center an open confirmation overlay after a dock/backdrop resize.
 func _on_backdrop_resized() -> void:
-	if restore_confirm_panel and restore_confirm_panel.visible:
-		position_restore_confirm_panel()
+	for panel: PanelContainer in [restore_confirm_panel, delete_confirm_panel]:
+		if panel and panel.visible:
+			_center_overlay(panel, panel.custom_minimum_size.y)
 
 ## Overwrite the active save with the latest backup, reload it through the
 ## normal load path, and leave the startup menu if the load worked (issue #521).
@@ -441,6 +486,24 @@ func _confirm_restore_backup() -> void:
 		hide_startup_menu()
 	else:
 		push_event("Restore not loaded: the backup save was rejected. The backup is still available.")
+
+## Issue #601 escape hatch: when #594's backup gate blocks New Game because
+## the live save cannot be snapshotted, confirming here deletes that save so
+## the reset can proceed. Backups and settings stay on disk. The button is
+## disabled without a live save; the check stays as the overlay's own guard.
+func _on_delete_save_pressed() -> void:
+	if not GameState.has_live_save():
+		_push_startup_notice("No save to delete.")
+		return
+	_show_confirm_overlay(delete_confirm_panel)
+
+func _confirm_delete_save() -> void:
+	_close_delete_confirm()
+	if not GameState.delete_live_save():
+		_push_startup_notice("Delete failed: the save could not be removed. Nothing was changed.")
+		return
+	refresh_save_action_buttons()
+	_push_startup_notice("Save deleted. Backups stay on disk if you want Restore Backup.")
 
 func open_startup_menu() -> void:
 	close_menu()
@@ -932,12 +995,12 @@ var menu_mode: MenuMode = MenuMode.CLOSED
 
 func set_menu_mode(mode: MenuMode) -> void:
 	menu_mode = mode
-	# The restore confirmation is a transient popup overlay like the menu
-	# itself, so a menu-mode change dismisses it (issue #521).
-	_close_restore_confirm()
+	# Confirmation overlays are transient popups like the menu itself, so a
+	# menu-mode change dismisses them (issue #521, issue #601).
+	_close_confirm_overlays()
 	# Same transition covers the in-game menu opening, so the disabled-when-
 	# empty rule is re-checked with it (issue #521 review).
-	refresh_restore_buttons()
+	refresh_save_action_buttons()
 	sidebar_scroll.visible = mode != MenuMode.CLOSED
 	menu_actions.visible = mode == MenuMode.MENU
 	management_panels.visible = mode == MenuMode.MANAGEMENT or mode == MenuMode.SETTINGS
