@@ -176,8 +176,36 @@ func restore_user_data(captured: Dictionary) -> void:
 		_remove_pending_snapshot()
 
 
+## Restore the four tri-state player files and leave backups exactly as they
+## are on disk — no rewrite of captured ones, no deletion of root ones. Suites
+## that stash backups for the run own their byte-exact return and must not let
+## a lossy decoded-text rewrite meet it at the root (issue #606, PR #607
+## review). The owner restore still clears the crash-recovery journal.
+func restore_non_backup_user_data(captured: Dictionary) -> void:
+	if captured.is_empty():
+		return
+	_apply_non_backup_user_data(captured)
+	if is_same(captured, _guard_owner_capture):
+		_remove_pending_snapshot()
+
+
 ## Re-apply one capture_user_data() snapshot (same tri-state contract).
 func _apply_user_data_snapshot(snapshot: Dictionary) -> void:
+	_apply_non_backup_user_data(snapshot)
+	var backups: Dictionary = snapshot["backups"]
+	for file_name in _user_backup_file_names():
+		var backup_path := "user://%s" % file_name
+		if not backups.has(backup_path):
+			DirAccess.remove_absolute(ProjectSettings.globalize_path(backup_path))
+	for backup_path in backups:
+		var content: Variant = backups[backup_path]
+		if typeof(content) == TYPE_STRING:
+			_write_user_text(String(backup_path), String(content))
+
+
+## Rewrite the save, settings, and undo slots from the snapshot's tri-state
+## values; backups are left to the caller that owns them.
+func _apply_non_backup_user_data(snapshot: Dictionary) -> void:
 	for key in ["save", "settings", "undo", "undo_stage"]:
 		# A journal written before the undo slot existed has no "undo" key;
 		# null means "leave the path alone" so recovery never deletes it.
@@ -193,15 +221,6 @@ func _apply_user_data_snapshot(snapshot: Dictionary) -> void:
 			_write_user_text(path, String(capture))
 		elif capture != null and FileAccess.file_exists(path):
 			DirAccess.remove_absolute(ProjectSettings.globalize_path(path))
-	var backups: Dictionary = snapshot["backups"]
-	for file_name in _user_backup_file_names():
-		var backup_path := "user://%s" % file_name
-		if not backups.has(backup_path):
-			DirAccess.remove_absolute(ProjectSettings.globalize_path(backup_path))
-	for backup_path in backups:
-		var content: Variant = backups[backup_path]
-		if typeof(content) == TYPE_STRING:
-			_write_user_text(String(backup_path), String(content))
 
 
 ## First capture of the process; an empty Dictionary until then. Identity,

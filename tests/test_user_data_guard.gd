@@ -32,6 +32,7 @@ func run_tests() -> void:
 	_trampled_data_restores_byte_for_byte()
 	_ci_shape_absent_capture_removes_run_files()
 	_zero_byte_captures_restore_verbatim()
+	_non_backup_restore_leaves_backups_alone()
 	_interrupted_run_recovers_from_journal()
 	_malformed_journal_is_discarded_unapplied()
 	restore_user_data(previous_user_data)
@@ -135,6 +136,36 @@ func _zero_byte_captures_restore_verbatim() -> void:
 			"restored backup holds its zero bytes")
 	assert_false(FileAccess.file_exists(FIXTURE_BACKUP_NEW),
 			"backup created after capture cleaned up")
+
+
+## A suite that stashes its backups for the run owns their byte-exact return:
+## a non-backup restore must leave backups exactly as they are on disk — no
+## rewrite of captured ones, no deletion of root ones — while still restoring
+## the player files (issue #606, PR #607 review). The full restore still owns
+## the backup lifecycle.
+func _non_backup_restore_leaves_backups_alone() -> void:
+	print("")
+	print("--- non-backup restore leaves backups to their owner (issue #606) ---")
+	_write_user_text(USER_SAVE_PATH, FIXTURE_SAVE)
+	_write_user_text(FIXTURE_BACKUP_A, "BACKUP-A")
+	var captured := capture_user_data()
+	_write_user_text(USER_SAVE_PATH, "SAVE-TRAMPLED")
+	_remove_user_path(FIXTURE_BACKUP_A)
+	_write_user_text(FIXTURE_BACKUP_NEW, "BACKUP-NEW")
+	if not assert_true(FileAccess.file_exists(USER_SAVE_PATH)
+			and not FileAccess.file_exists(FIXTURE_BACKUP_A),
+			"fixture: save overwritten and captured backup deleted"):
+		return
+	restore_non_backup_user_data(captured)
+	assert_eq(_read_user_text(USER_SAVE_PATH), FIXTURE_SAVE,
+			"captured save restored byte-for-byte")
+	assert_false(FileAccess.file_exists(FIXTURE_BACKUP_A),
+			"captured backup is not recreated from decoded text")
+	assert_true(FileAccess.file_exists(FIXTURE_BACKUP_NEW),
+			"a root backup the capture never held is not deleted")
+	restore_user_data(captured)
+	assert_false(FileAccess.file_exists(FIXTURE_BACKUP_NEW),
+			"the full restore still cleans up the run-created backup")
 
 
 ## Crash shape: a suite died before its final restore, leaving its journal

@@ -18,7 +18,8 @@ extends "res://tests/test_case.gd"
 ## suite must never delete the developer's own user:// backups, the only
 ## recovery path for a real save. Setup MOVES every pre-existing backup
 ## into a subdirectory list_backups() cannot see and teardown moves them
-## back; the suite only ever deletes backup files it created itself.
+## back byte-exactly; the suite only ever deletes backup files it created
+## itself, and its teardown restore skips backups entirely (PR #607 review).
 
 const SAVE_PATH := "user://windowstead.save"
 const SETTINGS_PATH := "user://windowstead.settings"
@@ -51,7 +52,7 @@ var main: Node
 
 func run_tests() -> void:
 	# Return leftovers BEFORE capturing so the crash-recovery journal accounts
-	# for them: the harness restore deletes root backups it did not capture
+	# for them: a replayed journal deletes root backups it did not capture
 	# (PR #607 review).
 	_return_stashed_backups()
 
@@ -100,11 +101,16 @@ func run_tests() -> void:
 	_delete_suite_backups()
 	main.queue_free()
 	game_state.queue_free()
-	restore_user_data(previous_user_data)
-	# After the restore on purpose: a stash leftover from an interrupted run
-	# was not in this run's capture, and the restore deletes root backups it
-	# did not capture — returning first would let it delete the leftover.
+	# The stash owns the developer's backups: restore the player files without
+	# recreating backups from lossy capture text, so a partially written root
+	# copy can never strand the stashed original beside it (PR #607 review).
+	# The owner restore still clears the crash-recovery journal.
+	restore_non_backup_user_data(previous_user_data)
+	# The only backup writer at teardown: the restore above never touches
+	# backups, so the return puts the stash back byte-exactly.
 	_return_stashed_backups()
+	assert_false(FileAccess.file_exists(_pending_snapshot_path()),
+			"the teardown restore cleared the crash-recovery journal")
 
 
 ## Startup menu, an existing save on disk: switching bottom -> right must
@@ -330,17 +336,18 @@ func _zero_byte_user_files_restore_verbatim() -> void:
 		"backup created after the capture is cleaned up")
 
 
-## Teardown restores captured backups at the root right before returning the
-## stash, so the return can meet a copy of its own name there. An identical
-## root copy — the realistic case, since the capture read the same file the
-## stash holds — collapses to one root file and the stash duplicate is dropped;
-## a root copy that only differs because teardown rewrote it from lossy decoded
-## text (invalid UTF-8) is replaced by the stashed original, but only after the
-## new bytes read back identically — a blocked write leaves both copies alone; a
-## genuinely different file keeps both copies for a later run instead of being
-## overwritten (PR #607 review). The probe name carries no BACKUP_PREFIX, so no
-## capture/restore path can adopt a stranded probe as player data even if an
-## interrupted run leaves one behind.
+## The return can meet a root file of its own name: after an interrupted run,
+## the crash journal recreates captured backups from lossy decoded text while
+## the originals stay stashed. An identical root copy — the realistic case,
+## since the journal read the same file the stash holds — collapses to one root
+## file and the stash duplicate is dropped; a root copy that only differs
+## because the replay rewrote it from lossy decoded text (invalid UTF-8) is
+## replaced by the stashed original, but only after the new bytes read back
+## identically — a blocked write leaves both copies alone; a genuinely
+## different file keeps both copies for a later run instead of being
+## overwritten (PR #607 review). The probe name carries no BACKUP_PREFIX, so
+## no capture/restore path can adopt a stranded probe as player data even if
+## an interrupted run leaves one behind.
 func _stash_return_resolves_root_collision() -> void:
 	print("")
 	print("--- stash return resolves a root-name collision (PR #607 review) ---")
@@ -604,11 +611,12 @@ func _return_stashed_backups(stash_dir_name := STASH_DIR_NAME) -> void:
 					print("STASH NOTE: could not drop duplicate %s; keeping it in the stash" % name)
 				continue
 			# Different bytes, but equal decoded text means root is a lossy rewrite
-			# of the stashed original: teardown restore wrote root from decoded
-			# capture text before the return, so an invalid-UTF-8 backup decodes
-			# identically yet differs in bytes. Put the original back at root, then
-			# drop the duplicate. Only a genuinely different file is kept side by
-			# side, so a decode collision cannot strand the original or re-collide.
+			# of the stashed original: a crash-journal replay wrote root from
+			# decoded capture text before this return, so an invalid-UTF-8 backup
+			# decodes identically yet differs in bytes. Put the original back at
+			# root, then drop the duplicate. Only a genuinely different file is
+			# kept side by side, so a decode collision cannot strand the original
+			# or re-collide.
 			if _capture_user_file_text(stash_path) == _capture_user_file_text(root_path):
 				if _write_bytes(root_path, stash_bytes):
 					if stash.remove(name) != OK:
