@@ -337,7 +337,13 @@ func _on_startup_new_game() -> void:
 		# Latch persist() off: the colony may hold unsaved progress, and the
 		# quit flush must not write it over this un-backable save.
 		_reset_gate_blocked = true
-		_reveal_delete_save()
+		if GameState.live_save_fingerprint() != fingerprint_before:
+			# The slot changed while the snapshot was failing: the save the
+			# Delete Save escape would bind to is not the one that was just
+			# warned about, so cancel without revealing it (PR #599 review).
+			_push_startup_notice("New Game cancelled: the save changed while it was being backed up, so nothing was changed. Try New Game again to back up the newer save.")
+			return
+		_reveal_delete_save(fingerprint_before)
 		_push_startup_notice("New Game cancelled: the existing save could not be backed up, so nothing was changed. Free up space or check the save file, then try again — or use Delete Save to clear the un-backable save.")
 		return
 	if GameState.live_save_fingerprint() != fingerprint_before:
@@ -356,7 +362,12 @@ func _on_startup_new_game() -> void:
 	save_settings()
 	apply_dock_position()
 	build_world()
-	bootstrap_state()
+	if not bootstrap_state(fingerprint_before):
+		# The slot changed between the last check and the force-persist:
+		# bootstrap_state discarded the fresh colony rather than overwrite
+		# the replacement save; recovery is Load Game or a retried reset.
+		_push_startup_notice("New Game cancelled: the save changed while the new colony was being built, so the save was not overwritten. Use Load Game to pick the newer colony up, then try again.")
+		return
 	# The notice must be pushed after bootstrap_state(): it replaces the
 	# event log, and sim.push_event() drops events while state has no
 	# "events" key, so pushing before it was silently discarded.
@@ -458,11 +469,13 @@ func refresh_save_action_buttons() -> void:
 		startup_delete_button.visible = _delete_save_revealed and GameState.has_live_save()
 
 ## Issue #601: the #594 gate's block verdict is the only thing that reveals
-## the Delete Save escape, so a normal flow never sees it. The fingerprint
-## binds the escape to the save the block warned about (PR #599 review).
-func _reveal_delete_save() -> void:
+## the Delete Save escape, so a normal flow never sees it. The caller passes
+## the fingerprint it verified during the failed backup, binding the escape
+## to the warned save even if the slot changes before the reveal lands
+## (PR #599 review).
+func _reveal_delete_save(fingerprint: String) -> void:
 	_delete_save_revealed = true
-	_delete_save_fingerprint = GameState.live_save_fingerprint()
+	_delete_save_fingerprint = fingerprint
 	refresh_save_action_buttons()
 
 ## Ask before overwriting the active save; a missing backup is reported
@@ -915,7 +928,9 @@ func apply_loaded_dock_anchor(loaded: Dictionary) -> void:
 	apply_dock_position()
 	build_world()
 
-func bootstrap_state() -> void:
+const RESET_BIND_NONE := "\u0000reset-bind-none"
+
+func bootstrap_state(expected_fingerprint: String = RESET_BIND_NONE) -> bool:
 	# A reset that proceeds ends any #594 block: the fresh colony is the save.
 	_reset_gate_blocked = false
 	# A fresh colony must not inherit the previous colony's restore
@@ -959,8 +974,18 @@ func bootstrap_state() -> void:
 	sim.ensure_defaults()
 	apply_priority_order()
 	_mark_dirty()
+	# A gated reset passes the fingerprint of the save it backed up: if the
+	# slot was replaced while this colony was being built, discard the build
+	# and keep persist() latched instead of overwriting an un-backupped save.
+	if expected_fingerprint != RESET_BIND_NONE \
+			and GameState.live_save_fingerprint() != expected_fingerprint:
+		state = {}
+		_reset_gate_blocked = true
+		apply_orientation_lock_ui()
+		return false
 	persist(true)
 	apply_orientation_lock_ui()
+	return true
 
 func load_settings() -> void:
 	settings = validate_settings(GameState.load_settings())
@@ -1317,7 +1342,15 @@ func _on_dock_side_selected(index: int) -> void:
 		var fingerprint_before := GameState.live_save_fingerprint()
 		var backup_path: String = GameState.backup_save()
 		if had_live_save and backup_path.is_empty():
-			_reveal_delete_save()
+			if GameState.live_save_fingerprint() != fingerprint_before:
+				# The slot changed while the snapshot was failing: binding the
+				# escape to a re-read fingerprint could approve deleting a save
+				# the player was never warned about (PR #599 review).
+				sync_dock_option(String(settings.get("dock_anchor", "bottom")))
+				_push_startup_notice("Dock change cancelled: the save changed while it was being backed up, so nothing was changed. Try the change again to back up the newer save.")
+				set_menu_mode(previous_mode)
+				return
+			_reveal_delete_save(fingerprint_before)
 			sync_dock_option(String(settings.get("dock_anchor", "bottom")))
 			_push_startup_notice("Dock change cancelled: the existing save could not be backed up, so nothing was changed. Free up space or check the save file, then try again — or use Delete Save from the startup menu to clear the un-backable save.")
 			set_menu_mode(previous_mode)
@@ -1334,7 +1367,13 @@ func _on_dock_side_selected(index: int) -> void:
 		save_settings()
 		apply_dock_position()
 		build_world()
-		bootstrap_state()
+		if not bootstrap_state(fingerprint_before):
+			# The slot was replaced while the fresh colony was being built:
+			# bootstrap_state discarded it instead of overwriting the newer
+			# save, and latched persist() against the quit flush.
+			_push_startup_notice("Dock change cancelled: the save changed while the new colony was being built, so the save was not overwritten. Use Load Game to pick the newer colony up, then try again.")
+			set_menu_mode(previous_mode)
+			return
 		push_event("Dock orientation changed. The colony replanned itself for the new strip.")
 		# Pushed after bootstrap_state() for the same reason as the New Game
 		# path: the fresh event log only exists once state is reseeded.

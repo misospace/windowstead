@@ -74,6 +74,9 @@ func run_tests() -> void:
 	await _new_game_on_web_blocks_when_payload_is_corrupt()
 	await _new_game_cancels_when_the_save_changes_during_backup()
 	await _orientation_change_cancels_when_the_save_changes_during_backup()
+	await _bootstrap_refuses_a_save_replaced_during_the_build()
+	await _blocked_new_game_with_replace_mid_copy_cancels_without_reveal()
+	await _web_new_game_cancels_when_the_save_changes_during_the_build()
 	await _new_game_without_prior_save_bootstraps_anyway()
 	await _captured_user_data_restores_verbatim()
 	await _zero_byte_user_files_restore_verbatim()
@@ -472,6 +475,130 @@ func _orientation_change_cancels_when_the_save_changes_during_backup() -> void:
 		"a cancelled orientation change does not persist the new dock anchor")
 	assert_eq(main.dock_side_option.selected, DOCK_OPTION_BOTTOM,
 		"a cancelled orientation change reverts the dropdown")
+
+
+## The force-persist gate inside bootstrap_state (PR #599 review): the reset
+## carries its verified fingerprint through the colony build and re-checks it
+## at the write. A replacement that lands during the build cancels the write,
+## discards the fresh colony, and leaves persist() latched.
+func _bootstrap_refuses_a_save_replaced_during_the_build() -> void:
+	print("")
+	print("--- bootstrap persist refuses a save replaced during the build (PR #599 review) ---")
+	_reset_session("bottom")
+	game_state.save_game(_previous_colony_save())
+	var bound_fingerprint: String = _autoload_game_state().live_save_fingerprint()
+
+	# The replacement lands after the reset's post-backup check, before persist.
+	var replacement := _previous_colony_save()
+	replacement["tick"] = PREVIOUS_TICK + 11
+	game_state.save_game(replacement)
+	var replacement_text := _read_text(SAVE_PATH)
+
+	assert_false(main.bootstrap_state(bound_fingerprint),
+		"a save replaced during the build cancels the force-persist")
+	assert_eq(_read_text(SAVE_PATH), replacement_text,
+		"the replaced save stays byte-identical")
+	assert_false(main.has_persistable_colony(),
+		"the discarded fresh colony leaves nothing to flush")
+	assert_true(main._reset_gate_blocked,
+		"the cancelled persist keeps the quit-flush latch on")
+	main.persist(true)
+	assert_eq(_read_text(SAVE_PATH), replacement_text,
+		"the quit flush does not write the discarded colony over the replacement")
+
+	# Over a stable slot the same gate proceeds and writes the new colony.
+	assert_true(main.bootstrap_state(_autoload_game_state().live_save_fingerprint()),
+		"a stable slot passes the persist gate")
+	assert_true(FileAccess.file_exists(SAVE_PATH), "the reset persists the new colony")
+	assert_eq(int(game_state.load_game().get("tick", -1)), 0,
+		"the fresh colony, not the replacement, is on disk")
+
+
+## A failed backup raced by a replacement must not reveal the Delete Save
+## escape bound to the re-read fingerprint (PR #599 review): the warned save
+## is gone, so the reset cancels with the changed notice and the escape stays
+## hidden rather than binding to a save the player was never warned about.
+func _blocked_new_game_with_replace_mid_copy_cancels_without_reveal() -> void:
+	print("")
+	print("--- failed backup raced by a replacement cancels without revealing the escape (PR #599 review) ---")
+	_reset_session("bottom")
+	game_state.save_game(_previous_colony_save())
+	var autoload_state := _autoload_game_state()
+	var previous_hook: Callable = autoload_state._copy_write_hook
+	# The snapshot fails, and the slot is replaced inside the failed-copy window.
+	autoload_state._copy_write_hook = func(_tmp_path: String, _content: String) -> bool:
+		var replacement := _previous_colony_save()
+		replacement["tick"] = PREVIOUS_TICK + 5
+		game_state.save_game(replacement)
+		return false
+	main.show_startup_menu()
+	main.select_startup_anchor("bottom")
+	main._on_startup_new_game()
+	autoload_state._copy_write_hook = previous_hook
+
+	assert_false(main.game_active, "the raced, failed reset bootstraps no colony")
+	assert_false(main.startup_delete_button.visible,
+		"the escape is never revealed over a replacement of the warned save")
+	assert_true(_events_mention("changed while it was being backed up"),
+		"the cancel says the save changed during the backup")
+	assert_false(_events_mention("could not be backed up"),
+		"the stale backup-failure notice is not what the player is shown")
+
+
+## The same persist gate through the web entry point (PR #599 review): a
+## second tab's write landing between the reset's post-backup check and the
+## force-persist — modeled by the replacement during settings save, inside
+## the build window — cancels the write and latches persist().
+func _web_new_game_cancels_when_the_save_changes_during_the_build() -> void:
+	print("")
+	print("--- web new game cancels when the save changes during the build (PR #599 review) ---")
+	_reset_session("bottom")
+	var autoload_state := _autoload_game_state()
+	var ls := {}
+	var prior_use: bool = autoload_state.use_local_storage
+	var prior_reader: Callable = autoload_state._local_storage_reader
+	var prior_writer: Callable = autoload_state._local_storage_writer
+	var prior_remover: Callable = autoload_state._local_storage_remover
+	autoload_state.use_local_storage = true
+	autoload_state._local_storage_reader = func(key: String) -> Variant:
+		if not ls.has(key):
+			return {}
+		var raw := String(ls[key])
+		var parsed = JSON.parse_string(raw)
+		if typeof(parsed) == TYPE_STRING:
+			parsed = JSON.parse_string(parsed)
+		return parsed if parsed is Dictionary else raw
+	autoload_state._local_storage_remover = func(key: String) -> void:
+		ls.erase(key)
+	ls[autoload_state.SAVE_KEY] = JSON.stringify(_previous_colony_save())
+	var replacement := _previous_colony_save()
+	replacement["tick"] = PREVIOUS_TICK + 9
+	var replacement_payload := JSON.stringify(replacement)
+	# save_settings() runs after the post-backup check and before
+	# bootstrap_state's persist gate: that is the other tab's write moment.
+	autoload_state._local_storage_writer = func(key: String, payload: String) -> bool:
+		ls[key] = payload
+		if key == autoload_state.SETTINGS_KEY:
+			ls[autoload_state.SAVE_KEY] = replacement_payload
+		return true
+
+	main.show_startup_menu()
+	main.select_startup_anchor("bottom")
+	main._on_startup_new_game()
+	await process_frame
+
+	assert_false(main.game_active, "the raced web reset bootstraps no colony")
+	assert_eq(String(ls.get(autoload_state.SAVE_KEY, "")), replacement_payload,
+		"the tab-written replacement stays byte-identical")
+	assert_true(_events_mention("while the new colony was being built"),
+		"the build-window cancel notice is surfaced")
+	assert_true(main._reset_gate_blocked,
+		"the cancelled persist latches the quit flush off")
+	main.persist(true)
+	assert_eq(String(ls.get(autoload_state.SAVE_KEY, "")), replacement_payload,
+		"the quit flush does not overwrite the replacement")
+
+	_restore_web_hooks(autoload_state, prior_use, prior_reader, prior_writer, prior_remover)
 
 
 ## First run through the New Game entry point (no save on disk): a failed copy
