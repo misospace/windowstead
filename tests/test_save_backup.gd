@@ -13,7 +13,12 @@ extends "res://tests/test_case.gd"
 #   7. Grid sizing: tile count must match grid_w*grid_h (issue #236)
 #   8. active_goal/completed_goal_ids/colony_stance/active_rewards validation
 #   9. restore snapshots the live save (undoable restores, named restores,
-#      pending-revert flag) — issue #525
+#      pending-revert flag) — issue #525; a failed restore keeps the
+#      previous snapshot and never drops a staging slot it did not write, a
+#      failed promotion keeps the capture recoverable through undo with the
+#      revert flag armed, a failed restore keeps its own capture in staging
+#      while a kept capture its staging write overwrote moves into an empty
+#      undo slot, and an occupied undo snapshot is never displaced — issue #595
 #
 # Assertion helpers and the summary come from tests/test_case.gd.
 # =============================================================================
@@ -37,6 +42,12 @@ func run_tests() -> void:
 	flow_restore_snapshot_is_undoable(gs)
 	flow_restore_named_backup(gs)
 	flow_restore_pending_flag(gs)
+	flow_failed_restore_preserves_undo_slot(gs)
+	flow_restore_landed_but_promotion_fails(gs)
+	flow_failed_restore_keeps_foreign_staging_capture(gs)
+	flow_failed_restore_moves_kept_capture_to_undo_slot(gs)
+	flow_double_failure_keeps_staging_capture(gs)
+	flow_failed_restore_keeps_occupied_undo_slot(gs)
 
 	flow_copy_failure_preserves_destination(gs)
 	flow_rename_failure_preserves_destination(gs)
@@ -302,10 +313,12 @@ func flow_backup_same_second_counter_ordering(gs: Node) -> void:
 # Flow 3e: restore snapshots the live save so restoring is undoable (#525)
 # ---------------------------------------------------------------------------
 
-## Remove the undo snapshot left over from earlier flows/runs.
+## Remove the undo snapshot and its staging slot left over from earlier
+## flows/runs.
 func _clear_undo(gs: Node) -> void:
-	if FileAccess.file_exists(String(gs.UNDO_SAVE_PATH)):
-		DirAccess.remove_absolute(ProjectSettings.globalize_path(String(gs.UNDO_SAVE_PATH)))
+	for slot in [String(gs.UNDO_SAVE_PATH), String(gs.UNDO_STAGE_PATH)]:
+		if FileAccess.file_exists(slot):
+			DirAccess.remove_absolute(ProjectSettings.globalize_path(slot))
 
 func flow_restore_snapshot_is_undoable(gs: Node) -> void:
 	print("\n=== Flow 3e: restore snapshots the live save so restoring is undoable ===")
@@ -441,6 +454,399 @@ func flow_restore_pending_flag(gs: Node) -> void:
 	assert_true(gs.has_restore_undo(), "a rejected restore leaves the existing slot in place")
 	_clear_backups(gs)
 	_clear_undo(gs)
+
+# ---------------------------------------------------------------------------
+# Flow 3g2: a failed live-save replacement keeps the PREVIOUS undo slot
+# (issue #595)
+# ---------------------------------------------------------------------------
+# Regression: restore_backup() used to snapshot the live save straight
+# into the undo slot before attempting the restore write. When that write
+# failed, the previous snapshot had already been replaced by the new
+# capture (or half-written over), so undo could no longer reach the last
+# known-good save. The capture now stages into UNDO_STAGE_PATH and is
+# promoted only after the restore lands.
+
+func flow_failed_restore_preserves_undo_slot(gs: Node) -> void:
+	print("\n=== Flow 3g2: a failed restore keeps the previous undo slot (issue #595) ===")
+	gs.clear_game()
+	_clear_backups(gs)
+	_clear_undo(gs)
+	gs._backup_counter = 0
+
+	gs.save_game({"tick": 5, "resources": {"wood": 1}, "harvested": {}, "workers": [], "tiles": [], "builds": [], "events": [], "save_version": 2})
+	var backup: String = gs.backup_save()
+	if not assert_true(not backup.is_empty(), "backup exists for the failed-restore flow"):
+		return
+
+	# Fail only the rename of the copy's temp file into the live save.
+	# Blocking every move INTO the save would also block the staged
+	# replace's rollback on a real Windows runner, turning this arm into
+	# flow 3i's double failure instead of the preserved destination this
+	# flow pins (same scoping as flow 3i case 3).
+	var save_tmp := String(gs._copy_tmp_path(String(gs.SAVE_PATH)))
+	var previous_hook: Callable = gs._rename_hook
+	var previous_os_hook: Callable = gs._os_has_feature_hook
+
+	# Run the failure against both replace shapes: the platform's own,
+	# and the Windows staged replace stubbed so the Windows arm is pinned
+	# on every runner, not only on Windows CI.
+	for windows_arm in [false, true]:
+		var label := "windows-staged replace" if windows_arm else "native replace"
+		if windows_arm:
+			gs._os_has_feature_hook = func(feature: String) -> bool: return feature == "windows"
+		gs.save_game({"tick": 100, "resources": {"wood": 1}, "harvested": {}, "workers": [], "tiles": [], "builds": [], "events": [], "save_version": 2})
+		if not assert_true(not gs.snapshot_for_restore().is_empty(),
+				"undo slot seeded with the older save (%s)" % label):
+			break
+		gs.save_game({"tick": 200, "resources": {"wood": 1}, "harvested": {}, "workers": [], "tiles": [], "builds": [], "events": [], "save_version": 2})
+		gs._rename_hook = func(from_path: String, to_path: String) -> int:
+			if from_path == save_tmp and to_path == String(gs.SAVE_PATH):
+				return ERR_FILE_CANT_WRITE
+			return gs._rename_file(from_path, to_path)
+		assert_eq(gs.restore_backup(backup), "",
+			"restore reports failure when the live replace fails (%s)" % label)
+		gs._rename_hook = previous_hook
+		assert_eq(int(gs.load_game().get("tick", -1)), 200,
+			"failed restore leaves the live save untouched (%s)" % label)
+		assert_true(gs.has_restore_undo(),
+			"failed restore keeps the previous undo snapshot (%s)" % label)
+		assert_eq(int(gs.load_game(String(gs.UNDO_SAVE_PATH)).get("tick", -1)), 100,
+			"the surviving undo snapshot still holds the pre-attempt save, not the failed attempt's capture (%s)" % label)
+		assert_false(gs.restore_is_pending(), "a failed restore arms nothing (%s)" % label)
+
+		var undone: String = gs.undo_restore_backup()
+		if not assert_eq(undone, String(gs.UNDO_SAVE_PATH),
+				"undo is still available after the failed restore (%s)" % label):
+			continue
+		assert_eq(int(gs.load_game().get("tick", -1)), 100,
+			"undo recovers the previous snapshot past the failed restore (%s)" % label)
+		assert_true(FileAccess.file_exists(String(gs.UNDO_STAGE_PATH)),
+			"the failed restore keeps its staging capture (%s)" % label)
+		assert_false(FileAccess.file_exists(String(gs._copy_stale_path(String(gs.SAVE_PATH)))),
+			"the staged replace's rollback left no .old sibling behind (%s)" % label)
+
+	gs._os_has_feature_hook = previous_os_hook
+
+	# A second, successful restore rotates the undo to the live save it
+	# just replaced.
+	assert_eq(gs.restore_backup(backup), backup, "the same backup restores after the failed attempt")
+	assert_eq(int(gs.load_game().get("tick", -1)), 5, "the second restore applied the backup")
+	assert_eq(int(gs.load_game(String(gs.UNDO_SAVE_PATH)).get("tick", -1)), 100,
+		"a successful restore rotates the undo to the live save it replaced")
+	assert_false(FileAccess.file_exists(String(gs.UNDO_STAGE_PATH)),
+		"successful restore discards its staging file")
+	_clear_backups(gs)
+	_clear_undo(gs)
+
+# ---------------------------------------------------------------------------
+# Flow 3g7: a failed restore never displaces an occupied undo slot; the
+# newest colony's capture stays in staging (issue #595 review)
+# ---------------------------------------------------------------------------
+# The deepest compound shape: an occupied undo slot (an earlier restore's
+# snapshot), a kept capture in the staging slot from an earlier failed
+# restore, and a new failed restore whose staging write overwrites the kept
+# capture. The undo slot holds the previous undo snapshot a failed restore
+# must never replace or remove, so the kept capture is dropped instead of
+# moved, and the failed restore's own capture — the newest colony — stays in
+# the staging slot as the in-app recovery copy.
+
+func flow_failed_restore_keeps_occupied_undo_slot(gs: Node) -> void:
+	print("\n=== Flow 3g7: a failed restore keeps an occupied undo slot and its own capture (issue #595 review) ===")
+	gs.clear_game()
+	_clear_backups(gs)
+	_clear_undo(gs)
+	gs._backup_counter = 0
+
+	# An earlier successful restore fills the undo slot with the save it
+	# replaced (tick 100), leaving the live save at tick 5.
+	gs.save_game({"tick": 5, "resources": {"wood": 1}, "harvested": {}, "workers": [], "tiles": [], "builds": [], "events": [], "save_version": 2})
+	var backup: String = gs.backup_save()
+	if not assert_true(not backup.is_empty(), "backup exists for the occupied-undo flow"):
+		return
+	gs.save_game({"tick": 100, "resources": {"wood": 1}, "harvested": {}, "workers": [], "tiles": [], "builds": [], "events": [], "save_version": 2})
+	if not assert_true(not gs.restore_backup().is_empty(), "the first restore lands"):
+		return
+	assert_eq(int(gs.load_game(String(gs.UNDO_SAVE_PATH)).get("tick", -1)), 100,
+		"the undo slot holds the first restore's pre-restore save")
+	gs.clear_restore_pending()
+
+	# Progress the colony, then a first failed restore keeps tick 200 in the
+	# staging slot as a kept capture.
+	gs.save_game({"tick": 200, "resources": {"wood": 1}, "harvested": {}, "workers": [], "tiles": [], "builds": [], "events": [], "save_version": 2})
+	var live_tmp := String(gs._copy_tmp_path(String(gs.SAVE_PATH)))
+	var previous_rename: Callable = gs._rename_hook
+	gs._rename_hook = func(from_path: String, to_path: String) -> int:
+		if from_path == live_tmp and to_path == String(gs.SAVE_PATH):
+			return ERR_FILE_CANT_WRITE
+		return gs._rename_file(from_path, to_path)
+	assert_eq(gs.restore_backup(backup), "", "the first failed restore fails")
+	assert_eq(int(gs.load_game(String(gs.UNDO_STAGE_PATH)).get("tick", -1)), 200,
+		"the first failed restore keeps its capture in the staging slot")
+
+	# Progress again: the second failed restore's staging write overwrites
+	# the kept capture, and its live write fails against the occupied undo
+	# slot — the undo snapshot must survive, and the newest capture (tick
+	# 300) must stay in the staging slot.
+	gs.save_game({"tick": 300, "resources": {"wood": 1}, "harvested": {}, "workers": [], "tiles": [], "builds": [], "events": [], "save_version": 2})
+	assert_eq(gs.restore_backup(backup), "", "the second failed restore fails")
+	gs._rename_hook = previous_rename
+
+	assert_eq(int(gs.load_game().get("tick", -1)), 300, "the failed restores leave the live save untouched")
+	assert_eq(int(gs.load_game(String(gs.UNDO_STAGE_PATH)).get("tick", -1)), 300,
+		"the staging slot holds the newest capture, not the dropped kept capture")
+	assert_eq(int(gs.load_game(String(gs.UNDO_SAVE_PATH)).get("tick", -1)), 100,
+		"a failed restore never displaces the occupied undo snapshot")
+	assert_true(gs.has_restore_undo(), "the captures are still surfaced as an undo")
+	assert_false(gs.restore_is_pending(), "a failed restore arms nothing")
+	_clear_backups(gs)
+	_clear_undo(gs)
+
+# ---------------------------------------------------------------------------
+# Flow 3g3: a restore that lands but cannot promote its capture keeps the
+# staged copy recoverable through Undo Restore (issue #595)
+# ---------------------------------------------------------------------------
+# The narrow arm issue #595 review flagged: the restore overwrote the live
+# save, then the promotion into the undo slot failed. The kept staging
+# capture is the only copy of the replaced save, so has_restore_undo() and
+# undo_restore_backup() fall back to it instead of leaving it recoverable
+# only by hand — and the revert flag stays armed, so a restored save the
+# load gates reject still reverts through it (issue #525).
+
+func flow_restore_landed_but_promotion_fails(gs: Node) -> void:
+	print("\n=== Flow 3g3: a landed restore with a failed promotion recovers through staging (issue #595) ===")
+	gs.clear_game()
+	_clear_backups(gs)
+	_clear_undo(gs)
+	gs._backup_counter = 0
+
+	gs.save_game({"tick": 5, "resources": {"wood": 1}, "harvested": {}, "workers": [], "tiles": [], "builds": [], "events": [], "save_version": 2})
+	var backup: String = gs.backup_save()
+	if not assert_true(not backup.is_empty(), "backup exists for the promotion-failure flow"):
+		return
+	gs.save_game({"tick": 100, "resources": {"wood": 1}, "harvested": {}, "workers": [], "tiles": [], "builds": [], "events": [], "save_version": 2})
+	assert_true(not gs.snapshot_for_restore().is_empty(), "undo slot seeded for the promotion-failure flow")
+	gs.save_game({"tick": 200, "resources": {"wood": 1}, "harvested": {}, "workers": [], "tiles": [], "builds": [], "events": [], "save_version": 2})
+
+	# Fail only the promotion: the temp write of the copy whose
+	# destination is the undo slot. Staging and the live replacement
+	# still run.
+	var promotion_tmp := String(gs._copy_tmp_path(String(gs.UNDO_SAVE_PATH)))
+	var previous_hook: Callable = gs._copy_write_hook
+	gs._copy_write_hook = func(tmp_path: String, content: String) -> bool:
+		if tmp_path == promotion_tmp:
+			return false
+		return gs._copy_write_impl(tmp_path, content)
+	assert_eq(gs.restore_backup(backup), backup,
+		"the restore lands even when the promotion write fails")
+	gs._copy_write_hook = previous_hook
+	assert_eq(int(gs.load_game().get("tick", -1)), 5, "the landed restore applied the backup")
+	assert_true(gs.restore_is_pending(),
+		"a landed restore arms the revert flag even when its promotion failed")
+	assert_true(gs.has_restore_undo(), "the kept staging capture is surfaced as an undo")
+
+	var undone: String = gs.undo_restore_backup()
+	if not assert_eq(undone, String(gs.UNDO_STAGE_PATH),
+			"undo falls back to the kept staging capture"):
+		_clear_backups(gs)
+		_clear_undo(gs)
+		return
+	assert_eq(int(gs.load_game().get("tick", -1)), 200,
+			"undo recovers the pre-restore live save from the staging slot")
+	assert_false(FileAccess.file_exists(String(gs.UNDO_STAGE_PATH)),
+		"undo consumes the staging capture")
+	assert_false(gs.has_restore_undo(), "no undo remains once the staging capture is consumed")
+	assert_false(gs.restore_is_pending(), "undoing the kept capture clears the revert flag")
+	_clear_backups(gs)
+	_clear_undo(gs)
+
+# ---------------------------------------------------------------------------
+# Flow 3g4: a failed restore that captured nothing never drops a staging
+# slot it did not write (issue #595 review)
+# ---------------------------------------------------------------------------
+# The failed-restore arm used to discard the staging slot unconditionally,
+# so a restore that never wrote it — because there was no live save to
+# stage — destroyed a kept promotion-failure capture sitting there.
+
+func flow_failed_restore_keeps_foreign_staging_capture(gs: Node) -> void:
+	print("\n=== Flow 3g4: a failed restore never drops a staging capture it did not write (issue #595) ===")
+	gs.clear_game()
+	_clear_backups(gs)
+	_clear_undo(gs)
+
+	gs.save_game({"tick": 5, "resources": {"wood": 1}, "harvested": {}, "workers": [], "tiles": [], "builds": [], "events": [], "save_version": 2})
+	var backup: String = gs.backup_save()
+	if not assert_true(not backup.is_empty(), "backup exists for the foreign-capture flow"):
+		return
+	gs.save_game({"tick": 100, "resources": {"wood": 1}, "harvested": {}, "workers": [], "tiles": [], "builds": [], "events": [], "save_version": 2})
+	gs.save_game({"tick": 200, "resources": {"wood": 1}, "harvested": {}, "workers": [], "tiles": [], "builds": [], "events": [], "save_version": 2})
+
+	# Promotion fails: the live save (tick 200) stays in the staging slot
+	# as the only copy of the replaced save.
+	var promotion_tmp := String(gs._copy_tmp_path(String(gs.UNDO_SAVE_PATH)))
+	var previous_hook: Callable = gs._copy_write_hook
+	gs._copy_write_hook = func(tmp_path: String, content: String) -> bool:
+		if tmp_path == promotion_tmp:
+			return false
+		return gs._copy_write_impl(tmp_path, content)
+	var landed: String = gs.restore_backup(backup)
+	gs._copy_write_hook = previous_hook
+	if not assert_eq(landed, backup, "the restore lands even when the promotion write fails"):
+		return
+
+	# The live save disappears, and the next restore's live write fails:
+	# that restore staged nothing, so it must not touch the kept capture.
+	DirAccess.remove_absolute(ProjectSettings.globalize_path(String(gs.SAVE_PATH)))
+	var live_tmp := String(gs._copy_tmp_path(String(gs.SAVE_PATH)))
+	var previous_rename: Callable = gs._rename_hook
+	gs._rename_hook = func(from_path: String, to_path: String) -> int:
+		if from_path == live_tmp and to_path == String(gs.SAVE_PATH):
+			return ERR_FILE_CANT_WRITE
+		return gs._rename_file(from_path, to_path)
+	assert_eq(gs.restore_backup(backup), "", "the restore fails when the live replace fails")
+	gs._rename_hook = previous_rename
+
+	assert_true(FileAccess.file_exists(String(gs.UNDO_STAGE_PATH)),
+		"a failed restore that captured nothing leaves the kept capture in place")
+	assert_eq(int(gs.load_game(String(gs.UNDO_STAGE_PATH)).get("tick", -1)), 200,
+		"the kept capture still holds the pre-restore live save")
+	assert_true(gs.has_restore_undo(), "the kept capture is still surfaced as an undo")
+	_clear_backups(gs)
+	_clear_undo(gs)
+
+# ---------------------------------------------------------------------------
+# Flow 3g5: a failed restore keeps its own capture in staging and moves the
+# kept capture into the empty undo slot (issue #595 review)
+# ---------------------------------------------------------------------------
+# The reviewer's arm: the next restore's staging write overwrites the kept
+# promotion-failure capture with the current live save BEFORE the restore is
+# attempted. Writing the kept capture back over the staging slot would strand
+# the failed restore's own capture — the pre-restore save, and in a replace
+# double-failure its only in-app copy — so the kept capture moves into the
+# undo slot instead (empty in the shape that produces a kept capture, since
+# the promotion failure cleared it), and the failed restore's capture stays
+# in the staging slot.
+
+func flow_failed_restore_moves_kept_capture_to_undo_slot(gs: Node) -> void:
+	print("\n=== Flow 3g5: a failed restore keeps its capture and moves the kept capture to the empty undo slot (issue #595 review) ===")
+	gs.clear_game()
+	_clear_backups(gs)
+	_clear_undo(gs)
+	gs._backup_counter = 0
+
+	gs.save_game({"tick": 5, "resources": {"wood": 1}, "harvested": {}, "workers": [], "tiles": [], "builds": [], "events": [], "save_version": 2})
+	var backup: String = gs.backup_save()
+	if not assert_true(not backup.is_empty(), "backup exists for the kept-capture restore flow"):
+		return
+	gs.save_game({"tick": 100, "resources": {"wood": 1}, "harvested": {}, "workers": [], "tiles": [], "builds": [], "events": [], "save_version": 2})
+	gs.save_game({"tick": 200, "resources": {"wood": 1}, "harvested": {}, "workers": [], "tiles": [], "builds": [], "events": [], "save_version": 2})
+
+	# Promotion fails: the live save (tick 200) stays in the staging slot
+	# as the only copy of the replaced save, and the undo slot is cleared.
+	var promotion_tmp := String(gs._copy_tmp_path(String(gs.UNDO_SAVE_PATH)))
+	var previous_hook: Callable = gs._copy_write_hook
+	gs._copy_write_hook = func(tmp_path: String, content: String) -> bool:
+		if tmp_path == promotion_tmp:
+			return false
+		return gs._copy_write_impl(tmp_path, content)
+	var landed: String = gs.restore_backup(backup)
+	gs._copy_write_hook = previous_hook
+	if not assert_eq(landed, backup, "the restore lands even when the promotion write fails"):
+		return
+
+	# The live save still exists (tick 5). The next restore's staging write
+	# overwrites the kept capture, and its live write then fails.
+	var live_tmp := String(gs._copy_tmp_path(String(gs.SAVE_PATH)))
+	var previous_rename: Callable = gs._rename_hook
+	gs._rename_hook = func(from_path: String, to_path: String) -> int:
+		if from_path == live_tmp and to_path == String(gs.SAVE_PATH):
+			return ERR_FILE_CANT_WRITE
+		return gs._rename_file(from_path, to_path)
+	assert_eq(gs.restore_backup(backup), "", "the restore fails when the live replace fails")
+	gs._rename_hook = previous_rename
+
+	assert_eq(int(gs.load_game().get("tick", -1)), 5, "the failed restore leaves the live save untouched")
+	assert_true(FileAccess.file_exists(String(gs.UNDO_STAGE_PATH)),
+		"a failed restore keeps its own capture in the staging slot")
+	assert_eq(int(gs.load_game(String(gs.UNDO_STAGE_PATH)).get("tick", -1)), 5,
+		"the staging slot holds the failed restore's pre-restore capture, not the older kept capture")
+	assert_eq(int(gs.load_game(String(gs.UNDO_SAVE_PATH)).get("tick", -1)), 200,
+		"the kept capture moved into the empty undo slot instead of being written back")
+	assert_true(gs.has_restore_undo(), "both captures are still surfaced as an undo")
+	assert_false(gs.restore_is_pending(), "a failed restore arms nothing")
+
+	# The kept capture stays reachable through undo: undo prefers the undo
+	# slot, so it recovers the kept capture past the failed restore.
+	var undone: String = gs.undo_restore_backup()
+	if not assert_eq(undone, String(gs.UNDO_SAVE_PATH),
+			"undo still recovers the kept capture from the undo slot"):
+		_clear_backups(gs)
+		_clear_undo(gs)
+		return
+	assert_eq(int(gs.load_game().get("tick", -1)), 200,
+		"undo recovers the kept capture past the failed restore")
+	_clear_backups(gs)
+	_clear_undo(gs)
+
+# ---------------------------------------------------------------------------
+# Flow 3g6: a replace double-failure keeps the pre-restore capture in-app
+# (issue #595 review)
+# ---------------------------------------------------------------------------
+# The reviewer's arm: _replace_file moves the live save aside, then both
+# the move into the destination and the rollback rename fail, so the live
+# save survives only in the .old sibling. The failed restore must keep the
+# capture it wrote — the pre-restore save — so the undo fallback still
+# recovers it in-app instead of leaving manual recovery only.
+
+func flow_double_failure_keeps_staging_capture(gs: Node) -> void:
+	print("\n=== Flow 3g6: a replace double-failure keeps the staging capture recoverable (issue #595) ===")
+	gs.clear_game()
+	_clear_backups(gs)
+	_clear_undo(gs)
+
+	gs.save_game({"tick": 5, "resources": {"wood": 1}, "harvested": {}, "workers": [], "tiles": [], "builds": [], "events": [], "save_version": 2})
+	var backup: String = gs.backup_save()
+	if not assert_true(not backup.is_empty(), "backup exists for the double-failure flow"):
+		return
+	gs.save_game({"tick": 200, "resources": {"wood": 1}, "harvested": {}, "workers": [], "tiles": [], "builds": [], "events": [], "save_version": 2})
+
+	# Windows-shaped double failure (flow 3i case 4): the live save is
+	# staged aside, then the move into it and the rollback rename both
+	# fail, so the live save is absent and its bytes survive only in the
+	# .old sibling.
+	var save_stale := String(gs._copy_stale_path(String(gs.SAVE_PATH)))
+	var previous_os_hook: Callable = gs._os_has_feature_hook
+	gs._os_has_feature_hook = func(feature: String) -> bool: return feature == "windows"
+	var previous_rename: Callable = gs._rename_hook
+	gs._rename_hook = func(from_path: String, to_path: String) -> int:
+		if to_path == String(gs.SAVE_PATH) and from_path != String(gs.SAVE_PATH):
+			return ERR_FILE_CANT_WRITE
+		return gs._rename_file(from_path, to_path)
+	assert_eq(gs.restore_backup(backup), "", "the restore fails when move and rollback both fail")
+	gs._rename_hook = previous_rename
+	gs._os_has_feature_hook = previous_os_hook
+
+	assert_false(FileAccess.file_exists(String(gs.SAVE_PATH)),
+		"the live save is absent after the double failure")
+	assert_true(FileAccess.file_exists(save_stale),
+		"the live save's previous bytes survive only in the .old sibling")
+	assert_true(FileAccess.file_exists(String(gs.UNDO_STAGE_PATH)),
+		"the failed restore keeps the staging capture it wrote")
+	assert_eq(int(gs.load_game(String(gs.UNDO_STAGE_PATH)).get("tick", -1)), 200,
+		"the kept capture holds the pre-restore save")
+	assert_true(gs.has_restore_undo(), "the kept capture is surfaced as an undo")
+	assert_false(gs.restore_is_pending(), "a failed restore arms nothing")
+	var undone: String = gs.undo_restore_backup()
+	if not assert_eq(undone, String(gs.UNDO_STAGE_PATH),
+			"undo falls back to the kept staging capture"):
+		_clear_backups(gs)
+		_clear_undo(gs)
+		_remove_if_exists_path(save_stale)
+		return
+	assert_eq(int(gs.load_game().get("tick", -1)), 200,
+		"undo recovers the pre-restore save past the double failure")
+	_clear_backups(gs)
+	_clear_undo(gs)
+	_remove_if_exists_path(save_stale)
 
 # ---------------------------------------------------------------------------
 # Flow 3h: a failed copy never destroys the destination (issue #526)
