@@ -157,7 +157,7 @@ var _delete_save_revealed := false
 ## only that save; if the slot holds something else at confirm time (a
 ## replacement written while the dialog was open, say), it cancels instead
 ## (PR #599 review).
-var _delete_save_fingerprint := ""
+var _delete_save_identity := ""
 ## The #594 gate has blocked a reset over a live save it could not back up.
 ## The in-memory colony stays loaded (it may hold progress the debounced save
 ## never reached), but persist() is latched off until the block ends — a reset
@@ -333,22 +333,22 @@ func _on_startup_new_game() -> void:
 	# one seeing a save makes an empty backup a failed snapshot to block on
 	# rather than a first run to proceed through (#178, #594, PR #599 review).
 	var had_live_save := GameState.has_live_save()
-	var fingerprint_before := GameState.live_save_fingerprint()
+	var identity_before := GameState.live_save_identity()
 	var backup_path: String = GameState.backup_save()
-	if backup_path.is_empty() and (had_live_save or not fingerprint_before.is_empty()):
+	if backup_path.is_empty() and (had_live_save or not identity_before.is_empty()):
 		# Latch persist() off: the colony may hold unsaved progress, and the
 		# quit flush must not write it over this un-backable save.
 		_reset_gate_blocked = true
-		if GameState.live_save_fingerprint() != fingerprint_before:
+		if GameState.live_save_identity() != identity_before:
 			# The slot changed while the snapshot was failing: the save the
 			# Delete Save escape would bind to is not the one that was just
 			# warned about, so cancel without revealing it (PR #599 review).
 			_push_startup_notice("New Game cancelled: the save changed while it was being backed up, so nothing was changed. Try New Game again to back up the newer save.")
 			return
-		_reveal_delete_save(fingerprint_before)
+		_reveal_delete_save(identity_before)
 		_push_startup_notice("New Game cancelled: the existing save could not be backed up, so nothing was changed. Free up space or check the save file, then try again — or use Delete Save to clear the un-backable save.")
 		return
-	if GameState.live_save_fingerprint() != fingerprint_before:
+	if GameState.live_save_identity() != identity_before:
 		# Another writer replaced the save during the backup window, so the
 		# snapshot above is not the save this reset would overwrite (#594).
 		# A loaded colony may still be in memory behind the menu; latch
@@ -357,14 +357,14 @@ func _on_startup_new_game() -> void:
 		_push_startup_notice("New Game cancelled: the save changed while it was being backed up, so nothing was changed. Try New Game again to back up the newer save.")
 		return
 	_delete_save_revealed = false
-	_delete_save_fingerprint = ""
+	_delete_save_identity = ""
 	var chosen_anchor := startup_selected_anchor
 	settings["dock_anchor"] = chosen_anchor
 	sync_dock_option(chosen_anchor)
 	save_settings()
 	apply_dock_position()
 	build_world()
-	if not bootstrap_state(fingerprint_before):
+	if not bootstrap_state(identity_before):
 		# The slot changed between the last check and the force-persist:
 		# bootstrap_state discarded the fresh colony rather than overwrite
 		# the replacement save; recovery is Load Game or a retried reset.
@@ -472,12 +472,12 @@ func refresh_save_action_buttons() -> void:
 
 ## Issue #601: the #594 gate's block verdict is the only thing that reveals
 ## the Delete Save escape, so a normal flow never sees it. The caller passes
-## the fingerprint it verified during the failed backup, binding the escape
-## to the warned save even if the slot changes before the reveal lands
+## the identity it verified during the failed backup, binding the escape to
+## the warned save even if the slot changes before the reveal lands
 ## (PR #599 review).
-func _reveal_delete_save(fingerprint: String) -> void:
+func _reveal_delete_save(identity: String) -> void:
 	_delete_save_revealed = true
-	_delete_save_fingerprint = fingerprint
+	_delete_save_identity = identity
 	refresh_save_action_buttons()
 
 ## Ask before overwriting the active save; a missing backup is reported
@@ -569,24 +569,27 @@ func _on_delete_save_pressed() -> void:
 func _confirm_delete_save() -> void:
 	_close_delete_confirm()
 	# Bind the confirmation to the save the gate warned about: cancel untouched
-	# unless the slot verifiably still holds it. Two empty fingerprints match
-	# without proving identity — an unreadable desktop save hashes to "" like a
-	# different unreadable replacement — so an unverifiable save is never
-	# deleted: removal needs no read permission (PR #599 review). An absent
-	# save falls through to the "No save to delete" notice below.
-	var live_fingerprint := GameState.live_save_fingerprint()
+	# unless the slot verifiably still holds it. live_save_identity() stays
+	# verifiable through stat metadata when the file's contents cannot be
+	# read, so an unreadable save is a safe delete rather than a lockout; one
+	# whose identity reads empty is still never deleted (PR #599 review). An
+	# absent save falls through to the "No save to delete" notice below.
+	var live_identity := GameState.live_save_identity()
 	var had_live_save := GameState.has_live_save()
-	if _delete_save_revealed and had_live_save:
-		if live_fingerprint != _delete_save_fingerprint:
-			_push_startup_notice("The save changed since this warning, so nothing was deleted. Try New Game again to re-check it.")
-			return
-		if live_fingerprint.is_empty():
-			_push_startup_notice("The save on disk cannot be read, so its identity cannot be verified and nothing was deleted. Remove the save file by hand only if you are sure it can be lost.")
-			return
-	# delete_live_save re-verifies this fingerprint at the moment of removal,
-	# so a replacement written after the check above is not deleted either.
-	if not GameState.delete_live_save(live_fingerprint):
-		_push_startup_notice("Delete failed: the save could not be removed. Nothing was changed.")
+	if _delete_save_revealed and had_live_save and live_identity != _delete_save_identity:
+		_push_startup_notice("The save changed since this warning, so nothing was deleted. Try New Game again to re-check it.")
+		return
+	if had_live_save and live_identity.is_empty():
+		_push_startup_notice("The save on disk cannot be read or identified, so nothing was deleted. Remove the save file by hand only if you are sure it can be lost.")
+		return
+	# delete_live_save re-verifies this identity at the moment of removal, so
+	# a replacement written after the check above is not deleted either.
+	if not GameState.delete_live_save(live_identity):
+		var recovery := GameState.delete_recovery_path()
+		if not recovery.is_empty():
+			_push_startup_notice("Delete failed partway: the save now sits at %s. Close anything using it, then move it back to the save path or delete it, and try again." % recovery)
+		else:
+			_push_startup_notice("Delete failed: the save could not be removed. Nothing was changed.")
 		return
 	# Discard the loaded colony with the save: the quit flush (exit_game,
 	# window close, web unload -> persist(true)) would otherwise write it
@@ -594,7 +597,7 @@ func _confirm_delete_save() -> void:
 	# fails has_persistable_colony(), so those flushes stay skipped (#513).
 	state = {}
 	_delete_save_revealed = false
-	_delete_save_fingerprint = ""
+	_delete_save_identity = ""
 	_reset_gate_blocked = false
 	refresh_save_action_buttons()
 	if had_live_save:
@@ -932,7 +935,7 @@ func apply_loaded_dock_anchor(loaded: Dictionary) -> void:
 
 const RESET_BIND_NONE := "\u0000reset-bind-none"
 
-func bootstrap_state(expected_fingerprint: String = RESET_BIND_NONE) -> bool:
+func bootstrap_state(expected_identity: String = RESET_BIND_NONE) -> bool:
 	# A reset that proceeds ends any #594 block: the fresh colony is the save.
 	_reset_gate_blocked = false
 	# A fresh colony must not inherit the previous colony's restore
@@ -976,13 +979,14 @@ func bootstrap_state(expected_fingerprint: String = RESET_BIND_NONE) -> bool:
 	sim.ensure_defaults()
 	apply_priority_order()
 	_mark_dirty()
-	# A gated reset passes the fingerprint of the save it backed up: if the
+	# A gated reset passes the identity of the save it backed up: if the
 	# slot was replaced while this colony was being built, discard the build
 	# and keep persist() latched instead of overwriting an un-backupped save.
 	# On web this check and the persist below are one synchronous sequence no
-	# other tab can split; the desktop cross-process window would need an OS lock.
-	if expected_fingerprint != RESET_BIND_NONE \
-			and GameState.live_save_fingerprint() != expected_fingerprint:
+	# other tab can split; the desktop cross-process window would need an OS
+	# lock (issue #608).
+	if expected_identity != RESET_BIND_NONE \
+			and GameState.live_save_identity() != expected_identity:
 		state = {}
 		_reset_gate_blocked = true
 		apply_orientation_lock_ui()
@@ -1248,7 +1252,7 @@ func load_saved_game() -> bool:
 	# from a stale reveal, and the loaded colony is now the save's owner
 	# again, so the persist latch lifts (PR #604, PR #599 review).
 	_delete_save_revealed = false
-	_delete_save_fingerprint = ""
+	_delete_save_identity = ""
 	_reset_gate_blocked = false
 	game_active = true
 	# Goals, rewards, milestones, and stance live in state; just backfill
@@ -1344,23 +1348,23 @@ func _on_dock_side_selected(index: int) -> void:
 		# empty backup a failed snapshot to block on, never a first run to
 		# erase over (#178, #515, #594, PR #599 review).
 		var had_live_save := GameState.has_live_save()
-		var fingerprint_before := GameState.live_save_fingerprint()
+		var identity_before := GameState.live_save_identity()
 		var backup_path: String = GameState.backup_save()
-		if backup_path.is_empty() and (had_live_save or not fingerprint_before.is_empty()):
-			if GameState.live_save_fingerprint() != fingerprint_before:
+		if backup_path.is_empty() and (had_live_save or not identity_before.is_empty()):
+			if GameState.live_save_identity() != identity_before:
 				# The slot changed while the snapshot was failing: binding the
-				# escape to a re-read fingerprint could approve deleting a save
+				# escape to a re-read identity could approve deleting a save
 				# the player was never warned about (PR #599 review).
 				sync_dock_option(String(settings.get("dock_anchor", "bottom")))
 				_push_startup_notice("Dock change cancelled: the save changed while it was being backed up, so nothing was changed. Try the change again to back up the newer save.")
 				set_menu_mode(previous_mode)
 				return
-			_reveal_delete_save(fingerprint_before)
+			_reveal_delete_save(identity_before)
 			sync_dock_option(String(settings.get("dock_anchor", "bottom")))
 			_push_startup_notice("Dock change cancelled: the existing save could not be backed up, so nothing was changed. Free up space or check the save file, then try again — or use Delete Save from the startup menu to clear the un-backable save.")
 			set_menu_mode(previous_mode)
 			return
-		if GameState.live_save_fingerprint() != fingerprint_before:
+		if GameState.live_save_identity() != identity_before:
 			# Another writer replaced the save during the backup window, so
 			# the snapshot above is not the save this change would overwrite.
 			sync_dock_option(String(settings.get("dock_anchor", "bottom")))
@@ -1368,11 +1372,11 @@ func _on_dock_side_selected(index: int) -> void:
 			set_menu_mode(previous_mode)
 			return
 		_delete_save_revealed = false
-		_delete_save_fingerprint = ""
+		_delete_save_identity = ""
 		save_settings()
 		apply_dock_position()
 		build_world()
-		if not bootstrap_state(fingerprint_before):
+		if not bootstrap_state(identity_before):
 			# The slot was replaced while the fresh colony was being built:
 			# bootstrap_state discarded it instead of overwriting the newer
 			# save, and latched persist() against the quit flush.

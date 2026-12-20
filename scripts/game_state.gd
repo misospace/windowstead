@@ -77,12 +77,12 @@ var _save_game_hook: Callable = Callable(self, "_save_game_impl")
 # about.
 var _copy_write_hook: Callable = Callable(self, "_copy_write_impl")
 
-# Function-pointer hook for every rename inside _copy_file() and
-# _replace_file(). Defaults to _rename_file (the real
-# DirAccess.rename_absolute). Tests inject a stub to force a rename failure
-# without unportable filesystem tricks — the only way to drive the Windows
-# staging arms (move failure, failing restore) on a POSIX runner, since no
-# CI job executes GDScript on Windows (issue #526 review, #534).
+# Function-pointer hook for every rename inside _copy_file(),
+# _replace_file(), and _remove_verified_save(). Defaults to _rename_file (the
+# real DirAccess.rename_absolute). Tests inject a stub to force a rename
+# failure without unportable filesystem tricks — the only way to drive the
+# Windows staging arms (move failure, failing restore) on a POSIX runner,
+# since no CI job executes GDScript on Windows (issue #526 review, #534).
 var _rename_hook: Callable = Callable(self, "_rename_file")
 
 # Function-pointer hook for the timestamp source used to name backups.
@@ -128,6 +128,14 @@ var _backup_counter := 0
 # "the restore failed" and revert the disk from the undo snapshot (issue #525).
 var _restore_pending := false
 var _delete_staging_counter := 0
+
+# Test seam for the final unlink in _remove_verified_save(); forces an unlink
+# failure no portable filesystem trick can reproduce (PR #599 review).
+var _delete_remove_hook: Callable = Callable(self, "_delete_remove_impl")
+
+# Staging path left holding the verified save when an unlink failed with the
+# live path vacated and no safe rollback; "" otherwise (PR #599 review).
+var _delete_recovery_path := ""
 
 func _ready() -> void:
 	if _os_has_feature_hook.call("web"):
@@ -838,22 +846,25 @@ func clear_game() -> void:
 ## #594 backup gate blocks New Game and the save cannot be snapshotted.
 ## Backups and settings stay on disk. The undo slot is restore staging for
 ## this exact save, so a deleted colony discards it too (issue #525).
-## expected_fingerprint binds the removal to the save a caller verified.
-## Desktop removal is compare-and-delete: the file is renamed to a staging
-## name first, so the identity is checked on the exact file about to be
-## unlinked and any replacement that landed after the caller's check is
-## renamed back untouched. Web re-checks in the same synchronous sequence
-## that performs the removal. An existing save with no readable identity
-## ("" on desktop) is never removed (PR #599 review). Returns false, with
-## every file untouched, when the save could not be removed.
-func delete_live_save(expected_fingerprint: String) -> bool:
-	if live_save_fingerprint() != expected_fingerprint \
-			or (expected_fingerprint.is_empty() and has_live_save()):
+## expected_identity binds the removal to a save identity from
+## live_save_identity(), which stays verifiable even when the file's
+## contents cannot be read. Desktop removal is compare-and-delete: the file
+## is renamed to a staging name first, so the identity is checked on the
+## exact file about to be unlinked and any replacement that landed after the
+## caller's check is renamed back untouched. Web re-checks in the same
+## synchronous sequence that performs the removal. An existing save with no
+## verifiable identity ("") is never removed (PR #599 review). Returns false,
+## with every file untouched, when the save could not be removed; after a
+## false return, delete_recovery_path() may name a moved-aside copy.
+func delete_live_save(expected_identity: String) -> bool:
+	_delete_recovery_path = ""
+	if live_save_identity() != expected_identity \
+			or (expected_identity.is_empty() and has_live_save()):
 		return false
 	if use_local_storage:
 		_local_storage_remover.call(SAVE_KEY)
 	elif FileAccess.file_exists(SAVE_PATH):
-		if not _remove_verified_save(expected_fingerprint):
+		if not _remove_verified_save(expected_identity):
 			return false
 	if has_live_save():
 		return false
@@ -861,30 +872,52 @@ func delete_live_save(expected_fingerprint: String) -> bool:
 	_restore_pending = false
 	return true
 
-## Rename is atomic, so verifying the fingerprint after moving the save to a
-## staging name binds the unlink to the identity instead of racing it; the
+## Staging path still holding the verified save after a delete failed with
+## the live path vacated and no safe rollback; "" when nothing needs
+## recovery (PR #599 review).
+func delete_recovery_path() -> String:
+	return _delete_recovery_path
+
+## Rename is atomic, so verifying the identity after moving the save to a
+## staging name binds the unlink to the identity instead of racing it; every
 ## rollback only restores a vacated live path, never over a newer replacement.
 ## The web branch needs none of this because tabs serialize localStorage
 ## writes around this synchronous call sequence (PR #599 review).
-func _remove_verified_save(expected_fingerprint: String) -> bool:
+func _remove_verified_save(expected_identity: String) -> bool:
 	_delete_staging_counter += 1
 	var save_path := ProjectSettings.globalize_path(SAVE_PATH)
 	var staging := "%s.deleting-%d-%d" % [save_path, Time.get_ticks_msec(), _delete_staging_counter]
 	# Refuse rather than clobber a leftover that another process may be staging.
 	if FileAccess.file_exists(staging):
 		return false
-	if DirAccess.rename_absolute(save_path, staging) != OK:
+	if _rename_hook.call(save_path, staging) != OK:
 		return false
-	if FileAccess.get_md5(staging) != expected_fingerprint:
-		# Rollback never replaces an occupied live path: whatever recreated it
-		# is newer than the moved file and stays byte-identical, which leaves
-		# the moved file at the staging path for a later run or the player.
-		if not FileAccess.file_exists(save_path) \
-				and DirAccess.rename_absolute(staging, save_path) == OK:
+	if _save_identity_at(staging) != expected_identity:
+		if _restore_staged_save(save_path, staging):
 			return false
 		push_warning("Verified delete aborted; %s stays at %s instead of replacing the live path" % [staging, save_path])
 		return false
-	return DirAccess.remove_absolute(staging) == OK
+	if _delete_remove_hook.call(staging) == OK:
+		return true
+	# The unlink failed with the live path already vacated: the verified save
+	# exists only at staging, so put it back before reporting the failure.
+	if _restore_staged_save(save_path, staging):
+		return false
+	if not FileAccess.file_exists(save_path):
+		_delete_recovery_path = staging
+	push_warning("Verified save unlink failed; %s holds it and could not be restored to %s" % [staging, save_path])
+	return false
+
+## Restores the staged file only while the live path is vacated: whatever
+## recreated it is newer and stays byte-identical, which leaves the staged
+## file at the staging path for a later run or the player.
+func _restore_staged_save(save_path: String, staging: String) -> bool:
+	if FileAccess.file_exists(save_path):
+		return false
+	return _rename_hook.call(staging, save_path) == OK
+
+func _delete_remove_impl(path: String) -> Error:
+	return DirAccess.remove_absolute(path)
 
 
 # ── Timestamped backup / restore ─────────────────────────────────────────────
@@ -1076,12 +1109,11 @@ static func _web_save_payload_absent(payload: Variant) -> bool:
 	return false
 
 ## Identity of the live save: "" when no live save exists, else a value that
-## changes with the save's content. The #601 Delete Save confirmation deletes
-## only the save the gate warned about, so it compares this against what the
-## slot held at block time and cancels when the slot now holds something else
-## (PR #599 review). Desktop: MD5 of the save file — "" also for a file that
-## exists but cannot be read, which still differs from any readable
-## replacement. Web: the payload itself, raw String when it cannot be parsed.
+## changes with the save's content. The gate's changed-save checks compare
+## this against what the slot held before the backup. Desktop: MD5 of the
+## save file — "" also for a file that exists but cannot be read, which
+## still differs from any readable replacement. Web: the payload itself, raw
+## String when it cannot be parsed.
 func live_save_fingerprint() -> String:
 	if use_local_storage:
 		var payload: Variant = _local_storage_reader.call(SAVE_KEY)
@@ -1091,6 +1123,28 @@ func live_save_fingerprint() -> String:
 	if not FileAccess.file_exists(SAVE_PATH):
 		return ""
 	return FileAccess.get_md5(SAVE_PATH)
+
+## Identity the #601 Delete Save confirmation binds to: verifiable even when
+## the file's contents cannot be read, so an unreadable save is still a safe
+## in-app delete instead of a manual-removal lockout (PR #599 review).
+## Desktop: "md5:"+MD5 while readable, else "stat:"+size+mtime, which a
+## directory listing reports without opening the file. Web: the fingerprint.
+func live_save_identity() -> String:
+	if use_local_storage:
+		return live_save_fingerprint()
+	return _save_identity_at(SAVE_PATH)
+
+static func _save_identity_at(path: String) -> String:
+	if not FileAccess.file_exists(path):
+		return ""
+	var md5 := FileAccess.get_md5(path)
+	if not md5.is_empty():
+		return "md5:" + md5
+	var size := FileAccess.get_size(path)
+	var mtime := FileAccess.get_modified_time(path)
+	if size < 0 and mtime == 0:
+		return ""
+	return "stat:%d:%d" % [size, mtime]
 
 func backup_save() -> String:
 	"""Create a timestamped backup of the current save.

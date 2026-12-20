@@ -22,11 +22,14 @@ extends "res://tests/test_case.gd"
 ## reset keeps the colony but latches persist() off until the block ends, so
 ## the quit flush cannot write it over the un-backable live save (PR #599
 ## review); a save removed outside the app while the confirmation is open is
-## never reported as deleted; a save whose identity reads empty — unreadable
-## on desktop — is never deleted, matching empty fingerprints notwithstanding
-## (PR #599 review), and delete_live_save re-verifies its expected
-## fingerprint at the moment of removal so a replacement that lands after
-## the confirmation's check survives too.
+## never reported as deleted; the confirmation binds to live_save_identity()
+## — the content MD5 while the file is readable, size+mtime otherwise — so
+## an unreadable save stays safely deletable, while one whose identity reads
+## empty is never deleted (PR #599 review); delete_live_save re-verifies
+## that identity at the moment of removal so a replacement that lands after
+## the confirmation's check survives too; and a failed unlink after the
+## staging rename rolls the save back onto the vacated live path instead of
+## silently vacating it (PR #599 review).
 ##
 ## Developer data safety (issue #521 review convention): the suite must
 ## never delete the developer's own user:// backups, the only recovery
@@ -105,7 +108,10 @@ func run_tests() -> void:
 	await _blocked_reset_keeps_colony_and_latches_persist()
 	await _confirm_after_an_unverifiable_replace_cancels()
 	await _confirm_after_an_unreadable_replace_of_an_unreadable_save_cancels()
-	await _delete_live_save_demands_a_verified_fingerprint()
+	await _unreadable_save_deletes_end_to_end()
+	await _delete_live_save_demands_a_verified_identity()
+	await _unlink_failure_rolls_the_save_back()
+	await _unlink_failure_surfaces_the_staged_save()
 
 	_delete_suite_backups()
 	main.queue_free()
@@ -544,10 +550,10 @@ func _blocked_reset_keeps_colony_and_latches_persist() -> void:
 
 
 ## Flow 13 (PR #599 review): the Delete Save confirmation must not unlink a
-## save whose identity it cannot verify. On desktop a save file that exists
-## but cannot be read fingerprints "" — the same reading as an absent slot —
-## and removing a directory entry needs no read permission, so a replacement
-## that became unreadable while the dialog was open must cancel, not delete.
+## different save than the one it bound to. The warned save is readable, so
+## the binding is its content MD5; a replacement that then becomes unreadable
+## reads as a stat identity, which cannot match that binding, so it must
+## cancel rather than delete — removal needs no read permission.
 ## (Platforms without chmod skip the scenario.)
 func _confirm_after_an_unverifiable_replace_cancels() -> void:
 	print("")
@@ -601,11 +607,11 @@ func _confirm_after_an_unverifiable_replace_cancels() -> void:
 		"the cancelled delete creates no backup")
 
 
-## Flow 14 (PR #599 review): when the warned save is itself unreadable its
-## fingerprint is "", and two empty fingerprints match without proving
-## identity. A different unreadable save that replaces the warned one while
-## the confirmation is open must not be deleted.
-## (Platforms without chmod skip the scenario.)
+## Flow 14 (PR #599 review): an unreadable warned save binds the escape to
+## its stat identity (size + mtime), which a directory listing reports
+## without reading the file. A different unreadable save that replaces the
+## warned one while the confirmation is open reports a different stat and
+## must not be deleted. (Platforms without chmod skip the scenario.)
 func _confirm_after_an_unreadable_replace_of_an_unreadable_save_cancels() -> void:
 	print("")
 	print("--- confirm after an unreadable replace of an unreadable save cancels (PR #599 review) ---")
@@ -622,8 +628,8 @@ func _confirm_after_an_unreadable_replace_of_an_unreadable_save_cancels() -> voi
 			"fixture: the unreadable save blocked the gate and revealed the escape"):
 		_chmod_save(true)
 		return
-	assert_eq(main._delete_save_fingerprint, "",
-		"fixture: the warned unreadable save fingerprints empty")
+	assert_true(main._delete_save_identity.begins_with("stat:"),
+		"fixture: the unreadable warned save binds a stat identity")
 	main._on_delete_save_pressed()
 	var delete_button: Button = main.delete_confirm_panel.find_child(
 		"DeleteConfirmDelete", true, false) as Button
@@ -633,7 +639,8 @@ func _confirm_after_an_unreadable_replace_of_an_unreadable_save_cancels() -> voi
 		return
 
 	# A different save replaces the warned one, then goes unreadable again:
-	# the fingerprint matches the warned "" without verifying anything.
+	# the fixture's tick differs, so its size differs and the stat identity
+	# cannot match the warned one.
 	if not _chmod_save(true):
 		_chmod_save(true)
 		return
@@ -651,8 +658,8 @@ func _confirm_after_an_unreadable_replace_of_an_unreadable_save_cancels() -> voi
 		"the replacement unreadable save is not unlinked")
 	assert_eq(_read_text(SAVE_PATH), replacement_text,
 		"the replacement unreadable save's content is untouched")
-	assert_true(_events_mention("identity cannot be verified"),
-		"the notice says the save's identity could not be verified")
+	assert_true(_events_mention("The save changed since this warning"),
+		"the notice says the stat identity changed and nothing was deleted")
 	assert_false(_events_mention("Save deleted"),
 		"the notice does not claim a deletion")
 	assert_eq(_autoload_game_state().list_backups().size(), 0,
@@ -660,10 +667,12 @@ func _confirm_after_an_unreadable_replace_of_an_unreadable_save_cancels() -> voi
 
 
 ## Flow 15 (PR #599 review): the removal itself is bound to the verified
-## save. delete_live_save re-reads the fingerprint at the moment of removal
-## and refuses a stale binding, as well as a present save whose identity
-## reads empty.
-func _delete_live_save_demands_a_verified_fingerprint() -> void:
+## save. delete_live_save re-reads the identity at the moment of removal and
+## refuses a stale binding, as well as a present save whose identity reads
+## empty. A matching binding deletes both a readable save (content MD5) and
+## an unreadable one (stat metadata), which is what keeps the unreadable
+## save a deletable escape instead of a lockout.
+func _delete_live_save_demands_a_verified_identity() -> void:
 	print("")
 	print("--- delete_live_save re-verifies at the moment of removal (PR #599 review) ---")
 	_reset_session("bottom")
@@ -671,25 +680,187 @@ func _delete_live_save_demands_a_verified_fingerprint() -> void:
 	var save_text := _read_text(SAVE_PATH)
 
 	assert_false(game_state.delete_live_save("not-the-live-save"),
-		"delete_live_save refuses a fingerprint the live save does not hold")
+		"delete_live_save refuses an identity the live save does not hold")
 	assert_eq(_read_text(SAVE_PATH), save_text,
 		"the refused delete leaves the save byte-identical")
-
-	if not _chmod_save(false):
-		print("SKIP: chmod unavailable; cannot test the unverifiable save here")
-		return
-	assert_false(game_state.delete_live_save(""),
-		"delete_live_save refuses an empty binding over a present save")
-	assert_true(FileAccess.file_exists(SAVE_PATH),
-		"the unverifiable save is not unlinked")
-	_chmod_save(true)
-
-	assert_true(game_state.delete_live_save(game_state.live_save_fingerprint()),
-		"delete_live_save removes the save matching the expected fingerprint")
+	assert_true(game_state.delete_live_save(game_state.live_save_identity()),
+		"delete_live_save removes the save matching the expected identity")
 	assert_false(FileAccess.file_exists(SAVE_PATH),
 		"the verified delete removes the save")
 	assert_eq(_staging_leftovers().size(), 0,
 		"the compare-and-delete leaves no staging file behind")
+
+	game_state.save_game(_previous_colony_save())
+	if not _chmod_save(false):
+		print("SKIP: chmod unavailable; cannot test the unreadable save here")
+		return
+	assert_false(game_state.delete_live_save(""),
+		"delete_live_save refuses an empty binding over a present save")
+	assert_false(game_state.delete_live_save("md5:0123456789abcdef0123456789abcdef"),
+		"delete_live_save refuses a content binding an unreadable save cannot verify")
+	assert_false(game_state.delete_live_save("stat:999999:1"),
+		"delete_live_save refuses a stat binding that is not the live file's")
+	assert_true(FileAccess.file_exists(SAVE_PATH),
+		"the refused deletes leave the unreadable save in place")
+	assert_true(game_state.delete_live_save(game_state.live_save_identity()),
+		"delete_live_save removes a save verified by stat metadata alone")
+	assert_false(FileAccess.file_exists(SAVE_PATH),
+		"the stat-verified delete removes the save")
+	assert_eq(_staging_leftovers().size(), 0,
+		"the stat-verified delete leaves no staging file behind")
+
+
+## Flow (PR #599 review): the unreadable save is the lockout case #601 filed
+## for — its contents cannot be read, so the backup gate blocks, but its
+## stat identity is verifiable without reading. Confirming deletes it and
+## New Game proceeds. (Platforms without chmod skip the scenario.)
+func _unreadable_save_deletes_end_to_end() -> void:
+	print("")
+	print("--- unreadable save: confirm deletes, New Game unblocks (PR #599 review) ---")
+	_reset_session("bottom")
+	game_state.save_game(_previous_colony_save())
+	if not _chmod_save(false):
+		print("SKIP: chmod unavailable; cannot make the warned save unreadable here")
+		return
+	main.show_startup_menu()
+	main.select_startup_anchor("bottom")
+	main._on_startup_new_game()
+	await process_frame
+	if not assert_true(main.startup_delete_button.visible,
+			"fixture: the unreadable save blocked the gate and revealed the escape"):
+		_chmod_save(true)
+		return
+
+	main._on_delete_save_pressed()
+	var delete_button: Button = main.delete_confirm_panel.find_child(
+		"DeleteConfirmDelete", true, false) as Button
+	if not assert_not_null(delete_button,
+			"fixture: the confirmation opens over the warned save"):
+		_chmod_save(true)
+		return
+	delete_button.pressed.emit()
+
+	assert_false(FileAccess.file_exists(SAVE_PATH),
+		"the stat-verified confirmation removes the unreadable save")
+	assert_true(_events_mention("Save deleted"),
+		"the deletion surfaces a notice")
+	assert_eq(_staging_leftovers().size(), 0,
+		"the delete leaves no staging file behind")
+
+	main._on_startup_new_game()
+	assert_true(main.game_active,
+		"New Game bootstraps once the unreadable save is cleared")
+
+
+## Flow 16 (PR #599 review): when the final unlink fails, the save is already
+## at the staging name and the live path is vacated. Reporting failure alone
+## would leave Load Game blind while the UI claims nothing changed, so the
+## rollback renames the save back — but only onto a vacated live path.
+func _unlink_failure_rolls_the_save_back() -> void:
+	print("")
+	print("--- failed unlink rolls the save back instead of vacating it (PR #599 review) ---")
+	_reset_session("bottom")
+	game_state.save_game(_previous_colony_save())
+	var save_text := _read_text(SAVE_PATH)
+	var previous_hook: Callable = game_state._delete_remove_hook
+	game_state._delete_remove_hook = func(_path: String) -> Error: return Error.ERR_LOCKED
+
+	assert_false(game_state.delete_live_save(game_state.live_save_identity()),
+		"a failed unlink reports the delete as failed")
+	assert_true(FileAccess.file_exists(SAVE_PATH),
+		"the rollback renames the save back onto the vacated live path")
+	assert_eq(_read_text(SAVE_PATH), save_text,
+		"the rolled-back save is byte-identical")
+	assert_true(game_state.delete_recovery_path().is_empty(),
+		"a save rolled back onto its live path needs no recovery notice")
+	assert_eq(_staging_leftovers().size(), 0,
+		"the rollback leaves no staging file behind")
+
+	# A live path recreated during the failed unlink must survive: whatever
+	# recreated it is newer, and the rollback never replaces an occupied path.
+	var recreated := _previous_colony_save()
+	recreated["tick"] = PREVIOUS_TICK + 1
+	game_state.save_game(recreated)
+	var recreated_text := _read_text(SAVE_PATH)
+	game_state._delete_remove_hook = func(_path: String) -> Error:
+		game_state.save_game(recreated)
+		return Error.ERR_LOCKED
+	assert_false(game_state.delete_live_save(game_state.live_save_identity()),
+		"a failed unlink over a recreated live path reports failure")
+	assert_eq(_read_text(SAVE_PATH), recreated_text,
+		"the rollback never replaces the recreated live save")
+	assert_true(game_state.delete_recovery_path().is_empty(),
+		"an occupied live path needs no recovery notice")
+	game_state._delete_remove_hook = previous_hook
+	for leftover in _staging_leftovers():
+		var dir := DirAccess.open("user://")
+		if dir != null:
+			dir.remove(leftover)
+	assert_eq(_staging_leftovers().size(), 0, "fixture: staging leftover cleaned up")
+
+
+## Flow 17 (PR #599 review): when even the rollback rename fails, the verified
+## save sits at the staging path and the notice must point the player there
+## instead of claiming nothing changed.
+func _unlink_failure_surfaces_the_staged_save() -> void:
+	print("")
+	print("--- rollback failure surfaces the staged save (PR #599 review) ---")
+	_reset_session("bottom")
+	game_state.save_game(_previous_colony_save())
+	var autoload_state := _autoload_game_state()
+	var previous_copy_hook: Callable = autoload_state._copy_write_hook
+	var previous_remove_hook: Callable = autoload_state._delete_remove_hook
+	var previous_rename_hook: Callable = autoload_state._rename_hook
+
+	# Block the gate so the confirmation binds to this save, as a real
+	# blocked New Game would.
+	autoload_state._copy_write_hook = func(_tmp_path: String, _content: String) -> bool: return false
+	main.show_startup_menu()
+	main.select_startup_anchor("bottom")
+	main._on_startup_new_game()
+	await process_frame
+	autoload_state._copy_write_hook = previous_copy_hook
+	if not assert_true(main.startup_delete_button.visible,
+			"fixture: the gate blocked and revealed the delete escape"):
+		autoload_state._delete_remove_hook = previous_remove_hook
+		autoload_state._rename_hook = previous_rename_hook
+		return
+
+	# The unlink fails and the rollback rename fails with it; the staged
+	# save stays where it is, and the notice names the path.
+	autoload_state._delete_remove_hook = func(_path: String) -> Error: return Error.ERR_LOCKED
+	var renames := {"count": 0}
+	autoload_state._rename_hook = func(from_path: String, to_path: String) -> Error:
+		renames["count"] += 1
+		if int(renames["count"]) >= 2:
+			return Error.FAILED
+		return DirAccess.rename_absolute(from_path, to_path)
+
+	main._on_delete_save_pressed()
+	var delete_button: Button = main.delete_confirm_panel.find_child(
+		"DeleteConfirmDelete", true, false) as Button
+	if not assert_not_null(delete_button,
+			"fixture: the confirmation opens over the warned save"):
+		autoload_state._delete_remove_hook = previous_remove_hook
+		autoload_state._rename_hook = previous_rename_hook
+		return
+	delete_button.pressed.emit()
+
+	autoload_state._delete_remove_hook = previous_remove_hook
+	autoload_state._rename_hook = previous_rename_hook
+
+	assert_false(FileAccess.file_exists(SAVE_PATH),
+		"fixture: the rollback failure leaves the live path vacated")
+	assert_true(_events_mention("Delete failed partway"),
+		"the notice admits the delete failed partway instead of claiming nothing changed")
+	assert_true(_events_mention(".deleting-"),
+		"the notice names the staging path holding the save")
+	assert_false(_events_mention("Save deleted. Backups"),
+		"the notice does not claim a completed deletion")
+	for leftover in _staging_leftovers():
+		var dir := DirAccess.open("user://")
+		if dir != null:
+			dir.remove(leftover)
 
 
 ## Put the session in a known startup state: bottom anchor, no colony in
@@ -715,9 +886,9 @@ func _autoload_game_state() -> Node:
 
 
 ## chmod the live save to 000 (exists but unreadable) or back to 644. The
-## unreadable file is how a desktop save exists with no verifiable fingerprint;
-## removal needs no read permission, which is exactly what the Delete Save
-## guard must not exploit. Returns false where the requested readability is
+## unreadable file is how a desktop save exists without readable content; its
+## stat identity still binds a safe delete, and removal needs no read
+## permission. Returns false where the requested readability is
 ## not in force: Windows chmod only maps to the read-only attribute, so exit 0
 ## alone does not prove unreadability, and a scenario left running on a
 ## "unreadable" file that still reads would assert against the wrong branch.

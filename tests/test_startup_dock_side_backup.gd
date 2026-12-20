@@ -412,7 +412,7 @@ func _new_game_blocks_when_only_the_identity_saw_the_save() -> void:
 		"the identity-only block surfaces the backup-failure notice")
 	assert_true(main.startup_delete_button.visible,
 		"the identity-only block reveals the Delete Save escape")
-	assert_eq(main._delete_save_fingerprint, JSON.stringify(colony),
+	assert_eq(main._delete_save_identity, JSON.stringify(colony),
 		"the escape binds to the save the identity read observed")
 	assert_true(int(writes["count"]) > 0,
 		"the reset attempted the backup it was required to make")
@@ -532,7 +532,7 @@ func _orientation_change_cancels_when_the_save_changes_during_backup() -> void:
 
 
 ## The force-persist gate inside bootstrap_state (PR #599 review): the reset
-## carries its verified fingerprint through the colony build and re-checks it
+## carries its verified identity through the colony build and re-checks it
 ## at the write. A replacement that lands during the build cancels the write,
 ## discards the fresh colony, and leaves persist() latched.
 func _bootstrap_refuses_a_save_replaced_during_the_build() -> void:
@@ -540,7 +540,7 @@ func _bootstrap_refuses_a_save_replaced_during_the_build() -> void:
 	print("--- bootstrap persist refuses a save replaced during the build (PR #599 review) ---")
 	_reset_session("bottom")
 	game_state.save_game(_previous_colony_save())
-	var bound_fingerprint: String = _autoload_game_state().live_save_fingerprint()
+	var bound_identity: String = _autoload_game_state().live_save_identity()
 
 	# The replacement lands after the reset's post-backup check, before persist.
 	var replacement := _previous_colony_save()
@@ -548,7 +548,7 @@ func _bootstrap_refuses_a_save_replaced_during_the_build() -> void:
 	game_state.save_game(replacement)
 	var replacement_text := _read_text(SAVE_PATH)
 
-	assert_false(main.bootstrap_state(bound_fingerprint),
+	assert_false(main.bootstrap_state(bound_identity),
 		"a save replaced during the build cancels the force-persist")
 	assert_eq(_read_text(SAVE_PATH), replacement_text,
 		"the replaced save stays byte-identical")
@@ -561,7 +561,7 @@ func _bootstrap_refuses_a_save_replaced_during_the_build() -> void:
 		"the quit flush does not write the discarded colony over the replacement")
 
 	# Over a stable slot the same gate proceeds and writes the new colony.
-	assert_true(main.bootstrap_state(_autoload_game_state().live_save_fingerprint()),
+	assert_true(main.bootstrap_state(_autoload_game_state().live_save_identity()),
 		"a stable slot passes the persist gate")
 	assert_true(FileAccess.file_exists(SAVE_PATH), "the reset persists the new colony")
 	assert_eq(int(game_state.load_game().get("tick", -1)), 0,
@@ -569,7 +569,7 @@ func _bootstrap_refuses_a_save_replaced_during_the_build() -> void:
 
 
 ## A failed backup raced by a replacement must not reveal the Delete Save
-## escape bound to the re-read fingerprint (PR #599 review): the warned save
+## escape bound to the re-read identity (PR #599 review): the warned save
 ## is gone, so the reset cancels with the changed notice and the escape stays
 ## hidden rather than binding to a save the player was never warned about.
 func _blocked_new_game_with_replace_mid_copy_cancels_without_reveal() -> void:
