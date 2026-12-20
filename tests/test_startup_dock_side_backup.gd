@@ -19,7 +19,9 @@ extends "res://tests/test_case.gd"
 ## recovery path for a real save. Setup MOVES every pre-existing backup
 ## into a subdirectory list_backups() cannot see and teardown moves them
 ## back byte-exactly; the suite only ever deletes backup files it created
-## itself, and its teardown restore skips backups entirely (PR #607 review).
+## itself, its teardown restore skips backups entirely, and setup captures
+## only after stashing, so the crash journal never holds backup text
+## (PR #607 review).
 
 const SAVE_PATH := "user://windowstead.save"
 const SETTINGS_PATH := "user://windowstead.settings"
@@ -51,16 +53,11 @@ var main: Node
 
 
 func run_tests() -> void:
-	# Return leftovers BEFORE capturing so the crash-recovery journal accounts
-	# for them: a replayed journal deletes root backups it did not capture
+	# Return leftovers BEFORE stashing so they merge into the stash and stay
+	# hidden for the whole run: a leftover returned after stashing would sit
+	# visible at the root, where the suite's backup cleanup could remove it
 	# (PR #607 review).
 	_return_stashed_backups()
-
-	# Snapshot the player data this suite tramples FIRST, before any node is
-	# created that could write, so teardown can put the developer's real data
-	# back verbatim (PR #518 review). The shared harness guard (issue #522)
-	# owns the save, settings, and undo slot.
-	var previous_user_data := capture_user_data()
 
 	# Hide (never delete) the developer's backups before anything in this
 	# suite writes or removes one, including anything main.tscn does on
@@ -70,12 +67,23 @@ func run_tests() -> void:
 	# risk deleting them.
 	if not _stash_preexisting_backups():
 		print("SETUP FAILED: developer backups could not be stashed; refusing to run")
-		# Disarm the crash journal WITHOUT re-applying the snapshot: the rollback
-		# already restored every file byte-exactly, and the decoded-String apply
-		# would corrupt a backup holding invalid UTF-8 (PR #607 review).
+		# Disarm any leftover journal WITHOUT re-applying a snapshot: this run
+		# has not captured one yet, and a decoded-String apply would corrupt a
+		# backup holding invalid UTF-8 (PR #607 review).
 		_remove_pending_snapshot()
 		quit(1)
 		return
+
+	# Snapshot the player data this suite tramples, before any node is created
+	# that could write, so teardown can put the developer's real data back
+	# verbatim (PR #518 review). Captured AFTER the stash on purpose: the
+	# journal then holds no backup inventory, so a replayed journal can never
+	# rewrite a backup from lossy decoded text — crash recovery honors stash
+	# ownership (PR #607 review). The shared harness guard (issue #522) owns
+	# the save, settings, and undo slot.
+	var previous_user_data := capture_user_data()
+	assert_true(previous_user_data["backups"].is_empty(),
+			"the owner journal holds no backup inventory: the stash owns them")
 
 	game_state = load("res://scripts/game_state.gd").new()
 	root.add_child(game_state)
@@ -97,6 +105,7 @@ func run_tests() -> void:
 	await _zero_byte_user_files_restore_verbatim()
 	_stash_return_resolves_root_collision()
 	_stash_refusal_rolls_back_partial_moves()
+	_journal_replay_honors_stash_ownership()
 
 	_delete_suite_backups()
 	main.queue_free()
@@ -464,6 +473,58 @@ func _stash_refusal_rolls_back_partial_moves() -> void:
 	_clear_probe_fixtures()
 
 
+## Crash shape the suite must survive (PR #607 review): an interrupted run
+## left a journal and a stash. The journal holds no backup inventory — the
+## stash owns the backups — so replay restores the player files and never
+## rewrites a backup from lossy decoded text, and the stashed original stays
+## untouched. The probe journal is a file at its own path; the live journal
+## is never touched. The replay deletes the suite's own root backups (the
+## journaled inventory is empty); at this point the run created none.
+func _journal_replay_honors_stash_ownership() -> void:
+	print("")
+	print("--- journal replay honors stash ownership (PR #607 review) ---")
+	var dir := DirAccess.open("user://")
+	if not assert_true(dir != null, "fixture: user:// directory openable"):
+		return
+	# Start from a root without backups: the run's own cleanup already
+	# happened, so anything at root after replay would be a file replay
+	# created itself.
+	_delete_suite_backups()
+	# The interrupted run had already moved the backup into the stash before
+	# it died; the journal it left holds no backup inventory.
+	_clear_probe_fixtures()
+	if not assert_true(dir.make_dir(PROBE_STASH_DIR_NAME) == OK,
+			"fixture: probe stash directory created"):
+		return
+	_write_text("user://%s/%s" % [PROBE_STASH_DIR_NAME, PROBE_FILE_NAME],
+			"stashed original bytes")
+	var probe_journal := OS.get_temp_dir().path_join(
+			"windowstead-test-dock-side-replay-probe.json")
+	var journal_file := FileAccess.open(probe_journal, FileAccess.WRITE)
+	if not assert_true(journal_file != null, "probe journal file writable"):
+		_clear_probe_fixtures()
+		return
+	journal_file.store_string(JSON.stringify({
+		"save": "SAVE-TRAMPLED-BY-INTERRUPTED-RUN",
+		"settings": false,
+		"undo": false,
+		"undo_stage": false,
+		"backups": {},
+	}))
+	journal_file.close()
+	_recover_pending_user_data(probe_journal)
+	assert_eq(_read_text(SAVE_PATH), "SAVE-TRAMPLED-BY-INTERRUPTED-RUN",
+			"replay restored the journaled player files")
+	assert_true(_backup_file_names(dir).is_empty(),
+			"replay created no backup file at the root")
+	assert_eq(_read_text("user://%s/%s" % [PROBE_STASH_DIR_NAME, PROBE_FILE_NAME]),
+			"stashed original bytes",
+			"the stashed backup stayed in the stash, untouched")
+	assert_false(FileAccess.file_exists(probe_journal),
+			"the probe journal was consumed")
+	_clear_probe_fixtures()
+
+
 ## Remove every probe fixture (root file and probe stash with contents) so an
 ## interrupted run cannot strand them. Touches only probe-owned paths — never
 ## player data or the real stash.
@@ -531,12 +592,11 @@ func _backup_file_names(dir: DirAccess) -> Array[String]:
 
 ## Move every pre-existing backup into a subdirectory list_backups() cannot
 ## see, instead of deleting it. run_tests has already returned any stash
-## leftovers to the root before the capture (so the crash-recovery journal
-## accounts for them), so this only stashes. Returns false when a backup could
-## not be stashed — e.g. a collision with a differing leftover the return kept
-## — and the caller must then refuse to run rather than overwrite either copy.
-## A failed stash rolls back the moves it already made, so the root inventory
-## is exactly what the capture journaled (PR #607 review).
+## leftovers to the root, so this only stashes. Returns false when a backup
+## could not be stashed — e.g. a collision with a differing leftover the
+## return kept — and the caller must then refuse to run rather than overwrite
+## either copy. A failed stash rolls back the moves it already made, leaving
+## the root inventory exactly as it found it (PR #607 review).
 func _stash_preexisting_backups(stash_dir_name := STASH_DIR_NAME) -> bool:
 	var dir := DirAccess.open("user://")
 	if dir == null:
