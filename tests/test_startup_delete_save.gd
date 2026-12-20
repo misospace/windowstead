@@ -688,6 +688,8 @@ func _delete_live_save_demands_a_verified_fingerprint() -> void:
 		"delete_live_save removes the save matching the expected fingerprint")
 	assert_false(FileAccess.file_exists(SAVE_PATH),
 		"the verified delete removes the save")
+	assert_eq(_staging_leftovers().size(), 0,
+		"the compare-and-delete leaves no staging file behind")
 
 
 ## Put the session in a known startup state: bottom anchor, no colony in
@@ -715,10 +717,19 @@ func _autoload_game_state() -> Node:
 ## chmod the live save to 000 (exists but unreadable) or back to 644. The
 ## unreadable file is how a desktop save exists with no verifiable fingerprint;
 ## removal needs no read permission, which is exactly what the Delete Save
-## guard must not exploit. Returns false where chmod is unavailable.
+## guard must not exploit. Returns false where the requested readability is
+## not in force: Windows chmod only maps to the read-only attribute, so exit 0
+## alone does not prove unreadability, and a scenario left running on a
+## "unreadable" file that still reads would assert against the wrong branch.
+## A verification failure restores 644 so no cleanup inherits a restricted file.
 func _chmod_save(readable: bool) -> bool:
 	var mode := "644" if readable else "000"
-	return OS.execute("chmod", [mode, ProjectSettings.globalize_path(SAVE_PATH)]) == 0
+	if OS.execute("chmod", [mode, ProjectSettings.globalize_path(SAVE_PATH)]) != 0:
+		return false
+	if (FileAccess.open(SAVE_PATH, FileAccess.READ) != null) == readable:
+		return true
+	OS.execute("chmod", ["644", ProjectSettings.globalize_path(SAVE_PATH)])
+	return false
 
 
 ## Delete only the backup files the suite itself wrote. The developer's
@@ -821,6 +832,23 @@ func _events_mention(needle: String) -> bool:
 		if entry is Dictionary and String(entry.get("text", "")).find(needle) != -1:
 			return true
 	return false
+
+
+## Compare-and-delete should never leave its "windowstead.save.deleting*"
+## staging names behind.
+func _staging_leftovers() -> Array[String]:
+	var leftovers: Array[String] = []
+	var dir := DirAccess.open("user://")
+	if dir == null:
+		return leftovers
+	dir.list_dir_begin()
+	var entry := dir.get_next()
+	while entry != "":
+		if entry.begins_with("windowstead.save.deleting"):
+			leftovers.append(entry)
+		entry = dir.get_next()
+	dir.list_dir_end()
+	return leftovers
 
 
 func _read_text(path: String) -> String:

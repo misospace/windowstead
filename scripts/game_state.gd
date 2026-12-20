@@ -127,6 +127,7 @@ var _backup_counter := 0
 # (undo_restore_backup). While set, main.gd's load gates treat a rejection as
 # "the restore failed" and revert the disk from the undo snapshot (issue #525).
 var _restore_pending := false
+var _delete_staging_counter := 0
 
 func _ready() -> void:
 	if _os_has_feature_hook.call("web"):
@@ -837,12 +838,14 @@ func clear_game() -> void:
 ## #594 backup gate blocks New Game and the save cannot be snapshotted.
 ## Backups and settings stay on disk. The undo slot is restore staging for
 ## this exact save, so a deleted colony discards it too (issue #525).
-## expected_fingerprint binds the removal to the save a caller verified:
-## the fingerprint is re-read at the moment of removal and must match, so
-## a replacement that lands after the caller's check is not deleted. An
-## existing save with no readable identity ("" on desktop) is never
-## removed (PR #599 review). Returns false, with every file untouched,
-## when the save could not be removed.
+## expected_fingerprint binds the removal to the save a caller verified.
+## Desktop removal is compare-and-delete: the file is renamed to a staging
+## name first, so the identity is checked on the exact file about to be
+## unlinked and any replacement that landed after the caller's check is
+## renamed back untouched. Web re-checks in the same synchronous sequence
+## that performs the removal. An existing save with no readable identity
+## ("" on desktop) is never removed (PR #599 review). Returns false, with
+## every file untouched, when the save could not be removed.
 func delete_live_save(expected_fingerprint: String) -> bool:
 	if live_save_fingerprint() != expected_fingerprint \
 			or (expected_fingerprint.is_empty() and has_live_save()):
@@ -850,13 +853,32 @@ func delete_live_save(expected_fingerprint: String) -> bool:
 	if use_local_storage:
 		_local_storage_remover.call(SAVE_KEY)
 	elif FileAccess.file_exists(SAVE_PATH):
-		if DirAccess.remove_absolute(ProjectSettings.globalize_path(SAVE_PATH)) != OK:
+		if not _remove_verified_save(expected_fingerprint):
 			return false
 	if has_live_save():
 		return false
 	clear_restore_undo()
 	_restore_pending = false
 	return true
+
+## Rename is atomic, so verifying the fingerprint after moving the save to a
+## staging name binds the unlink to the identity instead of racing it; the
+## web branch needs none of this because tabs serialize localStorage writes
+## around this synchronous call sequence (PR #599 review).
+func _remove_verified_save(expected_fingerprint: String) -> bool:
+	_delete_staging_counter += 1
+	var save_path := ProjectSettings.globalize_path(SAVE_PATH)
+	var staging := "%s.deleting-%d-%d" % [save_path, Time.get_ticks_msec(), _delete_staging_counter]
+	# Refuse rather than clobber a leftover that another process may be staging.
+	if FileAccess.file_exists(staging):
+		return false
+	if DirAccess.rename_absolute(save_path, staging) != OK:
+		return false
+	if FileAccess.get_md5(staging) != expected_fingerprint:
+		if DirAccess.rename_absolute(staging, save_path) != OK:
+			push_warning("Verified delete aborted; %s could not be renamed back and stays at %s" % [save_path, staging])
+		return false
+	return DirAccess.remove_absolute(staging) == OK
 
 
 # ── Timestamped backup / restore ─────────────────────────────────────────────

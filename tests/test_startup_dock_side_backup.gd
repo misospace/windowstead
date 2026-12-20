@@ -72,6 +72,7 @@ func run_tests() -> void:
 	await _new_game_blocked_when_backup_fails()
 	await _orientation_change_blocked_when_backup_fails()
 	await _new_game_on_web_blocks_when_payload_is_corrupt()
+	await _new_game_blocks_when_only_the_identity_saw_the_save()
 	await _new_game_cancels_when_the_save_changes_during_backup()
 	await _orientation_change_cancels_when_the_save_changes_during_backup()
 	await _bootstrap_refuses_a_save_replaced_during_the_build()
@@ -364,6 +365,59 @@ func _new_game_on_web_blocks_when_payload_is_corrupt() -> void:
 	await process_frame
 	assert_true(main.game_active,
 		"new game proceeds once the corrupt web slot is deleted")
+
+	_restore_web_hooks(autoload_state, prior_use, prior_reader, prior_writer, prior_remover)
+
+
+## (PR #599 review) Presence and identity are read separately, so a writer can
+## land between them and be seen by only one observation. New Game must treat
+## either observation seeing a save as "backup was mandatory": an empty backup
+## over a save the identity read observed is a failed snapshot, not a first
+## run, and the reset blocks with the escape bound to that save.
+func _new_game_blocks_when_only_the_identity_saw_the_save() -> void:
+	print("")
+	print("--- new game blocks when only the identity read saw the save (PR #599 review) ---")
+	_reset_session("bottom")
+	var autoload_state := _autoload_game_state()
+	var prior_use: bool = autoload_state.use_local_storage
+	var prior_reader: Callable = autoload_state._local_storage_reader
+	var prior_writer: Callable = autoload_state._local_storage_writer
+	var prior_remover: Callable = autoload_state._local_storage_remover
+	var colony := _previous_colony_save()
+	var reads := {"count": 0}
+	var writes := {"count": 0}
+	autoload_state.use_local_storage = true
+	# The presence read sees an empty slot; every later read sees the live
+	# save, reproducing a writer landing inside the gate's observation window.
+	autoload_state._local_storage_reader = func(key: String) -> Variant:
+		if key != autoload_state.SAVE_KEY:
+			return {}
+		reads["count"] += 1
+		return {} if int(reads["count"]) == 1 else colony
+	# Every write fails, so backing up the live save is a quota failure.
+	autoload_state._local_storage_writer = func(_key: String, _payload: String) -> bool:
+		writes["count"] += 1
+		return false
+	autoload_state._local_storage_remover = func(_key: String) -> void:
+		pass
+
+	main.show_startup_menu()
+	main.select_startup_anchor("bottom")
+	main._on_startup_new_game()
+	await process_frame
+
+	assert_false(main.game_active,
+		"a failed backup seen only by the identity read still blocks new game")
+	assert_true(_events_mention("could not be backed up"),
+		"the identity-only block surfaces the backup-failure notice")
+	assert_true(main.startup_delete_button.visible,
+		"the identity-only block reveals the Delete Save escape")
+	assert_eq(main._delete_save_fingerprint, JSON.stringify(colony),
+		"the escape binds to the save the identity read observed")
+	assert_true(int(writes["count"]) > 0,
+		"the reset attempted the backup it was required to make")
+	assert_true(int(reads["count"]) >= 2,
+		"fixture: presence read before identity and saw the empty slot")
 
 	_restore_web_hooks(autoload_state, prior_use, prior_reader, prior_writer, prior_remover)
 

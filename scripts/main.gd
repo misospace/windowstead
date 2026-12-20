@@ -328,12 +328,14 @@ func position_startup_panel() -> void:
 		_center_overlay(startup_panel, 316.0)
 
 func _on_startup_new_game() -> void:
-	# Check has_live_save() before the copy: an empty backup_save() also means
-	# "no prior save", so a failed snapshot must not erase a live colony (#178, #594).
+	# An empty backup_save() also means "no prior save". Presence and identity
+	# are separate observations and a writer can land between them, so either
+	# one seeing a save makes an empty backup a failed snapshot to block on
+	# rather than a first run to proceed through (#178, #594, PR #599 review).
 	var had_live_save := GameState.has_live_save()
 	var fingerprint_before := GameState.live_save_fingerprint()
 	var backup_path: String = GameState.backup_save()
-	if had_live_save and backup_path.is_empty():
+	if backup_path.is_empty() and (had_live_save or not fingerprint_before.is_empty()):
 		# Latch persist() off: the colony may hold unsaved progress, and the
 		# quit flush must not write it over this un-backable save.
 		_reset_gate_blocked = true
@@ -1336,12 +1338,13 @@ func _on_dock_side_selected(index: int) -> void:
 	var chosen_anchor := dock_anchor_from_option(index)
 	var crossing_family := previous_family != LayoutMath.anchor_family_from_dock_anchor(chosen_anchor)
 	if crossing_family:
-		# Check has_live_save() before the copy: an empty backup_save() also means
-		# "no prior save", so a failed snapshot must not erase a live colony (#178, #515, #594).
+		# Same gate as New Game: either observation seeing a save makes an
+		# empty backup a failed snapshot to block on, never a first run to
+		# erase over (#178, #515, #594, PR #599 review).
 		var had_live_save := GameState.has_live_save()
 		var fingerprint_before := GameState.live_save_fingerprint()
 		var backup_path: String = GameState.backup_save()
-		if had_live_save and backup_path.is_empty():
+		if backup_path.is_empty() and (had_live_save or not fingerprint_before.is_empty()):
 			if GameState.live_save_fingerprint() != fingerprint_before:
 				# The slot changed while the snapshot was failing: binding the
 				# escape to a re-read fingerprint could approve deleting a save
