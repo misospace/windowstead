@@ -23,6 +23,16 @@ const MAX_BACKUPS := 5
 const UNDO_SAVE_KEY := "windowstead-save-v2-undo"
 const UNDO_SAVE_PATH := "user://windowstead-undo.save"
 
+# Staging slot for the pre-restore snapshot (issue #595). restore_backup()
+# writes the live save here FIRST and only promotes it into UNDO_SAVE_*
+# after the restore write lands, so a failed replace can never bury the
+# previous undo snapshot under a half-captured one. Also outside
+# BACKUP_PREFIX / BACKUP_STORAGE_KEY. restore_backup() drops it once
+# consumed, except when a failed promotion leaves it as the only copy of
+# the replaced save (recoverable like the ".old" siblings of issue #534).
+const UNDO_STAGE_KEY := "windowstead-save-v2-undo-stage"
+const UNDO_STAGE_PATH := "user://windowstead-undo-stage.save"
+
 # Prefix for path-routed localStorage slots. The empty path keeps using
 # SAVE_KEY so existing web saves load unchanged; any non-empty path maps to a
 # distinct slot so save_game/load_game honor `path` on web exactly as the
@@ -1112,16 +1122,20 @@ func list_backups() -> Array[String]:
 	return _sorted_backup_names(names)
 
 func restore_backup(path: String = "") -> String:
-	"""Restore from a backup, keeping the overwrite undoable (issue #525).
+	"""Restore from a backup, keeping the overwrite undoable (issues #525, #595).
 
 	`path` selects a specific backup from list_backups(); an empty path
-	restores the latest. Before the live save is overwritten it is copied
-	into the dedicated undo slot, so a restore can itself be undone with
-	undo_restore_backup() without the snapshot displacing the newest entry
-	of list_backups(). A second restore overwrites the undo slot, so only
-	the most recent restore is undoable.
+	restores the latest. Before the live save is overwritten it is captured
+	into a staging slot, and only a restore whose write actually landed
+	promotes that capture into the dedicated undo slot. A restore can then
+	be undone with undo_restore_backup() without the snapshot displacing
+	the newest entry of list_backups(), and — issue #595 — a restore whose
+	live-save replacement FAILS leaves the previous undo snapshot exactly
+	as it was instead of burying it under the new capture. A second
+	successful restore overwrites the undo slot, so only the most recent
+	restore is undoable.
 
-	A live save that cannot be snapshotted aborts the restore — overwriting
+	A live save that cannot even be staged aborts the restore — overwriting
 	progress with no way back is exactly what this flow promises not to do.
 	With no live save there is nothing to lose, so the restore proceeds
 	(clear_game + restore recovery, issue #404).
@@ -1139,16 +1153,24 @@ func restore_backup(path: String = "") -> String:
 		source = path
 	if source.is_empty():
 		return ""
-	# One probe answers both questions: was there a live save, and did the
-	# snapshot land. A live save whose snapshot failed aborts the restore
-	# before touching the live save (same preserve-on-failure bias as
-	# issue #421); no live save means there is nothing to lose, so the
-	# restore proceeds unarmed.
-	var probe := _snapshot_live_save()
-	var found := bool(probe.found)
-	var snapshot := String(probe.snapshot)
-	if found and snapshot.is_empty():
-		return ""
+	# Stage the pre-restore capture before anything can clobber it, but do
+	# not touch the undo slot yet (issue #595). A live save that will not
+	# stage aborts the restore before touching the live save (same
+	# preserve-on-failure bias as issue #421); no live save means there is
+	# nothing to lose, so the restore proceeds unarmed.
+	var staged := false
+	var staged_json := ""
+	if use_local_storage:
+		var live := _read_storage_payload(SAVE_KEY)
+		if not live.is_empty():
+			staged_json = JSON.stringify(live)
+			staged = bool(_local_storage_writer.call(UNDO_STAGE_KEY, staged_json))
+			if not staged:
+				return ""
+	elif FileAccess.file_exists(SAVE_PATH):
+		staged = _copy_file(SAVE_PATH, UNDO_STAGE_PATH)
+		if not staged:
+			return ""
 	var restored := ""
 	if use_local_storage:
 		var payloads := _load_web_backups()
@@ -1158,14 +1180,34 @@ func restore_backup(path: String = "") -> String:
 				restored = source
 	elif _copy_file(String(source), SAVE_PATH):
 		restored = String(source)
-	# Only a restore that actually landed AND captured the pre-restore save
-	# can be reverted; a failed restore or a no-live-save restore arms
-	# nothing. A landed restore that arms nothing also drops any
-	# pre-existing slot, so a stale snapshot from an earlier flow can
-	# never survive into a later restore (issue #525).
-	var armed := not restored.is_empty() and not snapshot.is_empty()
-	if not restored.is_empty() and not armed:
-		clear_restore_undo()
+	if restored.is_empty():
+		# The failed restore has not earned the undo slot: drop only the
+		# staging capture and leave any previous snapshot untouched
+		# (issue #595).
+		_discard_undo_staging()
+		_restore_pending = false
+		return ""
+	# Only a restore that actually landed AND published the pre-restore
+	# capture can be reverted; a no-live-save restore arms nothing. A
+	# landed restore that arms nothing — no capture, or a promotion that
+	# failed after the restore wrote — also drops any pre-existing slot,
+	# so a stale snapshot from an earlier flow can never survive into a
+	# later restore (issue #525).
+	var armed := false
+	if staged:
+		if use_local_storage:
+			armed = bool(_local_storage_writer.call(UNDO_SAVE_KEY, staged_json))
+		else:
+			armed = _copy_file(UNDO_STAGE_PATH, UNDO_SAVE_PATH)
+	if armed or not staged:
+		_discard_undo_staging()
+	if not armed:
+		# A failed promotion keeps the staged capture: after the landed
+		# restore it is the only copy of the replaced save, recoverable
+		# until the next restore supersedes it or clear_restore_undo()
+		# drops it with the colony (same rule as the ".old" siblings of
+		# issue #534).
+		_clear_undo_slot()
 	_restore_pending = armed
 	return restored
 
@@ -1175,9 +1217,11 @@ func restore_backup(path: String = "") -> String:
 func snapshot_for_restore() -> String:
 	return String(_snapshot_live_save().snapshot)
 
-## Single live-save probe shared by snapshot_for_restore() and
-## restore_backup(): {found: whether a live save exists, snapshot: the
-## undo slot path/key when the capture succeeded, else ""}.
+## Live-save probe behind snapshot_for_restore(): {found: whether a live
+## save exists, snapshot: the undo slot path/key when the capture
+## succeeded, else ""}. restore_backup() stages through UNDO_STAGE_*
+## instead so a failed replace cannot displace the previous snapshot
+## (issue #595).
 func _snapshot_live_save() -> Dictionary:
 	if use_local_storage:
 		var stored := _read_storage_payload(SAVE_KEY)
@@ -1234,10 +1278,27 @@ func clear_restore_pending() -> void:
 ## pre-restore snapshot can never be applied over the next colony
 ## (issue #525).
 func clear_restore_undo() -> void:
+	_clear_undo_slot()
+	_discard_undo_staging()
+
+func _clear_undo_slot() -> void:
 	if use_local_storage:
 		_local_storage_remover.call(UNDO_SAVE_KEY)
 	if FileAccess.file_exists(UNDO_SAVE_PATH):
 		DirAccess.remove_absolute(ProjectSettings.globalize_path(UNDO_SAVE_PATH))
+
+## Drops the pre-restore staging slot (issue #595) without touching the
+## undo slot or the live save. restore_backup() calls it whenever the
+## capture was consumed or never existed, and clear_restore_undo() calls
+## it so a file left by an interrupted restore cannot outlive the colony.
+## The abort paths deliberately do NOT call it: a staging slot found
+## there can only be a promoted-failure recovery copy (kept on purpose)
+## or a crash leftover that the next staging overwrites.
+func _discard_undo_staging() -> void:
+	if use_local_storage:
+		_local_storage_remover.call(UNDO_STAGE_KEY)
+	if FileAccess.file_exists(UNDO_STAGE_PATH):
+		DirAccess.remove_absolute(ProjectSettings.globalize_path(UNDO_STAGE_PATH))
 
 func validate_backup(backup: String) -> Dictionary:
 	"""Read one listed backup (desktop path or web key) and run it through the

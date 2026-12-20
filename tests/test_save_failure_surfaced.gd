@@ -570,15 +570,17 @@ func flow_cold_restore_rejection_notices_reach_drawer() -> void:
 	assert_eq(_save_call_count, 0, "a rejected restore never reaches the save path")
 
 	# Case B: a backup that passes both load gates, but restoring it would
-	# need the live-save snapshot (issue #525), and the undo-slot write
-	# fails — GameState aborts BEFORE overwriting the live save, and the
-	# second rejection must surface from a cold {} state as well.
+	# need the live-save snapshot (issue #525), and the staging write for
+	# that snapshot fails — GameState aborts BEFORE overwriting the live
+	# save (issue #595 stages first, so the abort gate is the staging
+	# write), and the second rejection must surface from a cold {} state
+	# as well.
 	main.state = {}
 	var live_save_text := JSON.stringify(_restore_fixture_save(9))
 	_fake_ls[GameStateScript.BACKUP_STORAGE_KEY] = JSON.stringify(
 		{"windowstead-backup-zz_valid": _restore_fixture_save(7)})
 	_fake_ls[GameStateScript.SAVE_KEY] = live_save_text
-	_fake_fail_write_keys[GameStateScript.UNDO_SAVE_KEY] = true
+	_fake_fail_write_keys[GameStateScript.UNDO_STAGE_KEY] = true
 	main._confirm_restore_backup()
 	assert_true(
 		_events_contain(main.state.get("events", []), "could not be read"),
