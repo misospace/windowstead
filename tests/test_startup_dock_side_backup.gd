@@ -27,8 +27,9 @@ extends "res://tests/test_case.gd"
 ## after stashing with the journal flagged stash-owned so crash replay never
 ## touches backups, foreign backups are quarantined out of production
 ## pruning's view while a backup-creating action runs (with their leftovers
-## returned at startup), and probe fixtures reserve fresh names instead of
-## writing fixed ones (PR #607 review).
+## returned at startup), probe fixtures reserve fresh names instead of
+## writing fixed ones, and cleanup touches only suite-owned files (PR #607
+## review).
 
 const SAVE_PATH := "user://windowstead.save"
 const SETTINGS_PATH := "user://windowstead.settings"
@@ -129,6 +130,7 @@ func run_tests() -> void:
 	await _zero_byte_user_files_restore_verbatim()
 	_stash_return_resolves_root_collision()
 	_stash_refusal_rolls_back_partial_moves()
+	_probe_cleanup_leaves_foreign_entries_alone()
 	_journal_replay_honors_stash_ownership()
 	_cleanup_keeps_backups_the_suite_did_not_create()
 	await _backup_creation_cannot_prune_foreign_backups()
@@ -589,8 +591,40 @@ func _stash_refusal_rolls_back_partial_moves() -> void:
 	assert_eq(_read_text("user://%s" % PROBE_FILE_NAME), "a different root file",
 		"a reappeared root file is not overwritten by the rollback")
 	assert_eq(_read_text("user://%s/%s" % [PROBE_STASH_DIR_NAME, PROBE_FILE_NAME]), "stashed original",
-		"the stashed copy stays in the stash when the root file reappeared")
+			"the stashed copy stays in the stash when the root file reappeared")
 	_clear_probe_fixtures()
+
+
+## Probe fixture cleanup owns only its own files (PR #607 review): an entry a
+## developer placed in the probe stash directory survives the cleanup, and the
+## directory is left in place rather than emptied underneath it.
+func _probe_cleanup_leaves_foreign_entries_alone() -> void:
+	print("")
+	print("--- probe cleanup leaves foreign entries alone (PR #607 review) ---")
+	var dir := DirAccess.open("user://")
+	if not assert_true(dir != null, "fixture: user:// directory openable"):
+		return
+	_clear_probe_fixtures()
+	if not assert_true(dir.make_dir(PROBE_STASH_DIR_NAME) == OK,
+			"fixture: probe stash directory created"):
+		return
+	var foreign_entry := "foreign stash entry.txt"
+	_write_text("user://%s/%s" % [PROBE_STASH_DIR_NAME, foreign_entry], "not the suite's")
+	_write_text("user://%s/%s" % [PROBE_STASH_DIR_NAME, PROBE_FILE_NAME], "the suite's own")
+	_write_text("user://%s" % PROBE_FILE_NAME, "the suite's own at the root")
+	_clear_probe_fixtures()
+	assert_eq(_read_text("user://%s/%s" % [PROBE_STASH_DIR_NAME, foreign_entry]), "not the suite's",
+			"a foreign probe stash entry survives the fixture cleanup")
+	assert_false(FileAccess.file_exists("user://%s" % PROBE_FILE_NAME),
+			"the suite's own root fixture is removed")
+	assert_false(FileAccess.file_exists("user://%s/%s" % [PROBE_STASH_DIR_NAME, PROBE_FILE_NAME]),
+			"the suite's own stash fixture is removed")
+	assert_true(DirAccess.open("user://%s" % PROBE_STASH_DIR_NAME) != null,
+			"a directory still holding a foreign entry is left in place")
+	var stash := DirAccess.open("user://%s" % PROBE_STASH_DIR_NAME)
+	if stash != null:
+		stash.remove(foreign_entry)
+	dir.remove(PROBE_STASH_DIR_NAME)
 
 
 ## Crash shape the suite must survive (PR #607 review): an interrupted run
@@ -823,7 +857,11 @@ func _quarantine_recovery_returns_leftovers_and_reports_incomplete() -> void:
 	assert_false(_return_isolated_backups(),
 		"an unexpected quarantine entry makes the return incomplete")
 	assert_eq(_read_text("user://%s/not-a-backup.txt" % ISOLATION_DIR_NAME), "unrelated file",
-		"the unexpected entry is left exactly where it was")
+			"the unexpected entry is left exactly where it was")
+	assert_false(_restore_isolated_backups(),
+			"the teardown restore also refuses an unexpected entry")
+	assert_eq(_read_text("user://%s/not-a-backup.txt" % ISOLATION_DIR_NAME), "unrelated file",
+			"the teardown restore also leaves the unexpected entry in place")
 	# The teardown restore reports completeness the same way: with the
 	# unexpected entry gone but the root name still occupied, it stays
 	# incomplete; once the reappeared file is cleared, the isolated copy
@@ -843,9 +881,12 @@ func _quarantine_recovery_returns_leftovers_and_reports_incomplete() -> void:
 	_delete_probe_backup_if_mine(leftover_name, leftover_text)
 
 
-## Remove every probe fixture (root file and probe stash with contents) so an
-## interrupted run cannot strand them. Touches only probe-owned paths — never
-## player data or the real stash.
+## Remove the suite's probe fixtures (the root probe file and its own file
+## inside the probe stash) so an interrupted run cannot strand them. Entries
+## the suite did not create stay exactly where they are, and a directory that
+## still holds them is left in place rather than emptied underneath a foreign
+## file (PR #607 review). Touches only probe-owned paths — never player data
+## or the real stash.
 func _clear_probe_fixtures() -> void:
 	var dir := DirAccess.open("user://")
 	if dir == null:
@@ -857,15 +898,11 @@ func _clear_probe_fixtures() -> void:
 		dir.remove(PROBE_STASH_DIR_NAME)
 		return
 	var stash := DirAccess.open("user://%s" % PROBE_STASH_DIR_NAME)
-	if stash != null:
-		stash.list_dir_begin()
-		var entry := stash.get_next()
-		while entry != "":
-			if not stash.current_is_dir():
-				stash.remove(entry)
-			entry = stash.get_next()
-		stash.list_dir_end()
-		dir.remove(PROBE_STASH_DIR_NAME)
+	if stash == null:
+		return
+	stash.remove(PROBE_FILE_NAME)
+	if dir.remove(PROBE_STASH_DIR_NAME) != OK:
+		print("probe note: %s holds entries the suite did not create; leaving the directory in place" % PROBE_STASH_DIR_NAME)
 
 
 ## Reserve a backup-prefixed name that exists neither at the root nor in the
@@ -1036,9 +1073,11 @@ func _isolate_foreign_backups() -> bool:
 ## Move every isolated backup back to the root and remove the isolation
 ## directory. Returns false when a name that reappeared at the root keeps
 ## its file (the isolated copy stays, reported, never overwritten — the
-## same collision rule the stash return follows) or the directory cannot be
-## freed: the caller must surface the incomplete return, because files still
-## in the directory are backups the game cannot see (PR #607 review).
+## same collision rule the stash return follows), an entry without the
+## backup prefix stays in place (the same validation the startup quarantine
+## return follows), or the directory cannot be freed: the caller must
+## surface the incomplete return, because files still in the directory are
+## backups the game cannot see (PR #607 review).
 func _restore_isolated_backups() -> bool:
 	var dir := DirAccess.open("user://")
 	if dir == null:
@@ -1056,7 +1095,12 @@ func _restore_isolated_backups() -> bool:
 	var entry := iso.get_next()
 	while entry != "":
 		if not iso.current_is_dir():
-			if FileAccess.file_exists("user://%s" % entry):
+			if not entry.begins_with(BACKUP_PREFIX):
+				# Not the suite's to relocate: an unexpected entry stays in
+				# place and the return reports incomplete (PR #607 review).
+				print("ISOLATION NOTE: unexpected entry %s; leaving it in place" % entry)
+				complete = false
+			elif FileAccess.file_exists("user://%s" % entry):
 				print("ISOLATION NOTE: %s reappeared at the root; keeping the isolated copy" % entry)
 				complete = false
 			elif iso.rename(entry, "../%s" % entry) != OK:
