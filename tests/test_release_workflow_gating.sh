@@ -18,7 +18,9 @@
 #    anything until every one of them is present — and then verifies all four
 #    assets on the release by content digest against this run's staged
 #    archives (#603), gating on whether the release was already complete
-#    before the run.
+#    before the run. When the upload step exited before exporting that
+#    snapshot, verification reports its skipped verdict instead of blaming an
+#    untouched release for this run's bytes.
 # 7. Permissions are job-scoped (#446): the workflow level grants no
 #    contents:write, validate and the export jobs run with contents:read, and
 #    publish alone holds contents:write.
@@ -858,6 +860,29 @@ assert_state "unlistable release refuses upload" "${ALL_ASSETS[@]}"
 if grep -qF 'release upload' "$SIM/log"; then
   fail "the step uploaded to a release whose existing assets it could not list"
 fi
+grep -qF 'exited before exporting complete_before' "$SIM/stdout" \
+  || fail "unlistable release: verification did not report that it skipped its verdict"
+if grep -qF 'aborting publish' "$SIM/stdout"; then
+  fail "unlistable release: verification blamed an untouched release for this run's staged builds"
+fi
 echo "OK: an unlistable release is refused before any upload touches it"
+
+# A missing staged archive stops the upload step before it snapshots the
+# release; verification must report its skipped verdict rather than blame an
+# untouched release. Restores the archive it removes.
+rm "$SIM/build/assets/web/windowstead-web.zip"
+seed_state "${ALL_ASSETS[@]}"
+export FAKE_GH_UPLOAD_FAIL="" FAKE_GH_DETACH_ON_FAIL=0 FAKE_GH_VIEW_FAIL=0 FAKE_GH_STALE_SUCCESS=""
+run_publish_case "missing staged archive refuses upload" nonzero
+printf 'stub archive from this build: web\n' > "$SIM/build/assets/web/windowstead-web.zip"
+assert_state "missing staged archive refuses upload" "${ALL_ASSETS[@]}"
+grep -qF 'Staged release asset missing or empty' "$SIM/stdout" \
+  || fail "missing staged archive: the upload step did not name the missing archive"
+grep -qF 'exited before exporting complete_before' "$SIM/stdout" \
+  || fail "missing staged archive: verification did not report that it skipped its verdict"
+if grep -qF 'aborting publish' "$SIM/stdout"; then
+  fail "missing staged archive: verification blamed an untouched release for this run's staged builds"
+fi
+echo "OK: a missing staged archive fails the upload step and verification skips its verdict"
 
 echo "All release asset gating checks passed"

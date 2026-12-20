@@ -607,6 +607,13 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          # An empty complete_before means the upload step exited before the
+          # first upload, so the release is untouched and any digest verdict
+          # here could only contradict that failure.
+          if [ -z "${COMPLETE_BEFORE:-}" ]; then
+            echo "::warning::The upload step exited before exporting complete_before, so it uploaded nothing and left the release untouched — skipping the digest verdict; the upload step's error above is why this publish failed"
+            exit 0
+          fi
           RELEASE_ROWS="$(gh release view "${{ env.RELEASE_TAG }}" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[] | [.name, .digest // ""] | @tsv')"
           EXPECTED=(
             "windowstead-linux.zip"
