@@ -566,13 +566,14 @@ jobs:
                   fi
                 done
                 # Maintainer note: a keep-path repair can leave the tag serving
-                # two builds at once — archives this run replaced plus the ones
-                # the previous publish uploaded — and Verify release assets
-                # checks names only, so the release still reports complete.
+                # archives from more than one build — this run's replacements
+                # plus ones earlier publishes uploaded, possibly several builds
+                # after repeated repairs — and Verify release assets checks
+                # names only, so the release still reports complete.
                 # Treat the mixed-count warning as blocking: re-run Manual
                 # Release until the publish step succeeds end to end.
                 if [ "$THIS_RUN_UPLOADS" -gt 0 ]; then
-                  echo "::warning::$THIS_RUN_UPLOADS of ${#ASSETS[@]} archives on ${{ env.RELEASE_TAG }} now come from this run while the rest still come from the previously published build — re-run this workflow to a successful publish so the tag serves one consistent build"
+                  echo "::warning::$THIS_RUN_UPLOADS of ${#ASSETS[@]} archives on ${{ env.RELEASE_TAG }} now come from this run while the rest may come from one or more earlier builds — re-run this workflow to a successful publish so the tag serves one consistent build"
                 fi
                 return "$remaining"
               fi
