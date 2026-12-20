@@ -22,6 +22,9 @@ extends "res://tests/test_case.gd"
 #      array and redraws the event drawer, so the notice is never dropped
 #  11. (issue #540) the two pre-load restore rejections in
 #      _confirm_restore_backup surface the same way at the cold startup menu
+#  12. (issue #595 review) a failed restore that lost the live save
+#      re-applies its kept staging capture at the startup menu; one that
+#      left the live save intact never touches it
 # =============================================================================
 
 const GameStateScript := preload("res://scripts/game_state.gd")
@@ -46,6 +49,8 @@ func _startup_exit_probe_script() -> GDScript:
 	return load("res://tests/startup_exit_probe.gd")
 
 func run_tests() -> void:
+	var previous_user_data := capture_user_data()
+
 	# Autoloads are not running in --script mode — instantiate game_state.gd
 	# manually (same pattern as test_save_backup.gd).
 	var game_state_script := load("res://scripts/game_state.gd")
@@ -63,6 +68,8 @@ func run_tests() -> void:
 	flow_both_guards_reject_non_dictionary_resources()
 	await flow_cold_load_failure_notice_reaches_drawer()
 	await flow_cold_restore_rejection_notices_reach_drawer()
+	await flow_failed_restore_recovers_lost_live_save()
+	restore_user_data(previous_user_data)
 
 
 # ---------------------------------------------------------------------------
@@ -607,6 +614,101 @@ func flow_cold_restore_rejection_notices_reach_drawer() -> void:
 	_fake_ls = {}
 	_fake_fail_write_keys = {}
 	gs._save_game_hook = Callable(gs, "_save_game_impl")
+	main.free()
+
+
+# ---------------------------------------------------------------------------
+# Flow 12: (issue #595 review) _confirm_restore_backup is the only
+# production caller of restore_backup(), so it must surface the kept
+# capture, not just fail quietly: a replace double-failure leaves the
+# live save only in the .old sibling with its in-app copy in the staging
+# slot. A failure that leaves the live save intact must NOT re-apply a
+# capture over it.
+# ---------------------------------------------------------------------------
+
+func flow_failed_restore_recovers_lost_live_save() -> void:
+	print("\n=== Flow 12: a failed restore recovers a lost live save from the kept capture (issue #595 review) ===")
+	var gs: Node = root.get_node("GameState")
+	gs.clear_game()
+	var main: Node = load("res://scenes/main.tscn").instantiate()
+	root.add_child(main)
+	await process_frame
+	main.tick_timer.stop()
+	main.state = {}
+
+	gs.save_game(_restore_fixture_save(5))
+	var backup: String = gs.backup_save()
+	if not assert_true(not backup.is_empty(), "backup exists for the recovery flow"):
+		main.free()
+		return
+	gs.save_game(_restore_fixture_save(200))
+
+	# Case A: Windows-shaped replace double-failure (same shape as
+	# test_save_backup.gd flow 3g6): the live save ends absent, and the
+	# startup handler must re-apply the kept staging capture.
+	var save_stale := String(gs._copy_stale_path(String(gs.SAVE_PATH)))
+	var previous_os_hook: Callable = gs._os_has_feature_hook
+	gs._os_has_feature_hook = func(feature: String) -> bool: return feature == "windows"
+	var previous_rename: Callable = gs._rename_hook
+	# Fail exactly the two replace-arm renames (move-in, then rollback);
+	# the recovery copy the handler makes afterwards must pass.
+	var blocked := [0]
+	gs._rename_hook = func(from_path: String, to_path: String) -> int:
+		if to_path == String(gs.SAVE_PATH) and from_path != String(gs.SAVE_PATH) and blocked[0] < 2:
+			blocked[0] += 1
+			return ERR_FILE_CANT_WRITE
+		return gs._rename_file(from_path, to_path)
+	main._confirm_restore_backup()
+	assert_eq(blocked[0], 2, "the double failure blocked the move-in and the rollback renames")
+	gs._rename_hook = previous_rename
+	gs._os_has_feature_hook = previous_os_hook
+
+	assert_true(
+		_events_contain(main.state.get("events", []), "recovered from the pre-restore snapshot"),
+		"the double-failure recovery notice lands in state.events")
+	assert_true(
+		main.event_drawer_label.text.contains("recovered from the pre-restore snapshot"),
+		"the event drawer shows the recovery notice")
+	assert_eq(int(gs.load_game().get("tick", -1)), 200,
+		"the kept capture is re-applied over the lost live save")
+	assert_false(FileAccess.file_exists(String(gs.UNDO_STAGE_PATH)),
+		"the recovery consumed the staging capture")
+	assert_false(gs.restore_is_pending(), "the recovery leaves nothing pending")
+	GameStateScript._remove_if_exists(save_stale)
+
+	# Case B: a native replace that fails with the live save intact must
+	# keep the generic notice and leave both the live save and the kept
+	# capture alone — an intact save is never overwritten by a capture.
+	main.state = {}
+	var save_tmp := String(gs._copy_tmp_path(String(gs.SAVE_PATH)))
+	gs._rename_hook = func(from_path: String, to_path: String) -> int:
+		if from_path == save_tmp and to_path == String(gs.SAVE_PATH):
+			return ERR_FILE_CANT_WRITE
+		return gs._rename_file(from_path, to_path)
+	main._confirm_restore_backup()
+	gs._rename_hook = previous_rename
+
+	assert_true(
+		_events_contain(main.state.get("events", []), "could not be captured or overwritten"),
+		"the intact-save failure keeps the generic notice")
+	assert_false(
+		_events_contain(main.state.get("events", []), "recovered from"),
+		"an intact live save is never reported as recovered")
+	assert_eq(int(gs.load_game().get("tick", -1)), 200,
+		"the intact live save is untouched by the failed restore")
+	assert_true(FileAccess.file_exists(String(gs.UNDO_STAGE_PATH)),
+		"the failed restore keeps its staging capture")
+
+	# Leave no test colony, capture, or backup behind.
+	gs.clear_game()
+	var dir := DirAccess.open("user://")
+	if dir != null:
+		var file_name := dir.get_next()
+		while file_name != "":
+			if file_name.begins_with(GameStateScript.BACKUP_PREFIX):
+				dir.remove(file_name)
+			file_name = dir.get_next()
+		dir.list_dir_end()
 	main.free()
 
 

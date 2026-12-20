@@ -1201,7 +1201,9 @@ func restore_backup(path: String = "") -> String:
 		# so the capture is the only in-app copy (issue #595 review). If it
 		# overwrote a kept promotion-failure capture, the kept one goes
 		# back, so a failed restore never removes the previous undo
-		# snapshot (issue #595).
+		# snapshot (issue #595). The kept capture wins over this restore's
+		# because it is that save's only copy anywhere, while a destroyed
+		# live save still survives in the .old sibling.
 		if staged and not kept_stage.is_empty():
 			_write_stage_payload(kept_stage)
 		_restore_pending = false
@@ -1259,6 +1261,15 @@ func _snapshot_live_save() -> Dictionary:
 		return {"found": false, "snapshot": ""}
 	return {"found": true, "snapshot": UNDO_SAVE_PATH if _copy_file(SAVE_PATH, UNDO_SAVE_PATH) else ""}
 
+## Whether a live save exists to keep: the save file on desktop, a
+## readable payload on web. main.gd's restore-failure recovery gates on
+## this so a kept capture is only applied when the failed replace left
+## no live save behind (issue #595 review).
+func has_live_save() -> bool:
+	if use_local_storage:
+		return not _read_storage_payload(SAVE_KEY).is_empty()
+	return FileAccess.file_exists(SAVE_PATH)
+
 func has_restore_undo() -> bool:
 	"""Whether a pre-restore snapshot is available: in the undo slot, or
 	in the staging slot when a failed promotion or failed restore kept a
@@ -1280,6 +1291,9 @@ func has_restore_undo() -> bool:
 ## A kept capture survives a restart and is consumed on apply, so it can
 ## be offered again after a crash but never applied twice; the in-memory
 ## revert flag gates only the automatic load-gate revert, not this API.
+## Production callers: main.gd's load-gate revert (flag-gated) and
+## main.gd's restore-failure recovery, which re-applies a kept capture
+## immediately when the failed replace left no live save.
 ##
 ## This only rewrites the disk/storage side. A session with a running
 ## in-memory colony must reload the save afterwards (or exit), or its next
