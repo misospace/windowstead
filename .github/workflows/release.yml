@@ -647,7 +647,13 @@ jobs:
               continue
             fi
             release_digest="$(printf '%s\n' "$RELEASE_ROWS" | awk -F '\t' -v name="$expected" '$1 == name { print $2; exit }')"
-            release_digest="${release_digest#sha256:}"
+            case "$release_digest" in sha256:*) release_digest="${release_digest#sha256:}" ;; esac
+            # Only a bare sha256 hex is comparable here; a value naming another
+            # algorithm would be checked against the wrong hash, so treat it
+            # as absent and hash the downloaded bytes instead.
+            if [ -n "$release_digest" ] && ! printf '%s' "$release_digest" | grep -qE '^[0-9a-fA-F]{64}$'; then
+              release_digest=""
+            fi
             if [ ! -s "$staged" ]; then
               MISMATCHES+=("$expected cannot be verified against this run's build: staged archive $staged is missing or empty")
             else

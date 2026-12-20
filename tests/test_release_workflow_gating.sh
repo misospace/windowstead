@@ -824,6 +824,31 @@ grep -qF 'windowstead-web.zip exposes no content digest and could not be downloa
   || fail "an undownloadable digest-free asset did not fail verification"
 echo "OK: an undownloadable digest-free asset fails verification explicitly"
 
+# A listing digest naming another algorithm must not be compared against the
+# staged sha256: the downloaded bytes decide, so matching bytes keep a fresh
+# publish green instead of failing every asset spuriously.
+seed_state "windowstead-web.zip=sha512:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa=$SIM/build/assets/web/windowstead-web.zip"
+export FAKE_GH_UPLOAD_FAIL="" FAKE_GH_DETACH_ON_FAIL=0 FAKE_GH_VIEW_FAIL=0 FAKE_GH_STALE_SUCCESS="windowstead-web.zip"
+run_publish_case "foreign-algorithm digest with matching bytes" zero
+if grep -qF 'windowstead-web.zip serves different bytes than this run staged' "$SIM/stdout"; then
+  fail "foreign-algorithm digest with matching bytes: a non-sha256 listing value was compared against the staged sha256"
+fi
+if ! grep -qF 'release download' "$SIM/log"; then
+  fail "foreign-algorithm digest with matching bytes: verification did not hash the downloaded archive"
+fi
+grep -qF 'verified by content digest' "$SIM/stdout" \
+  || fail "foreign-algorithm digest with matching bytes did not report verification"
+echo "OK: a digest naming another algorithm falls back to hashing the downloaded archive"
+
+# The same unusable listing digest hiding an earlier build's bytes is still a
+# mix the download fallback must see and fail on a fresh release.
+seed_state "windowstead-web.zip=sha512:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa=$SIM/old-windowstead-web.zip"
+export FAKE_GH_UPLOAD_FAIL="" FAKE_GH_DETACH_ON_FAIL=0 FAKE_GH_VIEW_FAIL=0 FAKE_GH_STALE_SUCCESS="windowstead-web.zip"
+run_publish_case "foreign-algorithm digest over earlier bytes" nonzero
+grep -qF 'windowstead-web.zip serves different bytes than this run staged' "$SIM/stdout" \
+  || fail "foreign-algorithm digest over earlier bytes: the mix behind the unusable listing value went unnoticed"
+echo "OK: a foreign-algorithm digest cannot hide an earlier build's bytes"
+
 # When the pre-upload snapshot cannot be listed, the step must refuse to
 # upload at all instead of sweeping blind over a possibly-live release.
 seed_state "${ALL_ASSETS[@]}"
