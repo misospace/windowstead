@@ -959,8 +959,9 @@ func _journal_replay_honors_stash_ownership() -> void:
 	_write_text("user://%s/%s" % [probe_stash, stashed_name],
 			"stashed original bytes")
 	_note_probe_fixture("user://%s/%s" % [probe_stash, stashed_name])
-	var probe_journal := OS.get_temp_dir().path_join(
-			"windowstead-test-dock-side-replay-probe-%d.json" % OS.get_process_id())
+	# user:// is this run's exclusive fixture directory, so a fixed journal name
+	# cannot truncate or delete another run's or a developer's file (PR #607 review).
+	var probe_journal := "user://windowstead-test-dock-side-replay-probe.json"
 	var journal_file := FileAccess.open(probe_journal, FileAccess.WRITE)
 	if not assert_true(journal_file != null, "probe journal file writable"):
 		_clear_probe_fixtures()
@@ -1018,8 +1019,9 @@ func _journal_replay_preserves_backups_for_this_suite() -> void:
 	_note_probe_fixture("user://%s" % deleted_name)
 	_write_text("user://%s" % imported_name, "backup imported after the capture")
 	_note_probe_fixture("user://%s" % imported_name)
-	var probe_journal := OS.get_temp_dir().path_join(
-			"windowstead-test-dock-side-legacy-journal-%d.json" % OS.get_process_id())
+	# user:// is this run's exclusive fixture directory, so a fixed journal name
+	# cannot truncate or delete another run's or a developer's file (PR #607 review).
+	var probe_journal := "user://windowstead-test-dock-side-legacy-journal.json"
 	var journal_file := FileAccess.open(probe_journal, FileAccess.WRITE)
 	if not assert_true(journal_file != null, "probe journal file writable"):
 		return

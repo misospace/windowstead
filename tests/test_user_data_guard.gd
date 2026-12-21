@@ -270,8 +270,11 @@ func _restore_never_writes_through_a_link() -> void:
 	# backup, and the run left a dangling link at that name.
 	var journal_backups: Dictionary = captured["backups"]
 	journal_backups[link_backup] = "BACKUP-LINK"
-	var probe_journal := OS.get_temp_dir().path_join(
-			"windowstead-test-user-data-guard-link-probe-%d.json" % OS.get_process_id())
+	# The journal lives in the run's exclusive fixture directory: a fixed temp
+	# name could already hold a file, which WRITE would truncate and the replay
+	# then delete (PR #607 review).
+	var probe_journal := fixture_dir.path_join(
+			"windowstead-test-user-data-guard-link-probe.json")
 	var journal_file := FileAccess.open(probe_journal, FileAccess.WRITE)
 	if assert_true(journal_file != null, "probe journal file writable"):
 		journal_file.store_string(JSON.stringify(captured))
