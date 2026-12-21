@@ -345,12 +345,21 @@ func _restore_never_writes_into_a_directory() -> void:
 func _stash_owned_journal_leaves_backups_alone() -> void:
 	print("")
 	print("--- stash-owned journal leaves backups alone (issue #606) ---")
-	var probe_journal := OS.get_temp_dir().path_join(
+	# The probe journal lives inside an exclusively created fixture directory:
+	# a fixed temp name can already hold a file, or be shared by a concurrent
+	# run, and open(WRITE) would truncate it — then the replay would delete
+	# whatever occupied the path (PR #607 review).
+	var fixture_dir := _make_exclusive_temp_dir("windowstead-stash-owned-probe")
+	if not assert_true(not fixture_dir.is_empty(),
+			"fixture: fresh stash-owned probe directory created"):
+		return
+	var probe_journal := fixture_dir.path_join(
 			"windowstead-test-user-data-guard-stash-owned-probe.json")
 	_write_user_text(USER_SAVE_PATH, FIXTURE_SAVE)
 	_write_user_text(FIXTURE_BACKUP_A, "BACKUP-A")
 	var journal_file := FileAccess.open(probe_journal, FileAccess.WRITE)
 	if not assert_true(journal_file != null, "probe journal file writable"):
+		_remove_fixture_dir(fixture_dir)
 		return
 	journal_file.store_string(JSON.stringify({
 		"save": FIXTURE_SAVE,
@@ -376,6 +385,9 @@ func _stash_owned_journal_leaves_backups_alone() -> void:
 	assert_false(FileAccess.file_exists(probe_journal),
 			"the stash-owned journal is consumed")
 	_remove_user_path(FIXTURE_BACKUP_NEW)
+	# The replay consumed the journal, so the fixture directory is empty and
+	# frees cleanly; a directory holding entries this run did not create stays.
+	_remove_fixture_dir(fixture_dir)
 
 
 ## Crash shape: a suite died before its final restore, leaving its journal
