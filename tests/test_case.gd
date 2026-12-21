@@ -26,8 +26,11 @@ var suite_name := ""
 
 func _initialize() -> void:
 	# Any suite run — even one that never touches user:// — recovers a journal
-	# an interrupted run left behind (see the teardown guard below).
-	_recover_pending_user_data()
+	# an interrupted run left behind (see the teardown guard below). Suites
+	# that isolate user:// into a per-run directory skip it: the replay runs
+	# before that isolation and would apply to the live player data.
+	if _initialize_recovers_pending_journal():
+		_recover_pending_user_data()
 	if suite_name.is_empty():
 		suite_name = String(get_script().resource_path).get_file().get_basename()
 	await run_tests()
@@ -342,6 +345,19 @@ func _is_journal_capture_value(value: Variant) -> bool:
 	var value_type := typeof(value)
 	return value_type == TYPE_STRING or value_type == TYPE_NIL \
 			or (value_type == TYPE_BOOL and not value)
+
+
+## Suite hook: false when the suite redirects user:// into a per-run isolated
+## directory before any test action, so _initialize() must not run the startup
+## journal replay. That replay happens before the isolation and applies the
+## journal's save, settings, and undo slots to the LIVE player data: a journal
+## recording an absent save deletes a save created after the capture, even
+## when the suite then refuses to run. An isolating suite owns no live journal
+## — its capture is keyed to its isolated directory — so recovering a stale
+## journal against live data is a deliberate act, never a startup side effect
+## (PR #607 review).
+func _initialize_recovers_pending_journal() -> bool:
+	return true
 
 
 ## Suite hook: true when a startup journal replay must keep the backups that

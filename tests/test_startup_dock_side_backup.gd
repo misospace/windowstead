@@ -94,6 +94,18 @@ var _live_user_data_dir := ""
 var _isolated_user_data_dir := ""
 
 
+## This suite redirects user:// into a per-run isolated directory before any
+## test action, so the inherited startup journal replay must not run: it
+## applies a journal's save, settings, and undo to the developer's LIVE
+## directory before that isolation, and a journal recording an absent save
+## deletes a save created after the capture — even when this run then refuses
+## to start. The suite's own capture is keyed to its isolated directory, so it
+## never reads a live journal back; recovering a stale journal against live
+## data is a deliberate act this suite does not perform (PR #607 review).
+func _initialize_recovers_pending_journal() -> bool:
+	return false
+
+
 ## Startup replay must keep the backups that are on disk for this suite: it
 ## owns them byte-exactly, and a journal left by an interrupted run of an
 ## earlier version carries no stash-ownership flag — the shared replay would
@@ -111,10 +123,26 @@ func _finalize() -> void:
 
 
 func run_tests() -> void:
-	# The run's every write, move, and delete happens inside its isolated
-	# user data directory; the developer's live directory is never opened for
-	# writing, and a run that cannot prove the redirect refuses itself rather
-	# than fall back to it (PR #607 review).
+	# Live-directory recovery, before isolating: an interrupted run — or an
+	# earlier version of this suite that ran against the live directory — may
+	# have left the developer's backups hidden in the live stash or quarantine.
+	# This run redirects user:// to a fresh directory and would never see them,
+	# so return them to the live root now, where the game can see them. An
+	# incomplete return refuses the run rather than pass over a backup the game
+	# cannot see (PR #607 review).
+	if not _return_stashed_backups():
+		print("SETUP FAILED: stashed backups in the live directory could not be returned; refusing to run")
+		quit(1)
+		return
+	if not _return_isolated_backups():
+		print("SETUP FAILED: quarantined backups in the live directory could not be returned; refusing to run")
+		quit(1)
+		return
+
+	# Every test write, move, and delete happens inside the isolated user data
+	# directory created below; the developer's live directory sees only the
+	# backup return above, and a run that cannot prove the redirect refuses
+	# itself rather than fall back to the live directory (PR #607 review).
 	if not _enter_isolated_user_data():
 		print("SETUP FAILED: the isolated user data directory is unavailable; refusing to run")
 		quit(1)
