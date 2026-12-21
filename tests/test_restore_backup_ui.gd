@@ -24,8 +24,6 @@ extends "res://tests/test_case.gd"
 ## match BACKUP_PREFIX), and teardown moves them all back. The suite only
 ## ever deletes backup files it created itself.
 
-const SAVE_PATH := "user://windowstead.save"
-const SETTINGS_PATH := "user://windowstead.settings"
 const GameStateScript := preload("res://scripts/game_state.gd")
 ## Must NOT start with BACKUP_PREFIX, or list_backups() would still see it.
 const STASH_DIR_NAME := "restore_backup_ui_suite_stash"
@@ -38,10 +36,10 @@ var main: Node
 
 
 func run_tests() -> void:
-	var previous_save := _read_text(SAVE_PATH)
-	var previous_save_existed := FileAccess.file_exists(SAVE_PATH)
-	var previous_settings := _read_text(SETTINGS_PATH)
-	var previous_settings_existed := FileAccess.file_exists(SETTINGS_PATH)
+	# Recover a previous interrupted run's stash before taking the snapshot,
+	# so the shared guard also preserves those backups.
+	_return_stashed_backups()
+	var previous_user_data := capture_user_data()
 
 	game_state = root.get_node("GameState")
 
@@ -52,6 +50,8 @@ func run_tests() -> void:
 	# suite refuses to run rather than risk deleting them (issue #521 review).
 	if not _stash_preexisting_backups():
 		print("SETUP FAILED: developer backups could not be stashed; refusing to run")
+		_return_stashed_backups()
+		restore_user_data(previous_user_data)
 		quit(1)
 		return
 
@@ -80,7 +80,7 @@ func run_tests() -> void:
 	await _confirmation_recenters_on_backdrop_resize()
 	await _incompatible_backup_never_overwrites_the_live_save()
 
-	_teardown(previous_save, previous_save_existed, previous_settings, previous_settings_existed)
+	_teardown(previous_user_data)
 	main.queue_free()
 
 
@@ -523,17 +523,6 @@ func _latest_event_mentions(needle: String) -> bool:
 	return String(latest.get("text", "")).find(needle) != -1
 
 
-func _read_text(path: String) -> String:
-	if not FileAccess.file_exists(path):
-		return ""
-	var file := FileAccess.open(path, FileAccess.READ)
-	if file == null:
-		return ""
-	var text := file.get_as_text()
-	file.close()
-	return text
-
-
 func _write_text(path: String, text: String) -> void:
 	var file := FileAccess.open(path, FileAccess.WRITE)
 	if file == null:
@@ -544,15 +533,7 @@ func _write_text(path: String, text: String) -> void:
 
 ## Leave the player's data directory as the suite found it: the suite's own
 ## backups are deleted, the developer's own backups come back from the stash.
-func _teardown(previous_save: String, previous_save_existed: bool,
-		previous_settings: String, previous_settings_existed: bool) -> void:
+func _teardown(previous_user_data: Dictionary) -> void:
 	_delete_suite_backups()
 	_return_stashed_backups()
-	if FileAccess.file_exists(SAVE_PATH):
-		DirAccess.remove_absolute(ProjectSettings.globalize_path(SAVE_PATH))
-	if previous_save_existed:
-		_write_text(SAVE_PATH, previous_save)
-	if previous_settings_existed:
-		_write_text(SETTINGS_PATH, previous_settings)
-	elif FileAccess.file_exists(SETTINGS_PATH):
-		DirAccess.remove_absolute(ProjectSettings.globalize_path(SETTINGS_PATH))
+	restore_user_data(previous_user_data)
