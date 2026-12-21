@@ -239,6 +239,7 @@ func run_tests() -> void:
 	await _zero_byte_user_files_restore_verbatim()
 	_stash_return_resolves_root_collision()
 	_stashed_links_are_never_dropped_as_duplicates()
+	_duplicate_drop_reverifies_the_root_copy()
 	_stash_refusal_rolls_back_partial_moves()
 	_probe_cleanup_leaves_foreign_entries_alone()
 	_journal_replay_honors_stash_ownership()
@@ -831,6 +832,106 @@ func _stashed_links_are_never_dropped_as_duplicates() -> void:
 			stash.remove(backup_name)
 	_delete_probe_backup_if_mine(backup_name, duplicate_text)
 	_delete_probe_backup_if_mine(target_name, duplicate_text)
+	_clear_probe_fixtures()
+
+
+## The duplicate drop runs against the developer's live directory before
+## isolation, where production pruning or an import can change the root copy at
+## any moment. A root that no longer holds the verified bytes after the drop
+## gets the copy re-filed from the bytes the return still holds, and reports
+## itself incomplete, so a drop can never be the act that strands the original
+## bytes (PR #607 review).
+func _duplicate_drop_reverifies_the_root_copy() -> void:
+	print("")
+	print("--- the duplicate drop re-verifies the root copy (PR #607 review) ---")
+	var dir := DirAccess.open("user://")
+	if not assert_true(dir != null, "fixture: user:// directory openable"):
+		return
+	var original_text := "the only copy of these bytes"
+
+	# Production pruning removed the root backup inside the drop window.
+	var stash_dir := _reserve_probe_dir(PROBE_STASH_DIR_NAME)
+	var probe_name := _reserve_probe_name(PROBE_FILE_NAME.get_basename())
+	if not assert_true(not stash_dir.is_empty() and not probe_name.is_empty(),
+			"fixture: fresh probe stash and name reserved"):
+		return
+	if not assert_true(dir.make_dir(stash_dir) == OK,
+			"fixture: probe stash directory created"):
+		return
+	_probe_dirs[stash_dir] = true
+	var stash_path := "user://%s/%s" % [stash_dir, probe_name]
+	var root_path := "user://%s" % probe_name
+	_write_text(stash_path, original_text)
+	_note_probe_fixture(stash_path)
+	_write_text(root_path, original_text)
+	_note_probe_fixture(root_path)
+	_duplicate_drop_window_observer = func() -> void:
+		dir.remove(probe_name)
+	assert_false(_return_stashed_backups(stash_dir),
+			"a root pruned during the drop makes the return incomplete")
+	_duplicate_drop_window_observer = Callable()
+	assert_eq(_read_text(stash_path), original_text,
+			"the dropped copy is re-filed in the stash, so no bytes are lost")
+	assert_false(FileAccess.file_exists(root_path),
+			"the pruned root is left as the game left it")
+	# The re-filed copy is a new file: re-claim it so cleanup can free it.
+	_note_probe_fixture(stash_path)
+	_clear_probe_fixtures()
+
+	# A developer import landed on the root name inside the drop window: the
+	# import keeps its file, the stashed bytes go back to the stash, and the
+	# return is incomplete.
+	stash_dir = _reserve_probe_dir(PROBE_STASH_DIR_NAME)
+	probe_name = _reserve_probe_name(PROBE_FILE_NAME.get_basename())
+	if not assert_true(not stash_dir.is_empty() and not probe_name.is_empty(),
+			"fixture: fresh probe stash and name reserved for the import case"):
+		return
+	if not assert_true(dir.make_dir(stash_dir) == OK,
+			"fixture: probe stash directory recreated for the import case"):
+		return
+	_probe_dirs[stash_dir] = true
+	stash_path = "user://%s/%s" % [stash_dir, probe_name]
+	root_path = "user://%s" % probe_name
+	_write_text(stash_path, original_text)
+	_note_probe_fixture(stash_path)
+	_write_text(root_path, original_text)
+	_note_probe_fixture(root_path)
+	var imported_text := "a backup imported mid-return"
+	_duplicate_drop_window_observer = func() -> void:
+		dir.remove(probe_name)
+		_write_text(root_path, imported_text)
+		_note_probe_fixture(root_path)
+	assert_false(_return_stashed_backups(stash_dir),
+			"a root replaced during the drop makes the return incomplete")
+	_duplicate_drop_window_observer = Callable()
+	assert_eq(_read_text(root_path), imported_text,
+			"a root file that arrived during the drop is never overwritten")
+	assert_eq(_read_text(stash_path), original_text,
+			"the stashed bytes are re-filed beside the import")
+	# The re-filed copy is a new file: re-claim it so cleanup can free it.
+	_note_probe_fixture(stash_path)
+	_clear_probe_fixtures()
+
+	# No change inside the window: the drop stands and the stash is freed.
+	stash_dir = _reserve_probe_dir(PROBE_STASH_DIR_NAME)
+	probe_name = _reserve_probe_name(PROBE_FILE_NAME.get_basename())
+	if not assert_true(not stash_dir.is_empty() and not probe_name.is_empty(),
+			"fixture: fresh probe stash and name reserved for the clean case"):
+		return
+	if not assert_true(dir.make_dir(stash_dir) == OK,
+			"fixture: probe stash directory recreated for the clean case"):
+		return
+	_probe_dirs[stash_dir] = true
+	stash_path = "user://%s/%s" % [stash_dir, probe_name]
+	root_path = "user://%s" % probe_name
+	_write_text(stash_path, original_text)
+	_note_probe_fixture(stash_path)
+	_write_text(root_path, original_text)
+	_note_probe_fixture(root_path)
+	assert_true(_return_stashed_backups(stash_dir),
+			"an untouched identical root still collapses to one file")
+	assert_false(FileAccess.file_exists(stash_path),
+			"the verified duplicate is gone")
 	_clear_probe_fixtures()
 
 
@@ -2551,11 +2652,10 @@ func _return_stashed_backups(stash_dir_name := STASH_DIR_NAME) -> bool:
 				continue
 			var root_bytes: Variant = _read_file_bytes(root_path)
 			if root_bytes != null and stash_bytes == root_bytes:
-				# Identical: root already holds the correct bytes. Drop the stash
-				# duplicate instead of delete-then-rename, which would strand the
-				# backup if the stash directory is not writable (PR #607 review).
-				if stash.remove(name) != OK:
-					print("STASH NOTE: could not drop duplicate %s; keeping it in the stash" % name)
+				# Identical: root already holds the correct bytes, so the stash
+				# duplicate goes rather than delete-then-rename. The drop is only
+				# final once the root is re-read (PR #607 review).
+				if not _drop_verified_duplicate(stash, name, stash_path, stash_bytes, root_path):
 					complete = false
 				continue
 			# Any byte difference (or unreadable root) keeps both copies:
@@ -2573,6 +2673,36 @@ func _return_stashed_backups(stash_dir_name := STASH_DIR_NAME) -> bool:
 	if root_dir.remove(stash_dir_name) != OK:
 		complete = false
 	return complete
+
+
+## Test seam: called between dropping a verified stash duplicate and re-reading
+## the root, so a probe can put production pruning or a developer import inside
+## that window (PR #607 review).
+var _duplicate_drop_window_observer: Callable = Callable()
+
+
+## Drop the duplicate the root copy already holds, then prove the root still
+## holds those bytes. Setup runs this return against the developer's live
+## directory before isolation, where the game prunes backups and an import can
+## replace one at any moment, so bytes read before the delete are no proof the
+## copy survives it: a root that stopped matching gets the copy re-filed from
+## the bytes held here, and the return reports itself incomplete so the run
+## refuses rather than pass over bytes it just destroyed (PR #607 review).
+func _drop_verified_duplicate(stash: DirAccess, entry_name: String, stash_path: String,
+		stash_bytes: PackedByteArray, root_path: String) -> bool:
+	if stash.remove(entry_name) != OK:
+		print("STASH NOTE: could not drop duplicate %s; keeping it in the stash" % entry_name)
+		return false
+	if _duplicate_drop_window_observer.is_valid():
+		_duplicate_drop_window_observer.call()
+	var still_present: Variant = _read_file_bytes(root_path)
+	if typeof(still_present) == TYPE_PACKED_BYTE_ARRAY and still_present == stash_bytes:
+		return true
+	print("STASH NOTE: %s no longer holds the returned bytes at the root; re-filing the copy"
+			% entry_name)
+	if not _write_bytes(stash_path, stash_bytes):
+		print("STASH FAILED: %s could not be re-filed in the stash" % entry_name)
+	return false
 
 
 func _previous_colony_save() -> Dictionary:
