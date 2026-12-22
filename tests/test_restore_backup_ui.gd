@@ -23,9 +23,12 @@ extends "res://tests/test_case.gd"
 ## into a subdirectory that list_backups() cannot see (its name does not
 ## match BACKUP_PREFIX), and teardown moves them all back. The suite only
 ## ever deletes backup files it created itself.
+##
+## On top of that stash the suite uses the shared harness capture/restore
+## (issue #609): capture_user_data() snapshots the save, the settings, the
+## restore-undo slot and its staging slot, and restore_user_data() puts them
+## back, so a clean run leaves the live user directory as it found it.
 
-const SAVE_PATH := "user://windowstead.save"
-const SETTINGS_PATH := "user://windowstead.settings"
 const GameStateScript := preload("res://scripts/game_state.gd")
 ## Must NOT start with BACKUP_PREFIX, or list_backups() would still see it.
 const STASH_DIR_NAME := "restore_backup_ui_suite_stash"
@@ -38,19 +41,39 @@ var main: Node
 
 
 func run_tests() -> void:
-	var previous_save := _read_text(SAVE_PATH)
-	var previous_save_existed := FileAccess.file_exists(SAVE_PATH)
-	var previous_settings := _read_text(SETTINGS_PATH)
-	var previous_settings_existed := FileAccess.file_exists(SETTINGS_PATH)
+	# Recover a stash an interrupted run left behind BEFORE the capture, so
+	# those backups belong to the snapshot: the harness restore deletes root
+	# backup files it did not capture.
+	_return_stashed_backups()
+
+	# Snapshot the player data this suite tramples FIRST, before any node is
+	# created that could write (issue #522 harness rule).
+	var previous_user_data := capture_user_data()
+
+	# A captured null means the file exists but could not be read, so
+	# restore_user_data() can never put it back: the run would delete it for
+	# good. Refuse to run instead, and drop the journal rather than leave it
+	# to replay a stale snapshot over later player progress.
+	if not capture_is_restorable(previous_user_data):
+		discard_pending_user_data()
+		print("SETUP FAILED: a user:// file exists but could not be captured; refusing to run")
+		quit(1)
+		return
 
 	game_state = root.get_node("GameState")
 
 	# Hide (never delete) the developer's backups before anything in this
 	# suite writes or removes one, including anything main.tscn does on
-	# ready. A run that died mid-suite leaves them in the stash; setup
-	# returns them before stashing again. If stashing is impossible the
-	# suite refuses to run rather than risk deleting them (issue #521 review).
+	# ready. A run that died mid-suite leaves them in the stash; the
+	# recovery above returns them before they are stashed again. If
+	# stashing is impossible the suite refuses to run rather than risk
+	# deleting them (issue #521 review).
 	if not _stash_preexisting_backups():
+		# A backup that made it into the stash must go back to the user:// root
+		# before the run gives up, and the journal must not replay a stale
+		# snapshot over later player progress.
+		_return_stashed_backups()
+		discard_pending_user_data()
 		print("SETUP FAILED: developer backups could not be stashed; refusing to run")
 		quit(1)
 		return
@@ -80,7 +103,7 @@ func run_tests() -> void:
 	await _confirmation_recenters_on_backdrop_resize()
 	await _incompatible_backup_never_overwrites_the_live_save()
 
-	_teardown(previous_save, previous_save_existed, previous_settings, previous_settings_existed)
+	_teardown(previous_user_data)
 	main.queue_free()
 
 
@@ -543,16 +566,37 @@ func _write_text(path: String, text: String) -> void:
 
 
 ## Leave the player's data directory as the suite found it: the suite's own
-## backups are deleted, the developer's own backups come back from the stash.
-func _teardown(previous_save: String, previous_save_existed: bool,
-		previous_settings: String, previous_settings_existed: bool) -> void:
+## backups are deleted, the developer's own backups come back from the stash,
+## and the harness snapshot is re-applied.
+func _teardown(captured: Dictionary) -> void:
 	_delete_suite_backups()
+	# The stash must be emptied before the harness restore: the restore
+	# deletes root backup files it did not capture and rewrites the captured
+	# ones with identical bytes.
 	_return_stashed_backups()
-	if FileAccess.file_exists(SAVE_PATH):
-		DirAccess.remove_absolute(ProjectSettings.globalize_path(SAVE_PATH))
-	if previous_save_existed:
-		_write_text(SAVE_PATH, previous_save)
-	if previous_settings_existed:
-		_write_text(SETTINGS_PATH, previous_settings)
-	elif FileAccess.file_exists(SETTINGS_PATH):
-		DirAccess.remove_absolute(ProjectSettings.globalize_path(SETTINGS_PATH))
+	restore_user_data(captured)
+	_assert_live_user_data_matches(captured)
+
+
+## The harness must leave every slot it captured exactly as it found it —
+## including the restore-undo slot and its staging slot, which the restore
+## flows write during the run (issue #609).
+func _assert_live_user_data_matches(captured: Dictionary) -> void:
+	var slots: Array[Dictionary] = [
+		{"key": "save", "path": USER_SAVE_PATH, "label": "save-slot"},
+		{"key": "settings", "path": USER_SETTINGS_PATH, "label": "settings-slot"},
+		{"key": "undo", "path": USER_UNDO_PATH, "label": "undo-slot"},
+		{"key": "undo_stage", "path": USER_UNDO_STAGE_PATH, "label": "undo-stage-slot"},
+	]
+	for slot in slots:
+		var value: Variant = captured.get(String(slot["key"]), null)
+		var path := String(slot["path"])
+		var label := String(slot["label"])
+		if typeof(value) == TYPE_STRING:
+			assert_true(FileAccess.file_exists(path),
+				"teardown restores the %s file in the live user directory" % label)
+			assert_eq(_read_text(path), String(value),
+				"teardown restores the %s file byte-for-byte" % label)
+		else:
+			assert_false(FileAccess.file_exists(path),
+				"teardown leaves no %s residue in the live user directory" % label)
