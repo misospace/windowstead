@@ -546,28 +546,51 @@ jobs:
           # verified against the release's actual asset list: anything still
           # attached fails the job loudly instead of being ignored. A rerun
           # onto a release that already had the complete verified set keeps
-          # that set in place (#596); its downloads must not go offline just
-          # because this attempt failed. Re-running this job re-uploads
-          # everything with --clobber.
+          # that set in place (#596): a failed --clobber upload can detach
+          # the asset it replaced, so the keep path re-uploads the staged
+          # archive for any name the re-check shows missing. Its downloads
+          # must not go offline just because this attempt failed. Re-running
+          # this job re-uploads everything with --clobber.
           rollback_uploads() {
             local asset name listed remaining
             if [ "$COMPLETE_BEFORE" -eq 1 ]; then
               echo "::warning::Upload failed, but ${{ env.RELEASE_TAG }} already carried the complete asset set before this run — leaving it in place"
               # A failed --clobber upload can detach the asset it replaced, so
-              # confirm the set survived and point at the fix if it did not.
+              # restore any missing name from the staged archive before
+              # reporting the gap the re-upload could not fill.
               if listed="$(gh release view "${{ env.RELEASE_TAG }}" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' 2>/dev/null)"; then
                 remaining=0
                 for asset in "${ASSETS[@]}"; do
                   name="$(basename "$asset")"
                   if ! printf '%s\n' "$listed" | grep -qxF -e "$name"; then
-                    echo "::error::$name was detached by the failed upload and is missing from ${{ env.RELEASE_TAG }} — re-run this workflow to restore it"
-                    remaining=1
+                    if gh release upload "${{ env.RELEASE_TAG }}" "$asset" --clobber --repo "$GITHUB_REPOSITORY"; then
+                      THIS_RUN_UPLOADS=$((THIS_RUN_UPLOADS + 1))
+                      echo "::warning::$name was detached by the failed upload — re-uploaded the staged asset to ${{ env.RELEASE_TAG }}"
+                    else
+                      echo "::error::$name was detached by the failed upload and could not be re-uploaded — re-run this workflow to restore it"
+                      remaining=1
+                    fi
                   fi
                 done
+                # Maintainer note: a keep-path repair can leave the tag serving
+                # archives from more than one build — this run's replacements
+                # plus ones earlier publishes uploaded, possibly several builds
+                # after repeated repairs. Verify release assets names those
+                # archives by content digest but tolerates the mix on the keep
+                # path so live downloads stay online, and this job still fails.
+                # Treat the mixed-count warning as blocking: re-run Manual
+                # Release until the publish step succeeds end to end.
+                # An equal count means every expected archive is this run's,
+                # so the tag already serves one build and needs no re-publish.
+                if [ "$THIS_RUN_UPLOADS" -ge "${#ASSETS[@]}" ]; then
+                  echo "::warning::$THIS_RUN_UPLOADS of ${#ASSETS[@]} archives on ${{ env.RELEASE_TAG }} now come from this run's staged build — the keep-path repair left the tag serving one consistent build, so no re-run is needed for asset consistency"
+                elif [ "$THIS_RUN_UPLOADS" -gt 0 ]; then
+                  echo "::warning::$THIS_RUN_UPLOADS of ${#ASSETS[@]} archives on ${{ env.RELEASE_TAG }} now come from this run while the rest may come from one or more earlier builds — re-run this workflow to a successful publish so the tag serves one consistent build"
+                fi
                 return "$remaining"
               fi
               echo "::warning::The assets on ${{ env.RELEASE_TAG }} could not be listed after the failed upload — verify them manually before the next rerun"
-              return 0
+              return 1
             fi
             for asset in "${ASSETS[@]}"; do
               name="$(basename "$asset")"
@@ -590,11 +613,13 @@ jobs:
             done
             return "$remaining"
           }
+          THIS_RUN_UPLOADS=0
           for asset in "${ASSETS[@]}"; do
             if ! gh release upload "${{ env.RELEASE_TAG }}" "$asset" --clobber --repo "$GITHUB_REPOSITORY"; then
               rollback_uploads || echo "::error::Rollback could not confirm a healthy release — inspect ${{ env.RELEASE_TAG }} manually before re-running"
               exit 1
             fi
+            THIS_RUN_UPLOADS=$((THIS_RUN_UPLOADS + 1))
           done
 
       - name: Verify release assets

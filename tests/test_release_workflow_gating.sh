@@ -6,8 +6,10 @@
 # silently missing platform asset (0.1.0 shipped Linux/Windows/Web, no macOS).
 #
 # Verifies that:
-# 1. "gh release upload" appears exactly once in release.yml and the single
-#    occurrence lives in the publish job.
+# 1. Every "gh release upload" call in release.yml lives in the publish job —
+#    only publish may upload to the release. Comments are stripped from both
+#    sides of that comparison, so mentioning the command in prose can neither
+#    satisfy it nor break it.
 # 2. The publish job needs all four export jobs.
 # 3. No export job uploads to the release or mints an app token, and every
 #    export job still depends on the validate job.
@@ -29,9 +31,12 @@
 #    complete before the run, every expected asset still attached is removed —
 #    including leftovers from an earlier failed publish. When the release
 #    already carried the complete verified set, a failed rerun must leave it
-#    in place instead of taking live downloads offline (#596). The sweep must
-#    not depend on being able to list the release's assets first, and a
-#    deletion that fails must fail the job loudly instead of being ignored.
+#    in place instead of taking live downloads offline (#596); a --clobber
+#    upload that detached the asset it replaced is restored by re-uploading the
+#    staged archive, and a keep-path re-check that cannot list the release must
+#    fail the job loudly instead of returning success. The sweep must not
+#    depend on being able to list the release's assets first, and a deletion
+#    that fails must fail the job loudly instead of being ignored.
 # 9. App split (#462): the workflow that opens pull requests
 #    (release-please.yaml) must not mint its token from the same GitHub App
 #    as the workflow that publishes the AI PR review (ai-pr-review.yaml),
@@ -43,7 +48,13 @@
 #     mock asset state of "name + digest + backing file" lines, so attached
 #     archives carry content digests, serve downloadable bytes, and a
 #     mixed-build release is reachable. An asset the listing exposes no digest
-#     for must be verified by hashing the downloaded archive.
+#     for must be verified by hashing the downloaded archive. The simulation
+#     also asserts that a failed rerun onto a complete release leaves that set
+#     intact, a detached asset is re-uploaded from the staged archive, a
+#     failed first publication leaves no partial set, a normal first
+#     publication attaches all four archives, and a keep-path repair that
+#     leaves every archive from this run reports a consistent tag instead of
+#     the mixed-build advisory.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -94,10 +105,17 @@ steps_with() {
   '
 }
 
-# Print the non-comment lines of a step block (comments cannot satisfy a
-# check on their own).
+# Print the non-comment lines of YAML/shell text read from stdin (comments
+# cannot satisfy a check on their own, and must not be able to break one).
+# A "#" opens a comment only at line start or after whitespace, so trailing
+# comments are stripped too.
+strip_comments() {
+  sed -E 's/(^|[[:space:]])#.*$/\1/'
+}
+
+# Print the non-comment lines of a step block.
 step_code() {
-  printf '%s\n' "$1" | grep -v -E '^[[:space:]]*#' || true
+  printf '%s\n' "$1" | strip_comments
 }
 
 # Print the body of a step block's "run: |" scalar, dedented by 10 columns.
@@ -175,14 +193,26 @@ minted_token_secrets() {
 PUBLISH_BLOCK="$(extract_job publish)"
 [ -n "$PUBLISH_BLOCK" ] || fail "release.yml has no publish job"
 
-# 1. Exactly one "gh release upload" in the whole file, and it is in publish.
-UPLOAD_COUNT="$(grep -o -F 'gh release upload' "$RELEASE_YML" | wc -l || true)"
-[ "$UPLOAD_COUNT" -eq 1 ] \
-  || fail "expected exactly 1 'gh release upload' in release.yml, found $UPLOAD_COUNT"
-PUBLISH_UPLOAD_COUNT="$(printf '%s\n' "$PUBLISH_BLOCK" | grep -o -F 'gh release upload' | wc -l || true)"
-[ "$PUBLISH_UPLOAD_COUNT" -eq 1 ] \
-  || fail "the single 'gh release upload' is not inside the publish job"
-echo "OK: 'gh release upload' appears exactly once, inside the publish job"
+# Regression: a commented mention of the upload command — whole-line or
+# trailing — must not reach check 1's counts, and real code must survive.
+if printf 'run: ./build.sh # gh release upload\n# gh release upload\n' | strip_comments | grep -qF 'gh release upload'; then
+  fail "strip_comments still counts a commented mention of 'gh release upload'"
+fi
+if ! printf 'gh release upload "$TAG" "$asset"\n' | strip_comments | grep -qF 'gh release upload'; then
+  fail "strip_comments removed a real 'gh release upload' code line"
+fi
+
+# 1. Every "gh release upload" in the whole file is inside publish: only the
+#    publish job may upload to the release. Both counts skip comments —
+#    whole-line or trailing — so prose about the command can neither satisfy
+#    the check nor break it.
+UPLOAD_COUNT="$(strip_comments < "$RELEASE_YML" | grep -o -F 'gh release upload' | wc -l || true)"
+[ "$UPLOAD_COUNT" -ge 1 ] \
+  || fail "release.yml has no 'gh release upload' — the publish job cannot publish"
+PUBLISH_UPLOAD_COUNT="$(printf '%s\n' "$PUBLISH_BLOCK" | strip_comments | grep -o -F 'gh release upload' | wc -l || true)"
+[ "$UPLOAD_COUNT" -eq "$PUBLISH_UPLOAD_COUNT" ] \
+  || fail "a 'gh release upload' lives outside the publish job ($UPLOAD_COUNT in the file, $PUBLISH_UPLOAD_COUNT inside it) — only publish may upload to the release"
+echo "OK: every 'gh release upload' lives inside the publish job"
 
 # 2. The publish job needs all four export jobs.
 PUBLISH_NEEDS="$(extract_needs publish)"
@@ -198,7 +228,7 @@ echo "OK: the publish job needs linux, windows, macos and web"
 for platform in "${PLATFORMS[@]}"; do
   PLATFORM_BLOCK="$(extract_job "$platform")"
   [ -n "$PLATFORM_BLOCK" ] || fail "release.yml has no $platform job"
-  if printf '%s\n' "$PLATFORM_BLOCK" | grep -q -F 'gh release upload'; then
+  if printf '%s\n' "$PLATFORM_BLOCK" | strip_comments | grep -q -F 'gh release upload'; then
     fail "the $platform job still uploads to the release — only publish may upload"
   fi
   if printf '%s\n' "$PLATFORM_BLOCK" | grep -q -F 'actions/create-github-app-token'; then
@@ -506,6 +536,15 @@ case "$action" in
       echo "stub gh: asset listing failed" >&2
       exit 1
     fi
+    # FAKE_GH_VIEW_FAIL_FROM fails listings from its call onward, so a case
+    # can keep the pre-upload snapshot and fail a later re-check.
+    if [ -n "${FAKE_GH_VIEW_FAIL_FROM:-}" ]; then
+      views="$(grep -c '^release view' "$FAKE_GH_LOG" || true)"
+      if [ "$views" -ge "$FAKE_GH_VIEW_FAIL_FROM" ]; then
+        echo "stub gh: asset listing failed" >&2
+        exit 1
+      fi
+    fi
     [ -s "$FAKE_GH_STATE" ] || exit 0
     # Serve the two --jq filters the workflow uses, nothing else.
     filter=""
@@ -521,7 +560,23 @@ case "$action" in
     # Remaining args: TAG FILE --clobber --repo REPO
     file="${2:-}"
     name="$(basename "$file")"
+    fail_upload=0
     if printf '%s\n' "${FAKE_GH_UPLOAD_FAIL:-}" | grep -qxF -e "$name"; then
+      if [ "${FAKE_GH_UPLOAD_FAIL_ONCE:-0}" = "1" ]; then
+        # Fail-once journal: a name that already failed earlier in the case
+        # succeeds now, modelling a transient upload error.
+        if [ -f "$FAKE_GH_FAIL_ONCE" ] && grep -qxF -e "$name" "$FAKE_GH_FAIL_ONCE"; then
+          fail_upload=0
+        else
+          { [ -f "$FAKE_GH_FAIL_ONCE" ] && cat "$FAKE_GH_FAIL_ONCE"; echo "$name"; } > "$FAKE_GH_FAIL_ONCE.tmp"
+          mv "$FAKE_GH_FAIL_ONCE.tmp" "$FAKE_GH_FAIL_ONCE"
+          fail_upload=1
+        fi
+      else
+        fail_upload=1
+      fi
+    fi
+    if [ "$fail_upload" -eq 1 ]; then
       # --clobber can detach the asset it replaces before the upload fails.
       if [ "${FAKE_GH_DETACH_ON_FAIL:-0}" = "1" ] && has_name "$name"; then
         remove_name "$name"
@@ -619,6 +674,7 @@ seed_state() {
 run_publish_case() {
   local case_name="$1" expect="$2" upload_rc=0 verify_rc=0 rc complete_before
   : > "$SIM/log"
+  rm -f "$SIM/fail_once"
   : > "$SIM/output"
   (
     cd "$SIM"
@@ -629,6 +685,7 @@ run_publish_case() {
     GITHUB_OUTPUT="$SIM/output" \
     FAKE_GH_STATE="$SIM/state" \
     FAKE_GH_LOG="$SIM/log" \
+    FAKE_GH_FAIL_ONCE="$SIM/fail_once" \
     bash "$SIM/upload_step.sh" > "$SIM/stdout" 2> "$SIM/stderr"
   ) || upload_rc=$?
   complete_before="$(grep '^complete_before=' "$SIM/output" | tail -n1 | cut -d= -f2- || true)"
@@ -683,11 +740,14 @@ digest_of() {
 # that set attached even when the very first upload fails before writing.
 # Verification must warn about the earlier build's bytes, not fail them.
 seed_state "${ALL_ASSETS[@]}"
-export FAKE_GH_UPLOAD_FAIL="windowstead-linux.zip" FAKE_GH_DETACH_ON_FAIL=0 FAKE_GH_VIEW_FAIL=0 FAKE_GH_STALE_SUCCESS=""
+export FAKE_GH_UPLOAD_FAIL="windowstead-linux.zip" FAKE_GH_UPLOAD_FAIL_ONCE=0 FAKE_GH_DETACH_ON_FAIL=0 FAKE_GH_VIEW_FAIL=0 FAKE_GH_VIEW_FAIL_FROM="" FAKE_GH_STALE_SUCCESS=""
 run_publish_case "failed rerun onto a complete release" nonzero
 assert_state "failed rerun onto a complete release" "${ALL_ASSETS[@]}"
 grep -qF 'already carried the complete asset set' "$SIM/stdout" \
   || fail "failed rerun onto a complete release: the rollback deleted instead of keeping the published set"
+if grep -qF 'now come from this run' "$SIM/stdout"; then
+  fail "failed rerun onto a complete release: reported a tag mixing two builds although no archive was replaced"
+fi
 grep -qF 'keeps downloads online' "$SIM/stdout" \
   || fail "failed rerun onto a complete release: verification did not warn that the kept archives stay online with earlier-build bytes"
 grep -qF 'tolerated on the keep path' "$SIM/stdout" \
@@ -705,7 +765,7 @@ echo "OK: a failed rerun onto a complete release leaves the published asset set 
 # run, so the mix is tolerated and the downloads stay online — but the log must
 # not claim a failed rerun or digest verification.
 seed_state "${ALL_ASSETS[@]}"
-export FAKE_GH_UPLOAD_FAIL="" FAKE_GH_DETACH_ON_FAIL=0 FAKE_GH_VIEW_FAIL=0 FAKE_GH_STALE_SUCCESS="windowstead-web.zip"
+export FAKE_GH_UPLOAD_FAIL="" FAKE_GH_UPLOAD_FAIL_ONCE=0 FAKE_GH_DETACH_ON_FAIL=0 FAKE_GH_VIEW_FAIL=0 FAKE_GH_VIEW_FAIL_FROM="" FAKE_GH_STALE_SUCCESS="windowstead-web.zip"
 run_publish_case "silent stale success onto a complete release" zero
 assert_state "silent stale success onto a complete release" "${ALL_ASSETS[@]}"
 assert_serving "silent stale success onto a complete release" windowstead-web.zip "$OLD_DIGEST"
@@ -724,27 +784,73 @@ echo "OK: a silent stale success onto a complete release stays green without cla
 # The same rerun failing mid-loop, after --clobber already replaced one
 # archive, still leaves all four assets attached.
 seed_state "${ALL_ASSETS[@]}"
-export FAKE_GH_UPLOAD_FAIL="windowstead-windows.zip" FAKE_GH_DETACH_ON_FAIL=0 FAKE_GH_VIEW_FAIL=0 FAKE_GH_STALE_SUCCESS=""
+export FAKE_GH_UPLOAD_FAIL="windowstead-windows.zip" FAKE_GH_UPLOAD_FAIL_ONCE=0 FAKE_GH_DETACH_ON_FAIL=0 FAKE_GH_VIEW_FAIL=0 FAKE_GH_VIEW_FAIL_FROM="" FAKE_GH_STALE_SUCCESS=""
 run_publish_case "mid-loop failed rerun onto a complete release" nonzero
 assert_state "mid-loop failed rerun onto a complete release" "${ALL_ASSETS[@]}"
+grep -qF '1 of 4 archives on 0.0.0-test now come from this run' "$SIM/stdout" \
+  || fail "mid-loop failed rerun onto a complete release: the tag left serving this build's linux archive and the previous build's rest was not reported"
 assert_serving "mid-loop failed rerun onto a complete release" \
   windowstead-linux.zip "sha256:$(digest_of "$SIM/build/assets/linux/windowstead-linux.zip")"
 echo "OK: a mid-loop failed rerun onto a complete release keeps all four assets attached"
 
-# A failed --clobber upload that detached the asset it replaced leaves the
-# rest in place and names the missing one loudly.
+# A failed --clobber upload that detached the asset it replaced keeps the
+# rest in place and names the gap loudly when the re-upload of the staged
+# archive fails too.
 seed_state "${ALL_ASSETS[@]}"
-export FAKE_GH_UPLOAD_FAIL="windowstead-macos.zip" FAKE_GH_DETACH_ON_FAIL=1 FAKE_GH_VIEW_FAIL=0 FAKE_GH_STALE_SUCCESS=""
+export FAKE_GH_UPLOAD_FAIL="windowstead-macos.zip" FAKE_GH_UPLOAD_FAIL_ONCE=0 FAKE_GH_DETACH_ON_FAIL=1 FAKE_GH_VIEW_FAIL=0 FAKE_GH_VIEW_FAIL_FROM="" FAKE_GH_STALE_SUCCESS=""
 run_publish_case "rerun upload that detached a live asset" nonzero
 assert_state "rerun upload that detached a live asset" \
   windowstead-linux.zip windowstead-windows.zip windowstead-web.zip
-grep -qF 'windowstead-macos.zip was detached by the failed upload' "$SIM/stdout" \
-  || fail "the rollback did not name the asset a failed upload detached from a complete release"
-echo "OK: a rerun that detaches a live asset keeps the rest and reports the gap"
+grep -qF 'windowstead-macos.zip was detached by the failed upload and could not be re-uploaded' "$SIM/stdout" \
+  || fail "the rollback did not name the asset a failed upload detached and could not re-upload"
+echo "OK: a rerun that detaches a live asset keeps the rest and reports the unrestored gap"
+
+# A transient upload error that detached a live asset is repaired by the
+# keep path: the staged archive is re-uploaded, so the full set stays
+# attached even though the run still fails loudly.
+seed_state "${ALL_ASSETS[@]}"
+export FAKE_GH_UPLOAD_FAIL="windowstead-macos.zip" FAKE_GH_UPLOAD_FAIL_ONCE=1 FAKE_GH_DETACH_ON_FAIL=1 FAKE_GH_VIEW_FAIL=0 FAKE_GH_VIEW_FAIL_FROM="" FAKE_GH_STALE_SUCCESS=""
+run_publish_case "rerun upload that detached a live asset, re-upload succeeds" nonzero
+assert_state "rerun upload that detached a live asset, re-upload succeeds" "${ALL_ASSETS[@]}"
+grep -qF 'windowstead-macos.zip was detached by the failed upload — re-uploaded the staged asset' "$SIM/stdout" \
+  || fail "the keep path did not re-upload the asset a failed upload detached from a complete release"
+if grep -qF 'could not be re-uploaded' "$SIM/stdout"; then
+  fail "the keep path reported a gap even though the re-upload restored the detached asset"
+fi
+grep -qF '3 of 4 archives on 0.0.0-test now come from this run' "$SIM/stdout" \
+  || fail "the keep path did not count the archive it re-uploaded among the ones now serving this build"
+echo "OK: a detached asset is re-uploaded from the staged archive instead of leaving a partial set"
+
+# A transient failure on the last archive that the keep path fully repairs
+# leaves every expected archive from this run, so the tag is consistent and
+# the mixed-build advisory must not fire.
+seed_state "${ALL_ASSETS[@]}"
+export FAKE_GH_UPLOAD_FAIL="windowstead-web.zip" FAKE_GH_UPLOAD_FAIL_ONCE=1 FAKE_GH_DETACH_ON_FAIL=1 FAKE_GH_VIEW_FAIL=0 FAKE_GH_VIEW_FAIL_FROM="" FAKE_GH_STALE_SUCCESS=""
+run_publish_case "rerun whose keep-path repair replaces every archive" nonzero
+assert_state "rerun whose keep-path repair replaces every archive" "${ALL_ASSETS[@]}"
+grep -qF '4 of 4 archives on 0.0.0-test now come from this run' "$SIM/stdout" \
+  || fail "the keep path did not report the fully repaired tag"
+if grep -qF 'the rest may come from one or more earlier builds' "$SIM/stdout"; then
+  fail "the keep path advised re-publishing although every archive on the tag now comes from this run"
+fi
+echo "OK: a fully repaired keep path reports a consistent tag instead of a mixed build"
+
+# When the keep path's post-failure listing itself fails, the step must not
+# treat the release as confirmed healthy: the caller's "could not confirm"
+# error has to fire.
+seed_state "${ALL_ASSETS[@]}"
+export FAKE_GH_UPLOAD_FAIL="windowstead-linux.zip" FAKE_GH_UPLOAD_FAIL_ONCE=0 FAKE_GH_DETACH_ON_FAIL=0 FAKE_GH_VIEW_FAIL=0 FAKE_GH_VIEW_FAIL_FROM=2 FAKE_GH_STALE_SUCCESS=""
+run_publish_case "keep path whose post-failure listing fails" nonzero
+assert_state "keep path whose post-failure listing fails" "${ALL_ASSETS[@]}"
+grep -qF 'could not be listed after the failed upload' "$SIM/stdout" \
+  || fail "the keep path did not report the failed post-failure listing"
+grep -qF 'Rollback could not confirm a healthy release' "$SIM/stdout" \
+  || fail "the keep path returned success after an unlistable post-failure check, suppressing the caller's error"
+echo "OK: a keep path whose post-failure listing fails still reports an unconfirmed release"
 
 # A first publication that fails part-way must leave no partial set (#453).
 seed_state
-export FAKE_GH_UPLOAD_FAIL="windowstead-windows.zip" FAKE_GH_DETACH_ON_FAIL=0 FAKE_GH_VIEW_FAIL=0 FAKE_GH_STALE_SUCCESS=""
+export FAKE_GH_UPLOAD_FAIL="windowstead-windows.zip" FAKE_GH_UPLOAD_FAIL_ONCE=0 FAKE_GH_DETACH_ON_FAIL=0 FAKE_GH_VIEW_FAIL=0 FAKE_GH_VIEW_FAIL_FROM="" FAKE_GH_STALE_SUCCESS=""
 run_publish_case "failed first publication" nonzero
 assert_state "failed first publication"
 echo "OK: a failed first publication leaves no partial asset set"
@@ -752,7 +858,7 @@ echo "OK: a failed first publication leaves no partial asset set"
 # A rerun onto a release left partial by an earlier failed publish still
 # sweeps the leftovers when it fails too (#453).
 seed_state windowstead-linux.zip windowstead-windows.zip
-export FAKE_GH_UPLOAD_FAIL="windowstead-macos.zip" FAKE_GH_DETACH_ON_FAIL=0 FAKE_GH_VIEW_FAIL=0 FAKE_GH_STALE_SUCCESS=""
+export FAKE_GH_UPLOAD_FAIL="windowstead-macos.zip" FAKE_GH_UPLOAD_FAIL_ONCE=0 FAKE_GH_DETACH_ON_FAIL=0 FAKE_GH_VIEW_FAIL=0 FAKE_GH_VIEW_FAIL_FROM="" FAKE_GH_STALE_SUCCESS=""
 run_publish_case "failed rerun onto a partial release" nonzero
 assert_state "failed rerun onto a partial release"
 echo "OK: a failed rerun onto a partial release sweeps the leftover assets"
@@ -760,7 +866,7 @@ echo "OK: a failed rerun onto a partial release sweeps the leftover assets"
 # A normal first-time successful publish attaches all four archives, each
 # matching its staged file's sha256 digest.
 seed_state
-export FAKE_GH_UPLOAD_FAIL="" FAKE_GH_DETACH_ON_FAIL=0 FAKE_GH_VIEW_FAIL=0 FAKE_GH_STALE_SUCCESS=""
+export FAKE_GH_UPLOAD_FAIL="" FAKE_GH_UPLOAD_FAIL_ONCE=0 FAKE_GH_DETACH_ON_FAIL=0 FAKE_GH_VIEW_FAIL=0 FAKE_GH_VIEW_FAIL_FROM="" FAKE_GH_STALE_SUCCESS=""
 run_publish_case "first successful publication" zero
 assert_state "first successful publication" "${ALL_ASSETS[@]}"
 for platform in "${PLATFORMS[@]}"; do
@@ -774,7 +880,7 @@ echo "OK: a normal first publication attaches all four archives"
 # A successful rerun onto an earlier build's complete set reconciles every
 # digest with this run's staged archives.
 seed_state "${ALL_ASSETS[@]}"
-export FAKE_GH_UPLOAD_FAIL="" FAKE_GH_DETACH_ON_FAIL=0 FAKE_GH_VIEW_FAIL=0 FAKE_GH_STALE_SUCCESS=""
+export FAKE_GH_UPLOAD_FAIL="" FAKE_GH_UPLOAD_FAIL_ONCE=0 FAKE_GH_DETACH_ON_FAIL=0 FAKE_GH_VIEW_FAIL=0 FAKE_GH_VIEW_FAIL_FROM="" FAKE_GH_STALE_SUCCESS=""
 run_publish_case "successful rerun reconciles digests" zero
 for platform in "${PLATFORMS[@]}"; do
   assert_serving "successful rerun reconciles digests" \
@@ -787,7 +893,7 @@ echo "OK: a successful rerun reconciles every asset digest with this run's build
 # bytes. Name-only verification passed this mix; digest verification must
 # fail the publish and name the mismatching asset.
 seed_state windowstead-web.zip
-export FAKE_GH_UPLOAD_FAIL="" FAKE_GH_DETACH_ON_FAIL=0 FAKE_GH_VIEW_FAIL=0 FAKE_GH_STALE_SUCCESS="windowstead-web.zip"
+export FAKE_GH_UPLOAD_FAIL="" FAKE_GH_UPLOAD_FAIL_ONCE=0 FAKE_GH_DETACH_ON_FAIL=0 FAKE_GH_VIEW_FAIL=0 FAKE_GH_VIEW_FAIL_FROM="" FAKE_GH_STALE_SUCCESS="windowstead-web.zip"
 run_publish_case "mixed-build release after a silent clobber" nonzero
 assert_state "mixed-build release after a silent clobber" "${ALL_ASSETS[@]}"
 assert_serving "mixed-build release after a silent clobber" windowstead-web.zip "$OLD_DIGEST"
@@ -803,7 +909,7 @@ echo "OK: an attached archive from another build fails verification"
 # downloaded archive: when the download serves another build's bytes and this
 # run could have produced the state, that is a hard failure, not a pass.
 seed_state "windowstead-web.zip="
-export FAKE_GH_UPLOAD_FAIL="" FAKE_GH_DETACH_ON_FAIL=0 FAKE_GH_VIEW_FAIL=0 FAKE_GH_STALE_SUCCESS="windowstead-web.zip"
+export FAKE_GH_UPLOAD_FAIL="" FAKE_GH_UPLOAD_FAIL_ONCE=0 FAKE_GH_DETACH_ON_FAIL=0 FAKE_GH_VIEW_FAIL=0 FAKE_GH_VIEW_FAIL_FROM="" FAKE_GH_STALE_SUCCESS="windowstead-web.zip"
 run_publish_case "asset without a digest serving earlier bytes" nonzero
 grep -qF 'windowstead-web.zip serves different bytes than this run staged' "$SIM/stdout" \
   || fail "an asset without a digest was not verified against its downloaded bytes"
@@ -813,7 +919,7 @@ echo "OK: a digest-free asset serving another build's bytes fails verification"
 # no digest anywhere, yet the attached bytes are this run's — verification
 # hashes the download and passes instead of aborting a healthy publish.
 seed_state "windowstead-web.zip==$SIM/build/assets/web/windowstead-web.zip"
-export FAKE_GH_UPLOAD_FAIL="" FAKE_GH_DETACH_ON_FAIL=0 FAKE_GH_VIEW_FAIL=0 FAKE_GH_STALE_SUCCESS="windowstead-web.zip"
+export FAKE_GH_UPLOAD_FAIL="" FAKE_GH_UPLOAD_FAIL_ONCE=0 FAKE_GH_DETACH_ON_FAIL=0 FAKE_GH_VIEW_FAIL=0 FAKE_GH_VIEW_FAIL_FROM="" FAKE_GH_STALE_SUCCESS="windowstead-web.zip"
 run_publish_case "asset without a digest but matching bytes" zero
 grep -qF 'verified by content digest' "$SIM/stdout" \
   || fail "a digest-free listing with matching bytes did not report verification"
@@ -822,7 +928,7 @@ echo "OK: a digest-free asset is verified by hashing the downloaded archive"
 # An asset with no digest that cannot even be downloaded is unverifiable and
 # must fail the publish loudly, not pass.
 seed_state "windowstead-web.zip==$SIM/no-such-archive"
-export FAKE_GH_UPLOAD_FAIL="" FAKE_GH_DETACH_ON_FAIL=0 FAKE_GH_VIEW_FAIL=0 FAKE_GH_STALE_SUCCESS="windowstead-web.zip"
+export FAKE_GH_UPLOAD_FAIL="" FAKE_GH_UPLOAD_FAIL_ONCE=0 FAKE_GH_DETACH_ON_FAIL=0 FAKE_GH_VIEW_FAIL=0 FAKE_GH_VIEW_FAIL_FROM="" FAKE_GH_STALE_SUCCESS="windowstead-web.zip"
 run_publish_case "asset without a digest and not downloadable" nonzero
 grep -qF 'windowstead-web.zip exposes no content digest and could not be downloaded' "$SIM/stdout" \
   || fail "an undownloadable digest-free asset did not fail verification"
@@ -832,7 +938,7 @@ echo "OK: an undownloadable digest-free asset fails verification explicitly"
 # staged sha256: the downloaded bytes decide, so matching bytes keep a fresh
 # publish green instead of failing every asset spuriously.
 seed_state "windowstead-web.zip=sha512:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa=$SIM/build/assets/web/windowstead-web.zip"
-export FAKE_GH_UPLOAD_FAIL="" FAKE_GH_DETACH_ON_FAIL=0 FAKE_GH_VIEW_FAIL=0 FAKE_GH_STALE_SUCCESS="windowstead-web.zip"
+export FAKE_GH_UPLOAD_FAIL="" FAKE_GH_UPLOAD_FAIL_ONCE=0 FAKE_GH_DETACH_ON_FAIL=0 FAKE_GH_VIEW_FAIL=0 FAKE_GH_VIEW_FAIL_FROM="" FAKE_GH_STALE_SUCCESS="windowstead-web.zip"
 run_publish_case "foreign-algorithm digest with matching bytes" zero
 if grep -qF 'windowstead-web.zip serves different bytes than this run staged' "$SIM/stdout"; then
   fail "foreign-algorithm digest with matching bytes: a non-sha256 listing value was compared against the staged sha256"
@@ -847,7 +953,7 @@ echo "OK: a digest naming another algorithm falls back to hashing the downloaded
 # The same unusable listing digest hiding an earlier build's bytes is still a
 # mix the download fallback must see and fail on a fresh release.
 seed_state "windowstead-web.zip=sha512:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa=$SIM/old-windowstead-web.zip"
-export FAKE_GH_UPLOAD_FAIL="" FAKE_GH_DETACH_ON_FAIL=0 FAKE_GH_VIEW_FAIL=0 FAKE_GH_STALE_SUCCESS="windowstead-web.zip"
+export FAKE_GH_UPLOAD_FAIL="" FAKE_GH_UPLOAD_FAIL_ONCE=0 FAKE_GH_DETACH_ON_FAIL=0 FAKE_GH_VIEW_FAIL=0 FAKE_GH_VIEW_FAIL_FROM="" FAKE_GH_STALE_SUCCESS="windowstead-web.zip"
 run_publish_case "foreign-algorithm digest over earlier bytes" nonzero
 grep -qF 'windowstead-web.zip serves different bytes than this run staged' "$SIM/stdout" \
   || fail "foreign-algorithm digest over earlier bytes: the mix behind the unusable listing value went unnoticed"
@@ -856,7 +962,7 @@ echo "OK: a foreign-algorithm digest cannot hide an earlier build's bytes"
 # When the pre-upload snapshot cannot be listed, the step must refuse to
 # upload at all instead of sweeping blind over a possibly-live release.
 seed_state "${ALL_ASSETS[@]}"
-export FAKE_GH_UPLOAD_FAIL="" FAKE_GH_DETACH_ON_FAIL=0 FAKE_GH_VIEW_FAIL=1 FAKE_GH_STALE_SUCCESS=""
+export FAKE_GH_UPLOAD_FAIL="" FAKE_GH_UPLOAD_FAIL_ONCE=0 FAKE_GH_DETACH_ON_FAIL=0 FAKE_GH_VIEW_FAIL=1 FAKE_GH_VIEW_FAIL_FROM="" FAKE_GH_STALE_SUCCESS=""
 run_publish_case "unlistable release refuses upload" nonzero
 assert_state "unlistable release refuses upload" "${ALL_ASSETS[@]}"
 if grep -qF 'release upload' "$SIM/log"; then
@@ -874,7 +980,7 @@ echo "OK: an unlistable release is refused before any upload touches it"
 # untouched release. Restores the archive it removes.
 rm "$SIM/build/assets/web/windowstead-web.zip"
 seed_state "${ALL_ASSETS[@]}"
-export FAKE_GH_UPLOAD_FAIL="" FAKE_GH_DETACH_ON_FAIL=0 FAKE_GH_VIEW_FAIL=0 FAKE_GH_STALE_SUCCESS=""
+export FAKE_GH_UPLOAD_FAIL="" FAKE_GH_UPLOAD_FAIL_ONCE=0 FAKE_GH_DETACH_ON_FAIL=0 FAKE_GH_VIEW_FAIL=0 FAKE_GH_VIEW_FAIL_FROM="" FAKE_GH_STALE_SUCCESS=""
 run_publish_case "missing staged archive refuses upload" nonzero
 printf 'stub archive from this build: web\n' > "$SIM/build/assets/web/windowstead-web.zip"
 assert_state "missing staged archive refuses upload" "${ALL_ASSETS[@]}"
