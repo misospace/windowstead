@@ -39,6 +39,26 @@ func run_tests() -> void:
 	restore_user_data(previous_user_data)
 
 
+## The full-save skeleton nearly every round-trip payload in this suite
+## spells out by hand; `_base_save({...})` applies per-test overrides on
+## top of it. Mirrors `_base_save()` in tests/test_save_schema_defaults.gd.
+## Fresh dictionaries on every call, so tests can mutate what they get back.
+func _base_save(overrides: Dictionary = {}) -> Dictionary:
+	var payload := {
+		"tick": 0,
+		"resources": {"wood": 8, "stone": 4, "food": 2},
+		"harvested": {"wood": 0, "stone": 0, "food": 0},
+		"priority_order": ["build", "haul", "gather"],
+		"workers": [],
+		"tiles": [],
+		"builds": [],
+		"next_build_id": 1,
+		"events": [],
+	}
+	payload.merge(overrides, true)
+	return payload
+
+
 # ── Tests ─────────────────────────────────────────────────────────────────────
 
 func test_persistence_roundtrip(gs: Node) -> void:
@@ -69,17 +89,7 @@ func test_resource_operations(gs: Node) -> void:
 
 	# Bootstrap a fresh game state
 	gs.clear_game()
-	var payload := {
-		"tick": 0,
-		"resources": {"wood": 8, "stone": 4, "food": 2},
-		"harvested": {"wood": 0, "stone": 0, "food": 0},
-		"priority_order": ["build", "haul", "gather"],
-		"workers": [],
-		"tiles": [],
-		"builds": [],
-		"next_build_id": 1,
-		"events": [],
-	}
+	var payload := _base_save()
 	gs.save_game(payload)
 	var loaded = gs.load_game()
 
@@ -130,17 +140,7 @@ func test_priority_ordering(gs: Node) -> void:
 	print("--- priority ordering ---")
 
 	# Test that priority order is preserved through save/load
-	var payload := {
-		"tick": 0,
-		"resources": {"wood": 8, "stone": 4, "food": 2},
-		"harvested": {"wood": 0, "stone": 0, "food": 0},
-		"priority_order": ["gather", "haul", "build"],
-		"workers": [],
-		"tiles": [],
-		"builds": [],
-		"next_build_id": 1,
-		"events": [],
-	}
+	var payload := _base_save({"priority_order": ["gather", "haul", "build"]})
 	gs.save_game(payload)
 	var loaded = gs.load_game()
 
@@ -151,17 +151,7 @@ func test_priority_ordering(gs: Node) -> void:
 	assert_eq(order[2], "build", "priority_order: third is build")
 
 	# Test default order
-	var default_payload := {
-		"tick": 0,
-		"resources": {"wood": 8, "stone": 4, "food": 2},
-		"harvested": {"wood": 0, "stone": 0, "food": 0},
-		"priority_order": ["build", "haul", "gather"],
-		"workers": [],
-		"tiles": [],
-		"builds": [],
-		"next_build_id": 1,
-		"events": [],
-	}
+	var default_payload := _base_save()
 	gs.save_game(default_payload)
 	loaded = gs.load_game()
 	order = loaded.get("priority_order", [])
@@ -179,17 +169,7 @@ func test_tile_get_set(gs: Node) -> void:
 		for x in 5:
 			tiles.append({"kind": "ground", "amount": 0, "resource": "", "build_kind": ""})
 
-	var payload := {
-		"tick": 0,
-		"resources": {"wood": 8, "stone": 4, "food": 2},
-		"harvested": {"wood": 0, "stone": 0, "food": 0},
-		"priority_order": ["build", "haul", "gather"],
-		"workers": [],
-		"tiles": tiles,
-		"builds": [],
-		"next_build_id": 1,
-		"events": [],
-	}
+	var payload := _base_save({"tiles": tiles})
 	gs.save_game(payload)
 	var loaded = gs.load_game()
 
@@ -232,17 +212,7 @@ func test_worker_task_state(gs: Node) -> void:
 		},
 	]
 
-	var payload := {
-		"tick": 10,
-		"resources": {"wood": 8, "stone": 4, "food": 2},
-		"harvested": {"wood": 0, "stone": 0, "food": 0},
-		"priority_order": ["build", "haul", "gather"],
-		"workers": workers,
-		"tiles": [],
-		"builds": [],
-		"next_build_id": 1,
-		"events": [],
-	}
+	var payload := _base_save({"tick": 10, "workers": workers})
 	gs.save_game(payload)
 	var loaded = gs.load_game()
 
@@ -276,18 +246,7 @@ func test_save_version_tracking(gs: Node) -> void:
 	print("")
 	print("--- save version tracking ---")
 
-	var payload := {
-		"tick": 0,
-		"resources": {"wood": 8, "stone": 4, "food": 2},
-		"harvested": {"wood": 0, "stone": 0, "food": 0},
-		"priority_order": ["build", "haul", "gather"],
-		"workers": [],
-		"tiles": [],
-		"builds": [],
-		"next_build_id": 1,
-		"events": [],
-		"save_version": 1,
-	}
+	var payload := _base_save({"save_version": 1})
 	gs.save_game(payload)
 	var loaded = gs.load_game()
 
@@ -375,17 +334,7 @@ func test_event_log(gs: Node) -> void:
 		{"tick": 10, "text": "Hut built"},
 	]
 
-	var payload := {
-		"tick": 10,
-		"resources": {"wood": 8, "stone": 4, "food": 2},
-		"harvested": {"wood": 0, "stone": 0, "food": 0},
-		"priority_order": ["build", "haul", "gather"],
-		"workers": [],
-		"tiles": [],
-		"builds": [],
-		"next_build_id": 1,
-		"events": events,
-	}
+	var payload := _base_save({"tick": 10, "events": events})
 	gs.save_game(payload)
 	var loaded = gs.load_game()
 
@@ -431,18 +380,17 @@ func test_clear_game(gs: Node) -> void:
 	print("")
 	print("--- clear game ---")
 
-	var payload := {
+	var payload := _base_save({
 		"tick": 99,
 		"resources": {"wood": 100, "stone": 200},
 		"harvested": {"wood": 10, "stone": 20, "food": 30},
-		"priority_order": ["build", "haul", "gather"],
 		"workers": [{"name": "test", "pos": {"x": 0, "y": 0}, "carrying": {}, "task": {}, "break_ticks": 0}],
 		"tiles": [{"kind": "tree"}],
 		"builds": [{"id": 1}],
 		"next_build_id": 5,
 		"events": [{"tick": 1, "text": "test"}],
 		"save_version": 1,
-	}
+	})
 	gs.save_game(payload)
 	gs.clear_game()
 
@@ -463,18 +411,13 @@ func test_save_migration_hardening(gs: Node) -> void:
 
 	# ── v1 -> v2 migration (regression) ──
 	gs.clear_game()
-	var v1_payload := {
+	var v1_payload := _base_save({
 		"tick": 5,
 		"resources": {"wood": 10, "stone": 5},
 		"harvested": {"wood": 0, "stone": 0},
-		"priority_order": ["build", "haul", "gather"],
 		"workers": [{"name": "test_worker", "pos": {"x": 0, "y": 0}, "carrying": {}, "task": {}}],
-		"tiles": [],
-		"builds": [],
-		"next_build_id": 1,
-		"events": [],
 		"save_version": 1,
-	}
+	})
 	gs.save_game(v1_payload)
 	var migrated = gs.load_game()
 	assert_eq(int(migrated.get("save_version", -1)), 2, "migration_v1_to_v2: version upgraded to 2")
@@ -486,53 +429,38 @@ func test_save_migration_hardening(gs: Node) -> void:
 
 	# ── Future version (> 2) is rejected ──
 	gs.clear_game()
-	var future_payload := {
-		"tick": 0,
+	var future_payload := _base_save({
 		"resources": {"wood": 1},
 		"harvested": {},
 		"priority_order": [],
-		"workers": [],
-		"tiles": [],
-		"builds": [],
 		"next_build_id": 0,
-		"events": [],
 		"save_version": 99,
-	}
+	})
 	gs.save_game(future_payload)
 	var future_result = gs.load_game()
 	assert_empty(future_result, "migration_future: future version rejected")
 
 	# ── Version 0 (missing) is rejected ──
 	gs.clear_game()
-	var v0_payload := {
-		"tick": 0,
+	var v0_payload := _base_save({
 		"resources": {"wood": 1},
 		"harvested": {},
 		"priority_order": [],
-		"workers": [],
-		"tiles": [],
-		"builds": [],
 		"next_build_id": 0,
-		"events": [],
 		"save_version": 0,
-	}
+	})
 	gs.save_game(v0_payload)
 	var v0_result = gs.load_game()
 	assert_empty(v0_result, "migration_v0: version 0 rejected")
 
 	# ── Missing save_version key treated as current version (backward compatible) ──
 	gs.clear_game()
-	var no_version_payload := {
-		"tick": 0,
+	var no_version_payload := _base_save({
 		"resources": {"wood": 1},
 		"harvested": {},
 		"priority_order": [],
-		"workers": [],
-		"tiles": [],
-		"builds": [],
 		"next_build_id": 0,
-		"events": [],
-	}
+	})
 	gs.save_game(no_version_payload)
 	var no_version_result = gs.load_game()
 	assert_not_empty(no_version_result, "migration_no_version: missing version treated as current")
@@ -550,18 +478,13 @@ func test_save_migration_hardening(gs: Node) -> void:
 
 	# ── Malformed save: missing required key 'resources' ──
 	gs.clear_game()
-	var malformed_resources_str := {
-		"tick": 0,
+	var malformed_resources_str := _base_save({
 		"resources": "not_a_dict",
 		"harvested": {},
 		"priority_order": [],
-		"workers": [],
-		"tiles": [],
-		"builds": [],
 		"next_build_id": 0,
-		"events": [],
 		"save_version": 2,
-	}
+	})
 	gs.save_game(malformed_resources_str)
 	var malformed_resources_result = gs.load_game()
 	assert_empty(malformed_resources_result, "malformed_resources_type: non-dict resources rejected")
@@ -571,18 +494,14 @@ func test_save_migration_hardening(gs: Node) -> void:
 	var bad_tiles := []
 	for i in 30:  # 30 is not a valid grid size
 		bad_tiles.append({"kind": "ground", "amount": 0, "resource": "", "build_kind": ""})
-	var payload_bad_tiles := {
-		"tick": 0,
+	var payload_bad_tiles := _base_save({
 		"resources": {"wood": 1},
 		"harvested": {},
 		"priority_order": [],
-		"workers": [],
 		"tiles": bad_tiles,
-		"builds": [],
 		"next_build_id": 0,
-		"events": [],
 		"save_version": 2,
-	}
+	})
 	gs.save_game(payload_bad_tiles)
 	var bad_tiles_result = gs.load_game()
 	assert_empty(bad_tiles_result, "malformed_bad_tile_count: invalid tile count rejected")
@@ -596,36 +515,29 @@ func test_save_migration_hardening(gs: Node) -> void:
 				tiles_missing_key.append({"kind": "ground", "amount": 0, "resource": ""})  # missing build_kind
 			else:
 				tiles_missing_key.append({"kind": "ground", "amount": 0, "resource": "", "build_kind": ""})
-	var payload_tile_key := {
-		"tick": 0,
+	var payload_tile_key := _base_save({
 		"resources": {"wood": 1},
 		"harvested": {},
 		"priority_order": [],
-		"workers": [],
 		"tiles": tiles_missing_key,
-		"builds": [],
 		"next_build_id": 0,
-		"events": [],
 		"save_version": 2,
-	}
+	})
 	gs.save_game(payload_tile_key)
 	var tile_key_result = gs.load_game()
 	assert_empty(tile_key_result, "malformed_tile_missing_key: tile missing key rejected")
 
 	# ── Valid v2 save still works after all hardening ──
 	gs.clear_game()
-	var valid_v2 := {
+	var valid_v2 := _base_save({
 		"tick": 100,
 		"resources": {"wood": 50, "stone": 30},
 		"harvested": {"wood": 10, "stone": 5},
-		"priority_order": ["build", "haul", "gather"],
 		"workers": [{"name": "Ava", "pos": {"x": 0, "y": 0}, "carrying": {}, "task": {}, "break_ticks": 0, "spawn_tick": 0}],
-		"tiles": [],
-		"builds": [],
 		"next_build_id": 3,
 		"events": [{"tick": 1, "text": "ok"}],
 		"save_version": 2,
-	}
+	})
 	gs.save_game(valid_v2)
 	var valid_result = gs.load_game()
 	assert_eq(int(valid_result.get("tick", -1)), 100, "valid_v2: tick preserved")
@@ -715,18 +627,7 @@ func test_resource_reservations(gs: Node) -> void:
 
 	# ── Test 1: reserved_resources field in bootstrap state ──
 	gs.clear_game()
-	var payload := {
-		"tick": 0,
-		"resources": {"wood": 8, "stone": 4, "food": 2},
-		"harvested": {"wood": 0, "stone": 0, "food": 0},
-		"priority_order": ["build", "haul", "gather"],
-		"workers": [],
-		"tiles": [],
-		"builds": [],
-		"next_build_id": 1,
-		"reserved_resources": {"wood": 2, "stone": 0},
-		"events": [],
-	}
+	var payload := _base_save({"reserved_resources": {"wood": 2, "stone": 0}})
 	gs.save_game(payload)
 	var loaded = gs.load_game()
 	assert_not_empty(loaded, "reservations: save with reserved_resources loads")
@@ -735,18 +636,13 @@ func test_resource_reservations(gs: Node) -> void:
 
 	# ── Test 2: backward compat — old save without reserved_resources loads ──
 	gs.clear_game()
-	var legacy_payload := {
+	var legacy_payload := _base_save({
 		"tick": 5,
 		"resources": {"wood": 10, "stone": 5},
 		"harvested": {"wood": 0, "stone": 0},
-		"priority_order": ["build", "haul", "gather"],
 		"workers": [{"name": "test_worker", "pos": {"x": 0, "y": 0}, "carrying": {}, "task": {}}],
-		"tiles": [],
-		"builds": [],
-		"next_build_id": 1,
-		"events": [],
 		"save_version": 2,
-	}
+	})
 	gs.save_game(legacy_payload)
 	var legacy_loaded = gs.load_game()
 	assert_not_empty(legacy_loaded, "reservations: legacy save without reserved_resources loads")
@@ -754,19 +650,14 @@ func test_resource_reservations(gs: Node) -> void:
 
 	# ── Test 3: reserved_resources survives migration v1→v2 ──
 	gs.clear_game()
-	var v1_with_reservations := {
+	var v1_with_reservations := _base_save({
 		"tick": 10,
 		"resources": {"wood": 10, "stone": 5},
 		"harvested": {"wood": 0, "stone": 0},
-		"priority_order": ["build", "haul", "gather"],
 		"workers": [{"name": "Mara", "pos": {"x": 0, "y": 0}, "carrying": {}, "task": {}}],
-		"tiles": [],
-		"builds": [],
-		"next_build_id": 1,
 		"reserved_resources": {"food": 3},
-		"events": [],
 		"save_version": 1,
-	}
+	})
 	gs.save_game(v1_with_reservations)
 	var migrated = gs.load_game()
 	assert_eq(int(migrated.get("save_version", -1)), 2, "reservations: v1->v2 migration succeeds")
@@ -774,17 +665,7 @@ func test_resource_reservations(gs: Node) -> void:
 
 	# ── Test 4: reserved_resources empty by default in bootstrap ──
 	gs.clear_game()
-	var fresh_payload := {
-		"tick": 0,
-		"resources": {"wood": 8, "stone": 4, "food": 2},
-		"harvested": {"wood": 0, "stone": 0, "food": 0},
-		"priority_order": ["build", "haul", "gather"],
-		"workers": [],
-		"tiles": [],
-		"builds": [],
-		"next_build_id": 1,
-		"events": [],
-	}
+	var fresh_payload := _base_save()
 	gs.save_game(fresh_payload)
 	var fresh_loaded = gs.load_game()
 	# No reserved_resources field — should load fine (backward compat)
@@ -792,18 +673,7 @@ func test_resource_reservations(gs: Node) -> void:
 
 	# ── Test 5: reserved_resources persists through update ──
 	gs.clear_game()
-	var state := {
-		"tick": 0,
-		"resources": {"wood": 8, "stone": 4, "food": 2},
-		"harvested": {"wood": 0, "stone": 0, "food": 0},
-		"priority_order": ["build", "haul", "gather"],
-		"workers": [],
-		"tiles": [],
-		"builds": [],
-		"next_build_id": 1,
-		"reserved_resources": {"wood": 3, "food": 1},
-		"events": [],
-	}
+	var state := _base_save({"reserved_resources": {"wood": 3, "food": 1}})
 	gs.save_game(state)
 	state["tick"] = 5
 	state["resources"]["wood"] = 6  # wood consumed

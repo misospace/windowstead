@@ -50,6 +50,7 @@ func run_tests() -> void:
 	await _rejected_save_leaves_configuration_alone()
 	await _compatible_save_still_switches_anchor()
 	await _rejected_restore_reverts_the_disk()
+	await _unpromoted_restore_reverts_via_staging()
 	await _bootstrap_discards_restore_staging()
 
 	main.queue_free()
@@ -197,6 +198,70 @@ func _rejected_restore_reverts_the_disk() -> void:
 		"revert: the revert consumed the pending flag")
 	assert_true(_latest_event_mentions("Restore reverted"),
 		"revert: the player is told the restore was undone")
+
+
+## Issue #595 review: a restore that lands but cannot promote its capture
+## still arms the revert flag, so when the load gates reject the restored
+## save, _revert_failed_restore() reverts the disk through the kept
+## staging capture. Without the arm the staging fallback would have no
+## reachable production caller, and PR 525's automatic revert would skip
+## the unpromoted arm.
+func _unpromoted_restore_reverts_via_staging() -> void:
+	print("")
+	print("--- unpromoted restore reverts through the kept capture (issue #595) ---")
+
+	var gs: Node = root.get_node("/root/GameState")
+	if not assert_true(gs != null, "unpromoted: the GameState autoload is reachable"):
+		return
+
+	var colony := _save_with({"dock_anchor": "left"})
+	colony["tick"] = COLONY_TICK
+	colony["events"] = [{"tick": 0, "text": "unpromoted pre-restore marker"}]
+	gs.save_game(colony)
+
+	# A backup the gate rejects: vertical anchor named, bottom-sized grid.
+	var rejected := _save_with({"dock_anchor": "left", "tile_count": BOTTOM_TILES})
+	rejected["events"] = [{"tick": 0, "text": "unpromoted restored marker"}]
+	gs.save_game(rejected)
+	if not assert_true(not gs.backup_save().is_empty(),
+			"unpromoted: the rejected save is captured as the backup"):
+		return
+	gs.save_game(colony)
+
+	# Fail only the promotion write: the restore lands, the colony capture
+	# stays in the staging slot, and the revert flag still arms.
+	var promotion_tmp := String(gs._copy_tmp_path(String(gs.UNDO_SAVE_PATH)))
+	var previous_hook: Callable = gs._copy_write_hook
+	gs._copy_write_hook = func(tmp_path: String, content: String) -> bool:
+		if tmp_path == promotion_tmp:
+			return false
+		return gs._copy_write_impl(tmp_path, content)
+	var restored: String = gs.restore_backup()
+	gs._copy_write_hook = previous_hook
+	if not assert_true(not restored.is_empty(),
+			"unpromoted: the restore lands even when the promotion write fails"):
+		return
+	assert_true(gs.restore_is_pending(),
+		"unpromoted: a landed restore arms the revert flag even when its promotion failed")
+	assert_true(FileAccess.file_exists(String(gs.UNDO_STAGE_PATH)),
+		"unpromoted: the kept staging capture is on disk")
+
+	main.load_saved_game()
+	await process_frame
+
+	var disk := _read_text(USER_SAVE_PATH)
+	assert_true(disk.contains("unpromoted pre-restore marker"),
+		"unpromoted revert: the disk holds the pre-restore save again")
+	assert_true(disk.contains("\"tick\":%d" % COLONY_TICK),
+		"unpromoted revert: the reverted disk save carries the colony tick")
+	assert_false(disk.contains("unpromoted restored marker"),
+		"unpromoted revert: the rejected backup is gone from the disk")
+	assert_false(gs.restore_is_pending(),
+		"unpromoted revert: the revert consumed the pending flag")
+	assert_false(FileAccess.file_exists(String(gs.UNDO_STAGE_PATH)),
+		"unpromoted revert: the staging capture was consumed")
+	assert_true(_latest_event_mentions("Restore reverted"),
+		"unpromoted revert: the player is told the restore was undone")
 
 
 ## Issue #525 review: bootstrap_state() must discard the whole restore

@@ -38,8 +38,17 @@ func run_tests() -> void:
 	flow_restore_named_key_web()
 	flow_restore_non_dictionary_live_read_web()
 	flow_unarmed_restore_drops_stale_undo_web()
+	flow_failed_restore_preserves_undo_slot_web()
+	flow_restore_landed_but_promotion_fails_web()
+	flow_failed_restore_keeps_foreign_staging_capture_web()
+	flow_failed_restore_moves_kept_capture_web()
 	flow_backup_pruning_web()
 	flow_clear_game_keeps_web_backups()
+	flow_delete_live_save_keeps_web_backups()
+	flow_delete_live_save_removal_failure_keeps_everything()
+	flow_corrupt_payload_counts_as_live_save_web()
+	flow_restore_stages_unparseable_live_payload_web()
+	flow_failed_restore_reapplies_unparseable_capture_web()
 	flow_backup_skips_when_no_live_save()
 	flow_backup_write_failure_returns_empty()
 	flow_restore_write_failure_returns_empty()
@@ -57,13 +66,16 @@ func setup() -> void:
 	_prior_writer = _gs._local_storage_writer
 	_prior_remover = _gs._local_storage_remover
 	_gs.use_local_storage = true
-	_gs._local_storage_reader = func(key: String) -> Dictionary:
+	# Mirrors the production reader: a payload that cannot be parsed comes
+	# back as its raw String, an absent slot as {} (PR #599 review).
+	_gs._local_storage_reader = func(key: String) -> Variant:
 		if not _ls.has(key):
 			return {}
-		var parsed = JSON.parse_string(String(_ls[key]))
+		var raw := String(_ls[key])
+		var parsed = JSON.parse_string(raw)
 		if typeof(parsed) == TYPE_STRING:
 			parsed = JSON.parse_string(parsed)
-		return parsed if parsed is Dictionary else {}
+		return parsed if parsed is Dictionary else raw
 	_gs._local_storage_writer = func(key: String, payload: String) -> bool:
 		if _fail_write_keys.has(key):
 			return false
@@ -161,8 +173,9 @@ func flow_undo_without_snapshot_returns_empty_web() -> void:
 	assert_false(_gs.has_restore_undo(), "no undo snapshot on a clear store")
 	assert_eq(_gs.undo_restore_backup(), "", "undo_restore_backup without a snapshot returns empty")
 
-# 3d) restore_backup() aborts when the live save cannot be snapshotted,
-# leaving the live save and the backup set untouched (issue #525).
+# 3d) restore_backup() aborts when the live save cannot be staged for
+# snapshotting, leaving the live save and the backup set untouched
+# (issues #525, #595).
 func flow_restore_aborts_when_undo_snapshot_fails_web() -> void:
 	_ls.clear()
 	_gs._backup_counter = 0
@@ -170,9 +183,10 @@ func flow_restore_aborts_when_undo_snapshot_fails_web() -> void:
 	_gs.backup_save()
 	_gs.save_game(_valid_state(80))
 	var backups_before: String = String(_ls.get(GameState.BACKUP_STORAGE_KEY, ""))
-	_fail_write_keys[GameState.UNDO_SAVE_KEY] = true
-	assert_eq(_gs.restore_backup(), "", "restore aborts when the pre-restore snapshot cannot be written")
+	_fail_write_keys[GameState.UNDO_STAGE_KEY] = true
+	assert_eq(_gs.restore_backup(), "", "restore aborts when the pre-restore snapshot cannot be staged")
 	_fail_write_keys.clear()
+	assert_false(_ls.has(GameState.UNDO_STAGE_KEY), "aborted restore leaves no staging key behind")
 	assert_eq(int(_gs.load_game().get("tick", -1)), 80, "aborted restore leaves the live save untouched")
 	assert_false(_gs.restore_is_pending(), "aborted restore does not arm the revert flag")
 	assert_eq(String(_ls.get(GameState.BACKUP_STORAGE_KEY, "")), backups_before,
@@ -242,6 +256,152 @@ func flow_unarmed_restore_drops_stale_undo_web() -> void:
 	assert_eq(_gs.undo_restore_backup(), "", "no stale web snapshot is left to apply")
 	assert_eq(int(_gs.load_game().get("tick", -1)), 10, "the restored backup survives the stale-slot cleanup")
 
+# 3h) a restore whose live-save write FAILS keeps the previous undo slot:
+# the new capture goes to the staging key and is only promoted after the
+# live write lands (issue #595).
+func flow_failed_restore_preserves_undo_slot_web() -> void:
+	_ls.clear()
+	_gs._backup_counter = 0
+	_gs.save_game(_valid_state(5))
+	var backup: String = _gs.backup_save()
+	if not assert_true(not backup.is_empty(), "web backup exists for the failed-restore flow"):
+		return
+	_gs.save_game(_valid_state(100))
+	assert_true(not _gs.snapshot_for_restore().is_empty(), "web undo slot seeded with the older save")
+	_gs.save_game(_valid_state(200))
+	_fail_write_keys[GameState.SAVE_KEY] = true
+	assert_eq(_gs.restore_backup(backup), "", "web restore reports failure when the live write fails")
+	_fail_write_keys.clear()
+	assert_eq(int(_gs.load_game().get("tick", -1)), 200, "failed web restore leaves the live save untouched")
+	assert_true(_gs.has_restore_undo(), "failed web restore keeps the previous undo snapshot")
+	assert_false(_gs.restore_is_pending(), "a failed web restore arms nothing")
+	assert_true(_ls.has(GameState.UNDO_STAGE_KEY),
+		"failed web restore keeps its staging capture as the only in-app copy")
+	var undone: String = _gs.undo_restore_backup()
+	if not assert_eq(undone, GameState.UNDO_SAVE_KEY, "undo still available after the failed web restore"):
+		return
+	assert_eq(int(_gs.load_game().get("tick", -1)), 100, "undo recovers the previous snapshot past the failed restore")
+	# A second, successful restore rotates the undo to the live save it
+	# just replaced.
+	assert_eq(_gs.restore_backup(backup), backup, "the same web backup restores after the failed attempt")
+	assert_eq(int(_gs.load_game().get("tick", -1)), 5, "the second restore applied the backup")
+	assert_eq(int(_gs._local_storage_reader.call(GameState.UNDO_SAVE_KEY).get("tick", -1)), 100,
+		"a successful restore rotates the undo to the live save it replaced")
+	assert_false(_ls.has(GameState.UNDO_STAGE_KEY), "successful web restore discards its staging key")
+
+# 3i) promotion failure after the live write landed: the restore drops
+# the stale undo slot (the issue #525 invariant, re-expressed for issue
+# #595 staging) but keeps the staged capture — the only copy of the save
+# the restore replaced — and still arms the revert flag, so the load
+# gates can revert through it and undo_restore_backup() falls back to it.
+func flow_restore_landed_but_promotion_fails_web() -> void:
+	_ls.clear()
+	_gs._backup_counter = 0
+	_gs.save_game(_valid_state(5))
+	var backup: String = _gs.backup_save()
+	if not assert_true(not backup.is_empty(), "web backup exists for the promotion-failure flow"):
+		return
+	_gs.save_game(_valid_state(100))
+	assert_true(not _gs.snapshot_for_restore().is_empty(), "web undo slot seeded for the promotion-failure flow")
+	_gs.save_game(_valid_state(200))
+	_fail_write_keys[GameState.UNDO_SAVE_KEY] = true
+	var restored: String = _gs.restore_backup(backup)
+	_fail_write_keys.clear()
+	assert_eq(restored, backup, "the restore lands even when the undo slot write fails after staging")
+	assert_eq(int(_gs.load_game().get("tick", -1)), 5, "the landed restore applied the backup")
+	assert_true(_gs.restore_is_pending(),
+		"a landed restore arms the revert flag even when its promotion failed")
+	assert_false(_ls.has(GameState.UNDO_SAVE_KEY), "a landed restore never keeps a stale undo slot it could not replace")
+	assert_true(_gs.has_restore_undo(), "the kept staging capture is surfaced as an undo")
+	assert_true(_ls.has(GameState.UNDO_STAGE_KEY),
+		"a failed promotion keeps the staged capture: the only copy of the replaced live save")
+	assert_eq(int(_gs._local_storage_reader.call(GameState.UNDO_STAGE_KEY).get("tick", -1)), 200,
+		"the retained staging key holds the pre-restore live save")
+	var undone: String = _gs.undo_restore_backup()
+	assert_eq(undone, GameState.UNDO_STAGE_KEY, "undo falls back to the kept staging key")
+	assert_eq(int(_gs.load_game().get("tick", -1)), 200,
+		"undo recovers the pre-restore live save from the staging key")
+	assert_false(_ls.has(GameState.UNDO_STAGE_KEY), "undo consumes the staging key")
+	assert_false(_gs.has_restore_undo(), "no undo remains once the staging capture is consumed")
+	assert_false(_gs.restore_is_pending(), "undoing the kept capture clears the revert flag")
+
+# 3j) a failed restore that captured nothing (no live save to stage)
+# never drops a staging slot it did not write: a kept promotion-failure
+# capture survives it (issue #595 review).
+func flow_failed_restore_keeps_foreign_staging_capture_web() -> void:
+	_ls.clear()
+	_gs._backup_counter = 0
+	_gs.save_game(_valid_state(5))
+	var backup: String = _gs.backup_save()
+	if not assert_true(not backup.is_empty(), "web backup exists for the foreign-capture flow"):
+		return
+	_gs.save_game(_valid_state(100))
+	_gs.save_game(_valid_state(200))
+	# Promotion fails: the live save (tick 200) stays in the staging key
+	# as the only copy of the replaced save.
+	_fail_write_keys[GameState.UNDO_SAVE_KEY] = true
+	var landed: String = _gs.restore_backup(backup)
+	_fail_write_keys.clear()
+	if not assert_eq(landed, backup, "the web restore lands even when the promotion write fails"):
+		return
+	assert_true(_ls.has(GameState.UNDO_STAGE_KEY), "the failed promotion keeps the staged capture")
+	# The live save disappears and the next restore's live write fails:
+	# that restore staged nothing, so it must not touch the kept capture.
+	_ls.erase(GameState.SAVE_KEY)
+	_fail_write_keys[GameState.SAVE_KEY] = true
+	assert_eq(_gs.restore_backup(backup), "", "the web restore fails when the live write fails")
+	_fail_write_keys.clear()
+	assert_true(_ls.has(GameState.UNDO_STAGE_KEY),
+		"a failed web restore that captured nothing leaves the kept capture in place")
+	assert_eq(int(_gs._local_storage_reader.call(GameState.UNDO_STAGE_KEY).get("tick", -1)), 200,
+		"the kept capture still holds the pre-restore live save")
+	assert_true(_gs.has_restore_undo(), "the kept capture is still surfaced as an undo")
+
+# 3k) a failed restore keeps its own capture in the staging key and moves the
+# kept capture into the empty undo key (issue #595 review): writing the kept
+# capture back over the staging key would strand the failed restore's own
+# capture — the pre-restore save, and in a double-failure the only in-app copy
+# of the newest colony — so the kept capture moves to the undo key instead
+# (the promotion failure cleared it), and the undo snapshot is never displaced.
+func flow_failed_restore_moves_kept_capture_web() -> void:
+	_ls.clear()
+	_gs._backup_counter = 0
+	_gs.save_game(_valid_state(5))
+	var backup: String = _gs.backup_save()
+	if not assert_true(not backup.is_empty(), "web backup exists for the kept-capture restore flow"):
+		return
+	_gs.save_game(_valid_state(100))
+	_gs.save_game(_valid_state(200))
+	# Promotion fails: the live save (tick 200) stays in the staging key
+	# as the only copy of the replaced save, and the undo key is cleared.
+	_fail_write_keys[GameState.UNDO_SAVE_KEY] = true
+	var landed: String = _gs.restore_backup(backup)
+	_fail_write_keys.clear()
+	if not assert_eq(landed, backup, "the web restore lands even when the promotion write fails"):
+		return
+	# The live save still exists (tick 5). The next restore's staging write
+	# overwrites the kept capture, and its live write then fails.
+	_fail_write_keys[GameState.SAVE_KEY] = true
+	assert_eq(_gs.restore_backup(backup), "", "the web restore fails when the live write fails")
+	_fail_write_keys.clear()
+	assert_eq(int(_gs.load_game().get("tick", -1)), 5, "the failed restore leaves the live save untouched")
+	assert_true(_ls.has(GameState.UNDO_STAGE_KEY),
+		"a failed web restore keeps its own capture in the staging key")
+	assert_eq(int(_gs._local_storage_reader.call(GameState.UNDO_STAGE_KEY).get("tick", -1)), 5,
+		"the staging key holds the failed restore's pre-restore capture, not the older kept capture")
+	assert_eq(int(_gs._local_storage_reader.call(GameState.UNDO_SAVE_KEY).get("tick", -1)), 200,
+		"the kept capture moved into the empty undo key instead of being written back")
+	assert_true(_gs.has_restore_undo(), "both captures are still surfaced as an undo")
+	assert_false(_gs.restore_is_pending(), "a failed restore arms nothing")
+	# The kept capture stays reachable through undo: undo prefers the undo
+	# key, so it recovers the kept capture past the failed restore.
+	var undone: String = _gs.undo_restore_backup()
+	if not assert_eq(undone, GameState.UNDO_SAVE_KEY,
+			"undo still recovers the kept capture from the undo key"):
+		return
+	assert_eq(int(_gs.load_game().get("tick", -1)), 200,
+		"undo recovers the kept capture past the failed restore")
+
 # 4) backup_save() prunes the oldest web backups beyond MAX_BACKUPS.
 func flow_backup_pruning_web() -> void:
 	_ls.clear()
@@ -279,6 +439,126 @@ func flow_clear_game_keeps_web_backups() -> void:
 	assert_true(not restored.is_empty(), "web restore_backup works after clear_game")
 	var loaded: Dictionary = _gs.load_game()
 	assert_eq(int(loaded.get("tick", -1)), 7, "web restore_backup recovers the pre-clear save")
+
+# 5b) delete_live_save() (issue #601) is the save-only escape: like
+# clear_game() it removes the live save and the undo slot and leaves web
+# backups restorable, but it must NOT touch SETTINGS_KEY.
+func flow_delete_live_save_keeps_web_backups() -> void:
+	_ls.clear()
+	_gs._backup_counter = 0
+	_ls[GameState.SETTINGS_KEY] = JSON.stringify({"dock_anchor": "bottom"})
+	_gs.save_game(_valid_state(7))
+	assert_true(not _gs.backup_save().is_empty(), "web backup created before delete_live_save")
+	assert_false(_gs.snapshot_for_restore().is_empty(), "web undo slot seeded before delete_live_save")
+	_gs.restore_backup()
+	assert_true(_gs.restore_is_pending(), "web restore armed the revert flag")
+	assert_false(_gs.delete_live_save("stale-fingerprint"),
+		"web delete_live_save refuses a fingerprint that is not the live save")
+	assert_true(_ls.has(GameState.SAVE_KEY), "the refused delete leaves the live web save")
+	assert_true(_gs.delete_live_save(_gs.live_save_fingerprint()),
+		"web delete_live_save reports success for the verified save")
+	assert_false(_ls.has(GameState.SAVE_KEY), "delete_live_save removes the live web save")
+	assert_false(_ls.has(GameState.UNDO_SAVE_KEY), "delete_live_save removes the web undo slot")
+	assert_false(_gs.restore_is_pending(), "delete_live_save clears the revert flag")
+	assert_true(_ls.has(GameState.SETTINGS_KEY), "delete_live_save keeps the web settings key")
+	assert_true(_ls.has(GameState.BACKUP_STORAGE_KEY), "delete_live_save keeps the web backup storage key")
+	assert_true(not _gs.list_backups().is_empty(), "web backups remain listable after delete_live_save")
+	var restored: String = _gs.restore_backup()
+	assert_true(not restored.is_empty(), "web restore_backup works after delete_live_save")
+	assert_eq(int(_gs.load_game().get("tick", -1)), 7, "web restore recovers the pre-delete save")
+
+# 5c) When the storage removal silently fails, delete_live_save reports
+# failure and keeps every key — including the undo staging for the save
+# that is still live (issue #601).
+func flow_delete_live_save_removal_failure_keeps_everything() -> void:
+	_ls.clear()
+	_gs._backup_counter = 0
+	_gs.save_game(_valid_state(9))
+	assert_false(_gs.snapshot_for_restore().is_empty(), "web undo slot seeded before failed delete")
+	var working_remover: Callable = _gs._local_storage_remover
+	_gs._local_storage_remover = func(_key: String) -> void: pass
+	assert_false(_gs.delete_live_save(_gs.live_save_fingerprint()),
+		"web delete_live_save reports failure when removal silently fails")
+	_gs._local_storage_remover = working_remover
+	assert_true(_ls.has(GameState.SAVE_KEY), "failed delete_live_save leaves the live web save")
+	assert_true(_gs.has_restore_undo(), "failed delete_live_save keeps the undo slot")
+
+# 5d) A payload that exists but cannot be parsed still counts as a live
+# save (PR #599 review): has_live_save() says so, backup_save() refuses to
+# snapshot it, and Delete Save is what clears it — a startup reset must
+# block instead of overwriting data that may still be recoverable.
+func flow_corrupt_payload_counts_as_live_save_web() -> void:
+	_ls.clear()
+	assert_false(_gs.has_live_save(), "an absent web slot is not a live save")
+	assert_eq(_gs.live_save_fingerprint(), "", "an absent web slot has no fingerprint")
+	_gs.save_game(_valid_state(1))
+	assert_true(_gs.has_live_save(), "a valid web save counts as a live save")
+	assert_false(_gs.live_save_fingerprint().is_empty(), "a valid web save has a fingerprint")
+	_ls[GameState.SAVE_KEY] = "{not json"
+	assert_true(_gs.has_live_save(), "an unparseable web payload counts as a live save")
+	assert_eq(_gs.live_save_fingerprint(), "{not json",
+		"the fingerprint of an unparseable payload is the raw payload")
+	assert_eq(_gs.backup_save(), "", "an unparseable web payload cannot be snapshotted")
+	assert_false(_ls.has(GameState.BACKUP_STORAGE_KEY), "the refused snapshot writes no backup entry")
+	assert_eq(String(_ls[GameState.SAVE_KEY]), "{not json",
+		"the refused snapshot leaves the unparseable payload untouched")
+	assert_true(_gs.delete_live_save(_gs.live_save_fingerprint()),
+		"Delete Save clears an unparseable web payload")
+	assert_false(_ls.has(GameState.SAVE_KEY), "the unparseable slot is gone after the delete")
+	assert_false(_gs.has_live_save(), "the deleted slot reads as absent")
+	assert_eq(_gs.live_save_fingerprint(), "", "the deleted slot has no fingerprint")
+	# An empty-Dictionary payload holds no colony and keeps reading as absent.
+	_ls[GameState.SAVE_KEY] = "{}"
+	assert_false(_gs.has_live_save(), "an empty-Dictionary web payload reads as absent")
+
+# 5e) A restore over an unparseable live payload still stages it (PR #599
+# review): the raw text is kept as a wrapped capture under the undo key, so
+# the potentially recoverable slot is never overwritten without an undo copy,
+# and Undo Restore re-applies the raw text verbatim.
+func flow_restore_stages_unparseable_live_payload_web() -> void:
+	_ls.clear()
+	_gs._backup_counter = 0
+	_gs.save_game(_valid_state(10))
+	var backup: String = _gs.backup_save()
+	if not assert_true(not backup.is_empty(), "web backup exists for the unparseable-live flow"):
+		return
+	var raw := "{not json"
+	_ls[GameState.SAVE_KEY] = raw
+	var restored: String = _gs.restore_backup()
+	assert_eq(restored, backup, "restore proceeds over an unparseable live payload")
+	assert_eq(int(_gs.load_game().get("tick", -1)), 10, "the restore applied the backup")
+	assert_true(_gs.has_restore_undo(), "the raw live payload was captured for undo")
+	assert_true(_gs.restore_is_pending(), "a restore that captured the raw payload arms the revert flag")
+	var undone: String = _gs.undo_restore_backup()
+	if not assert_eq(undone, GameState.UNDO_SAVE_KEY, "undo consumes the wrapped raw capture"):
+		return
+	assert_eq(String(_ls.get(GameState.SAVE_KEY, "")), raw,
+		"undo re-applies the raw payload verbatim, not the wrapper")
+	assert_eq(_gs.undo_restore_backup(), "", "the consumed capture is never applied twice")
+
+# 5f) A failed restore over an unparseable live payload keeps the wrapped raw
+# capture in the staging key, and reapply_failed_restore_capture() puts the
+# raw payload back verbatim (PR #599 review).
+func flow_failed_restore_reapplies_unparseable_capture_web() -> void:
+	_ls.clear()
+	_gs._backup_counter = 0
+	_gs.save_game(_valid_state(10))
+	var backup: String = _gs.backup_save()
+	if not assert_true(not backup.is_empty(), "web backup exists for the reapply flow"):
+		return
+	var raw := "{not json"
+	_ls[GameState.SAVE_KEY] = raw
+	_fail_write_keys[GameState.SAVE_KEY] = true
+	assert_eq(_gs.restore_backup(), "", "restore fails when the live write fails")
+	_fail_write_keys.clear()
+	assert_true(_gs.has_restore_undo(), "the failed restore kept the raw capture")
+	assert_true(_ls.has(GameState.UNDO_STAGE_KEY), "the failed restore kept its staging capture")
+	var reapplied: String = _gs.reapply_failed_restore_capture()
+	if not assert_eq(reapplied, GameState.UNDO_STAGE_KEY, "reapply consumes the staging capture"):
+		return
+	assert_eq(String(_ls.get(GameState.SAVE_KEY, "")), raw,
+		"reapply re-applies the raw payload verbatim, not the wrapper")
+	assert_true(_ls.has(GameState.BACKUP_STORAGE_KEY), "the reapply leaves the backup set in place")
 
 # 6) backup_save() is a no-op when there is no live save to back up.
 func flow_backup_skips_when_no_live_save() -> void:

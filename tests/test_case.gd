@@ -127,9 +127,13 @@ const USER_BACKUP_PREFIX := "windowstead-backup-"
 ## Mirrors GameState.UNDO_SAVE_PATH (scripts/game_state.gd): the pre-restore
 ## snapshot slot, which clear_game() discards with the colony (issue #525).
 const USER_UNDO_PATH := "user://windowstead-undo.save"
+## Mirrors GameState.UNDO_STAGE_PATH (scripts/game_state.gd): the transient
+## pre-restore staging slot (issue #595).
+const USER_UNDO_STAGE_PATH := "user://windowstead-undo-stage.save"
 
 ## Snapshot the player data this suite may trample: save, settings, the
-## restore-undo slot, and every existing backup, keyed by "user://" path so
+## restore-undo slot, its staging slot, and every existing backup, keyed
+## by "user://" path so
 ## teardown can put each file back under its original (timestamped) name. Call BEFORE any node exists that
 ## could write, i.e. as the first statement of run_tests(), keep the result,
 ## and pass it to restore_user_data() at teardown. A round-trip test may
@@ -145,6 +149,7 @@ func capture_user_data() -> Dictionary:
 		"save": _capture_user_file_text(USER_SAVE_PATH),
 		"settings": _capture_user_file_text(USER_SETTINGS_PATH),
 		"undo": _capture_user_file_text(USER_UNDO_PATH),
+		"undo_stage": _capture_user_file_text(USER_UNDO_STAGE_PATH),
 		"backups": backups,
 	}
 	if is_first_capture:
@@ -171,9 +176,34 @@ func restore_user_data(captured: Dictionary) -> void:
 		_remove_pending_snapshot()
 
 
+## True when every captured slot could be put back by restore_user_data():
+## a null slot (exists but unreadable) can never be written back, so a suite
+## that resets user:// must refuse to run rather than delete such a file for
+## good (PR #599 review). Checks the four file slots and every captured
+## backup.
+func capture_is_restorable(captured: Dictionary) -> bool:
+	for key in ["save", "settings", "undo", "undo_stage"]:
+		if typeof(captured.get(key, null)) == TYPE_NIL:
+			return false
+	var backups: Dictionary = captured.get("backups", {})
+	for value in backups.values():
+		if typeof(value) == TYPE_NIL:
+			return false
+	return true
+
+
+## Drop the crash-recovery journal without replaying it — for a setup that
+## aborts BEFORE any mutation. The journaled snapshot describes the pre-run
+## state, so replaying it after the player has made progress would overwrite
+## that progress with stale data (PR #599 review). Only safe while the run
+## knows it changed nothing.
+func discard_pending_user_data() -> void:
+	_remove_pending_snapshot()
+
+
 ## Re-apply one capture_user_data() snapshot (same tri-state contract).
 func _apply_user_data_snapshot(snapshot: Dictionary) -> void:
-	for key in ["save", "settings", "undo"]:
+	for key in ["save", "settings", "undo", "undo_stage"]:
 		# A journal written before the undo slot existed has no "undo" key;
 		# null means "leave the path alone" so recovery never deletes it.
 		var capture: Variant = snapshot.get(key, null)
@@ -182,6 +212,8 @@ func _apply_user_data_snapshot(snapshot: Dictionary) -> void:
 			path = USER_SETTINGS_PATH
 		elif key == "undo":
 			path = USER_UNDO_PATH
+		elif key == "undo_stage":
+			path = USER_UNDO_STAGE_PATH
 		if typeof(capture) == TYPE_STRING:
 			_write_user_text(path, String(capture))
 		elif capture != null and FileAccess.file_exists(path):
@@ -280,9 +312,12 @@ func _recover_pending_user_data(path := "") -> void:
 			or not _is_journal_capture_value(journal["settings"]):
 		print("warning: pending user-data journal is malformed; ignoring it")
 		return
-	# Older journals predate the restore-undo slot; absence is valid and
-	# leaves that path alone. A present value must still pass the guard.
-	if journal.has("undo") and not _is_journal_capture_value(journal["undo"]):
+	# Older journals predate the restore-undo slot and its staging slot;
+	# absence is valid and leaves those paths alone. A present value must
+	# still pass the guard.
+	if (journal.has("undo") and not _is_journal_capture_value(journal["undo"])) \
+			or (journal.has("undo_stage")
+					and not _is_journal_capture_value(journal["undo_stage"])):
 		print("warning: pending user-data journal is malformed; ignoring it")
 		return
 	var journal_backups: Dictionary = journal["backups"]

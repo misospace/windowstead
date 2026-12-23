@@ -146,9 +146,24 @@ var worker_overlay_nodes: Dictionary = {}
 var startup_panel: PanelContainer
 var startup_anchor_buttons: Dictionary = {}
 var startup_restore_button: Button
+var startup_delete_button: Button
 var restore_backup_button: Button
 var restore_confirm_panel: PanelContainer
+var delete_confirm_panel: PanelContainer
 var startup_selected_anchor := "bottom"
+## Issue #601: Delete Save appears only after the #594 gate blocks a reset, never beside a normal flow.
+var _delete_save_revealed := false
+## The live-save identity the gate blocked on. The Delete confirmation deletes
+## only that save; if the slot holds something else at confirm time (a
+## replacement written while the dialog was open, say), it cancels instead
+## (PR #599 review).
+var _delete_save_identity := ""
+## The #594 gate has blocked a reset over a live save it could not back up.
+## The in-memory colony stays loaded (it may hold progress the debounced save
+## never reached), but persist() is latched off until the block ends — a reset
+## proceeds, a load succeeds, or the save is confirmed deleted — so no quit
+## flush can write it over the protected save (PR #599 review).
+var _reset_gate_blocked := false
 var side_header_row: HBoxContainer
 var side_button_row: HBoxContainer
 var side_status_column: VBoxContainer
@@ -176,6 +191,10 @@ func _ready() -> void:
 	dock_theme.apply_theme(self)
 	create_startup_menu()
 	create_restore_confirm_panel()
+	create_delete_confirm_panel()
+	# Overlays are positioned on press; keep them centered when the dock's
+	# geometry changes underneath them while one is open (issue #521 review).
+	backdrop.resized.connect(_on_backdrop_resized)
 
 	# Focus Mode and Zoom Controls (Issue #19) — widgets live in main.tscn.
 	wire_settings_controls()
@@ -249,7 +268,7 @@ func create_startup_menu() -> void:
 	startup_panel = PanelContainer.new()
 	var box := _build_overlay_panel(
 		startup_panel,
-		Vector2(380, 300),
+		Vector2(380, 336),
 		"Windowstead",
 		"Choose how this colony lives on your desktop. The dock style is locked for the save.",
 		22
@@ -282,6 +301,9 @@ func create_startup_menu() -> void:
 
 	# Restore Backup entry point on the startup menu (issue #521).
 	startup_restore_button = _add_startup_button(box, "Restore Backup", _on_restore_backup_pressed)
+	# Deliberately last of the save actions and confirmation-gated: it only
+	# exists to unblock the #594 reset gate, never to sit in a normal flow.
+	startup_delete_button = _add_startup_button(box, "Delete Save", _on_delete_save_pressed)
 	_add_startup_button(box, "Settings", _open_settings_from_startup)
 	_add_startup_button(box, "Exit", exit_game)
 
@@ -289,31 +311,65 @@ func show_startup_menu() -> void:
 	if startup_panel:
 		position_startup_panel()
 		startup_panel.visible = true
-		# Nothing to restore until a backup exists (issue #521).
-		refresh_restore_buttons()
+		# Nothing to restore until a backup exists; nothing to delete until
+		# a save does (issue #521, issue #601).
+		refresh_save_action_buttons()
 
 func hide_startup_menu() -> void:
-	# A pending restore confirmation belongs to the menu that opened it;
-	# any startup-menu transition dismisses it (issue #521).
-	_close_restore_confirm()
+	# A pending confirmation belongs to the menu that opened it; any
+	# startup-menu transition dismisses it (issue #521, issue #601).
+	_close_confirm_overlays()
 	if startup_panel:
 		startup_panel.visible = false
 		apply_dock_position()
 
 func position_startup_panel() -> void:
 	if startup_panel:
-		_center_overlay(startup_panel, 280.0)
+		_center_overlay(startup_panel, 316.0)
 
 func _on_startup_new_game() -> void:
+	# An empty backup_save() also means "no prior save". Presence and identity
+	# are separate observations and a writer can land between them, so either
+	# one seeing a save makes an empty backup a failed snapshot to block on
+	# rather than a first run to proceed through (#178, #594, PR #599 review).
+	var had_live_save := GameState.has_live_save()
+	var identity_before := GameState.live_save_identity()
+	var backup_path: String = GameState.backup_save()
+	if backup_path.is_empty() and (had_live_save or not identity_before.is_empty()):
+		# Latch persist() off: the colony may hold unsaved progress, and the
+		# quit flush must not write it over this un-backable save.
+		_reset_gate_blocked = true
+		if GameState.live_save_identity() != identity_before:
+			# The slot changed while the snapshot was failing: the save the
+			# Delete Save escape would bind to is not the one that was just
+			# warned about, so cancel without revealing it (PR #599 review).
+			_push_startup_notice("New Game cancelled: the save changed while it was being backed up, so nothing was changed. Try New Game again to back up the newer save.")
+			return
+		_reveal_delete_save(identity_before)
+		_push_startup_notice("New Game cancelled: the existing save could not be backed up, so nothing was changed. Free up space or check the save file, then try again — or use Delete Save to clear the un-backable save.")
+		return
+	if GameState.live_save_identity() != identity_before:
+		# Another writer replaced the save during the backup window, so the
+		# snapshot above is not the save this reset would overwrite (#594).
+		# A loaded colony may still be in memory behind the menu; latch
+		# persist() so the quit flush cannot write it over that newer save.
+		_reset_gate_blocked = true
+		_push_startup_notice("New Game cancelled: the save changed while it was being backed up, so nothing was changed. Try New Game again to back up the newer save.")
+		return
+	_delete_save_revealed = false
+	_delete_save_identity = ""
 	var chosen_anchor := startup_selected_anchor
 	settings["dock_anchor"] = chosen_anchor
 	sync_dock_option(chosen_anchor)
 	save_settings()
-	# Backup current save before destructive reset (issue #178)
-	var backup_path: String = GameState.backup_save()
 	apply_dock_position()
 	build_world()
-	bootstrap_state()
+	if not bootstrap_state(identity_before):
+		# The slot changed between the last check and the force-persist:
+		# bootstrap_state discarded the fresh colony rather than overwrite
+		# the replacement save; recovery is Load Game or a retried reset.
+		_push_startup_notice("New Game cancelled: the save changed while the new colony was being built, so the save was not overwritten. Use Load Game to pick the newer colony up, then try again.")
+		return
 	# The notice must be pushed after bootstrap_state(): it replaces the
 	# event log, and sim.push_event() drops events while state has no
 	# "events" key, so pushing before it was silently discarded.
@@ -342,54 +398,87 @@ func _open_settings_from_startup() -> void:
 	open_settings()
 
 ## Build the "Restore Backup?" confirmation overlay once at startup (issue #521).
-## A top_level PanelContainer on backdrop, like startup_panel: native dialogs
-## are not embedded (embed_subwindows=false).
 func create_restore_confirm_panel() -> void:
-	restore_confirm_panel = PanelContainer.new()
-	var box := _build_overlay_panel(
-		restore_confirm_panel,
-		Vector2(360, 140),
+	restore_confirm_panel = _create_confirm_overlay(
+		"RestoreConfirmCancel",
+		"RestoreConfirmRestore",
 		"Restore Backup?",
 		"Restore the latest backup? Your current save will be overwritten.",
-		18
+		"Restore",
+		_confirm_restore_backup
 	)
+
+## Build the "Delete Save?" confirmation overlay once at startup (issue #601).
+func create_delete_confirm_panel() -> void:
+	delete_confirm_panel = _create_confirm_overlay(
+		"DeleteConfirmCancel",
+		"DeleteConfirmDelete",
+		"Delete Save?",
+		"Delete the current save? Your backups stay on disk. This cannot be undone.",
+		"Delete",
+		_confirm_delete_save
+	)
+
+## Shared scaffold for the confirmation overlays: a top_level PanelContainer
+## on backdrop, like startup_panel — native dialogs are not embedded
+## (embed_subwindows=false) — with Cancel and a named confirm action.
+func _create_confirm_overlay(
+	cancel_name: String,
+	confirm_name: String,
+	title_text: String,
+	hint_text: String,
+	confirm_label: String,
+	on_confirm: Callable
+) -> PanelContainer:
+	var panel := PanelContainer.new()
+	var box := _build_overlay_panel(panel, Vector2(360, 140), title_text, hint_text, 18)
 
 	var actions := HBoxContainer.new()
 	actions.add_theme_constant_override("separation", 8)
 	box.add_child(actions)
 
 	var cancel_button := Button.new()
-	cancel_button.name = "RestoreConfirmCancel"
+	cancel_button.name = cancel_name
 	cancel_button.text = "Cancel"
-	cancel_button.pressed.connect(_close_restore_confirm)
+	cancel_button.pressed.connect(_close_confirm_overlays)
 	actions.add_child(cancel_button)
 
-	var restore_button := Button.new()
-	restore_button.name = "RestoreConfirmRestore"
-	restore_button.text = "Restore"
-	restore_button.pressed.connect(_confirm_restore_backup)
-	actions.add_child(restore_button)
+	var confirm_button := Button.new()
+	confirm_button.name = confirm_name
+	confirm_button.text = confirm_label
+	confirm_button.pressed.connect(on_confirm)
+	actions.add_child(confirm_button)
 
-	restore_confirm_panel.visible = false
-	# The overlay is positioned on press; keep it centered when the dock's
-	# geometry changes underneath it while it is open (issue #521 review).
-	backdrop.resized.connect(_on_backdrop_resized)
-
-## Center the confirmation overlay on the backdrop (issue #521).
-func position_restore_confirm_panel() -> void:
-	if restore_confirm_panel:
-		_center_overlay(restore_confirm_panel, restore_confirm_panel.custom_minimum_size.y)
+	panel.visible = false
+	return panel
 
 ## Issue #521: both Restore Backup entry points follow the same rule — no
 ## backup means nothing to restore, so the buttons are disabled until one
-## exists. Called on every menu-mode transition and startup-menu refresh so
-## the startup and in-game states can never drift apart.
-func refresh_restore_buttons() -> void:
+## exists. Issue #601: Delete Save is revealed only when the #594 gate has
+## blocked a reset and an un-backable save still exists. Called on every
+## menu-mode transition and startup-menu refresh so the startup and in-game
+## states can never drift apart.
+func refresh_save_action_buttons() -> void:
 	var has_backups: bool = not GameState.list_backups().is_empty()
 	if startup_restore_button:
 		startup_restore_button.disabled = not has_backups
 	if restore_backup_button:
 		restore_backup_button.disabled = not has_backups
+	if startup_delete_button:
+		# Issue #601: the escape never sits beside a normal, unblocked flow —
+		# it appears only once the #594 gate has blocked a reset, and only
+		# while an un-backable save still exists.
+		startup_delete_button.visible = _delete_save_revealed and GameState.has_live_save()
+
+## Issue #601: the #594 gate's block verdict is the only thing that reveals
+## the Delete Save escape, so a normal flow never sees it. The caller passes
+## the identity it verified during the failed backup, binding the escape to
+## the warned save even if the slot changes before the reveal lands
+## (PR #599 review).
+func _reveal_delete_save(identity: String) -> void:
+	_delete_save_revealed = true
+	_delete_save_identity = identity
+	refresh_save_action_buttons()
 
 ## Ask before overwriting the active save; a missing backup is reported
 ## instead of opening the dialog (issue #521).
@@ -397,17 +486,33 @@ func _on_restore_backup_pressed() -> void:
 	if GameState.list_backups().is_empty():
 		push_event("No save backup found to restore.")
 		return
-	position_restore_confirm_panel()
-	restore_confirm_panel.visible = true
+	_show_confirm_overlay(restore_confirm_panel)
 
 func _close_restore_confirm() -> void:
 	if restore_confirm_panel:
 		restore_confirm_panel.visible = false
 
+func _close_delete_confirm() -> void:
+	if delete_confirm_panel:
+		delete_confirm_panel.visible = false
+
+func _close_confirm_overlays() -> void:
+	_close_restore_confirm()
+	_close_delete_confirm()
+
+## Open one confirmation overlay centered on the backdrop; only ever one is
+## up at a time, so the other is dismissed first (issue #521, issue #601).
+func _show_confirm_overlay(panel: PanelContainer) -> void:
+	_close_confirm_overlays()
+	if panel:
+		_center_overlay(panel, panel.custom_minimum_size.y)
+		panel.visible = true
+
 ## Re-center an open confirmation overlay after a dock/backdrop resize.
 func _on_backdrop_resized() -> void:
-	if restore_confirm_panel and restore_confirm_panel.visible:
-		position_restore_confirm_panel()
+	for panel: PanelContainer in [restore_confirm_panel, delete_confirm_panel]:
+		if panel and panel.visible:
+			_center_overlay(panel, panel.custom_minimum_size.y)
 
 ## Overwrite the active save with the latest backup, reload it through the
 ## normal load path, and leave the startup menu if the load worked (issue #521).
@@ -424,7 +529,19 @@ func _confirm_restore_backup() -> void:
 		return
 	var restored: String = GameState.restore_backup()
 	if restored.is_empty():
-		_push_startup_notice("Restore failed: the backup could not be read.")
+		# A replace double-failure can leave the live save only in the .old
+		# sibling; the failed restore's own staging capture is then its only
+		# in-app copy, so re-apply that capture — not the undo slot, which
+		# may hold an older snapshot — so recovery is player-reachable and
+		# the failed restore never removes the previous undo snapshot
+		# (issue #595 review). Gated on the live save being gone so an
+		# intact save is never overwritten by a capture.
+		if not GameState.has_live_save() and not GameState.reapply_failed_restore_capture().is_empty():
+			_push_startup_notice("Restore failed: the live save was recovered from the pre-restore snapshot.")
+		else:
+			# The abort can be a failed staging write or live write; name no
+			# single cause (issue #595).
+			_push_startup_notice("Restore failed: the live save could not be captured or overwritten.")
 		return
 	# The backup file itself survives restore_backup(); if the load gate
 	# rejects the restored save anyway, say so instead of claiming a restore
@@ -432,10 +549,63 @@ func _confirm_restore_backup() -> void:
 	# in-memory state and may persist over the restored file, but the backup
 	# can be restored again (issue #521 review).
 	if load_saved_game():
+		# load_saved_game() clears the Delete Save reveal: the restored save
+		# replaces the one the gate blocked on (issue #601).
 		push_event("Save restored from backup: %s" % restored.get_file())
 		hide_startup_menu()
 	else:
 		push_event("Restore not loaded: the backup save was rejected. The backup is still available.")
+
+## Issue #601 escape hatch: when #594's backup gate blocks New Game because
+## the live save cannot be snapshotted, confirming here deletes that save so
+## the reset can proceed. Backups and settings stay on disk. The button is
+## disabled without a live save; the check stays as the overlay's own guard.
+func _on_delete_save_pressed() -> void:
+	if not GameState.has_live_save():
+		_push_startup_notice("No save to delete.")
+		return
+	_show_confirm_overlay(delete_confirm_panel)
+
+func _confirm_delete_save() -> void:
+	_close_delete_confirm()
+	# Bind the confirmation to the save the gate warned about: cancel untouched
+	# unless the slot verifiably still holds it. live_save_identity() stays
+	# verifiable through stat metadata when the file's contents cannot be
+	# read, so an unreadable save is a safe delete rather than a lockout; one
+	# whose identity reads empty is still never deleted (PR #599 review). An
+	# absent save falls through to the "No save to delete" notice below.
+	var live_identity := GameState.live_save_identity()
+	var had_live_save := GameState.has_live_save()
+	if _delete_save_revealed and had_live_save and live_identity != _delete_save_identity:
+		_push_startup_notice("The save changed since this warning, so nothing was deleted. Try New Game again to re-check it.")
+		return
+	if had_live_save and live_identity.is_empty():
+		_push_startup_notice("The save on disk cannot be read or identified, so nothing was deleted. Remove the save file by hand only if you are sure it can be lost.")
+		return
+	# delete_live_save re-verifies this identity at the moment of removal, so
+	# a replacement written after the check above is not deleted either.
+	if not GameState.delete_live_save(live_identity):
+		var recovery := GameState.delete_recovery_path()
+		if not recovery.is_empty():
+			_push_startup_notice("Delete failed partway: the save now sits at %s. Close anything using it, then move it back to the save path or delete it, and try again." % recovery)
+		else:
+			_push_startup_notice("Delete failed: the save could not be removed. Nothing was changed.")
+		return
+	# Discard the loaded colony with the save: the quit flush (exit_game,
+	# window close, web unload -> persist(true)) would otherwise write it
+	# back over the deleted save. The bare state the notice seeds still
+	# fails has_persistable_colony(), so those flushes stay skipped (#513).
+	state = {}
+	_delete_save_revealed = false
+	_delete_save_identity = ""
+	_reset_gate_blocked = false
+	refresh_save_action_buttons()
+	if had_live_save:
+		_push_startup_notice("Save deleted. Backups stay on disk if you want Restore Backup.")
+	else:
+		# The save was removed while the confirmation was open; the notice
+		# must not claim a deletion that removed nothing (PR #604 review).
+		_push_startup_notice("No save to delete.")
 
 func open_startup_menu() -> void:
 	close_menu()
@@ -763,7 +933,11 @@ func apply_loaded_dock_anchor(loaded: Dictionary) -> void:
 	apply_dock_position()
 	build_world()
 
-func bootstrap_state() -> void:
+const RESET_BIND_NONE := "\u0000reset-bind-none"
+
+func bootstrap_state(expected_identity: String = RESET_BIND_NONE) -> bool:
+	# A reset that proceeds ends any #594 block: the fresh colony is the save.
+	_reset_gate_blocked = false
 	# A fresh colony must not inherit the previous colony's restore
 	# bookkeeping: the pending flag would let a later rejected load revert
 	# the disk onto the old snapshot, and the slot itself would stay
@@ -805,8 +979,21 @@ func bootstrap_state() -> void:
 	sim.ensure_defaults()
 	apply_priority_order()
 	_mark_dirty()
+	# A gated reset passes the identity of the save it backed up: if the
+	# slot was replaced while this colony was being built, discard the build
+	# and keep persist() latched instead of overwriting an un-backupped save.
+	# On web this check and the persist below are one synchronous sequence no
+	# other tab can split; the desktop cross-process window would need an OS
+	# lock (issue #608).
+	if expected_identity != RESET_BIND_NONE \
+			and GameState.live_save_identity() != expected_identity:
+		state = {}
+		_reset_gate_blocked = true
+		apply_orientation_lock_ui()
+		return false
 	persist(true)
 	apply_orientation_lock_ui()
+	return true
 
 func load_settings() -> void:
 	settings = validate_settings(GameState.load_settings())
@@ -927,12 +1114,12 @@ var menu_mode: MenuMode = MenuMode.CLOSED
 
 func set_menu_mode(mode: MenuMode) -> void:
 	menu_mode = mode
-	# The restore confirmation is a transient popup overlay like the menu
-	# itself, so a menu-mode change dismisses it (issue #521).
-	_close_restore_confirm()
+	# Confirmation overlays are transient popups like the menu itself, so a
+	# menu-mode change dismisses them (issue #521, issue #601).
+	_close_confirm_overlays()
 	# Same transition covers the in-game menu opening, so the disabled-when-
 	# empty rule is re-checked with it (issue #521 review).
-	refresh_restore_buttons()
+	refresh_save_action_buttons()
 	sidebar_scroll.visible = mode != MenuMode.CLOSED
 	menu_actions.visible = mode == MenuMode.MENU
 	management_panels.visible = mode == MenuMode.MANAGEMENT or mode == MenuMode.SETTINGS
@@ -1000,6 +1187,12 @@ func save_game() -> void:
 		_push_startup_notice("No colony loaded yet — nothing to save.")
 		set_menu_mode(MenuMode.CLOSED)
 		return
+	if _reset_gate_blocked:
+		# The gate is protecting an un-backable live save; saving the in-memory
+		# colony would overwrite it, so refuse instead of falsely claiming a save.
+		_push_startup_notice("Save refused while the reset is blocked: the existing save could not be backed up, so it was not overwritten.")
+		set_menu_mode(MenuMode.CLOSED)
+		return
 	if persist(true):
 		push_event("Game saved. Tiny bureaucracy, handled.")
 	else:
@@ -1054,6 +1247,13 @@ func load_saved_game() -> bool:
 	GameState.clear_restore_pending()
 	apply_loaded_dock_anchor(loaded)
 	state = loaded
+	# A successful load means the save reads fine, so any earlier #594 gate
+	# block is no longer current: the Delete Save escape must not resurface
+	# from a stale reveal, and the loaded colony is now the save's owner
+	# again, so the persist latch lifts (PR #604, PR #599 review).
+	_delete_save_revealed = false
+	_delete_save_identity = ""
+	_reset_gate_blocked = false
 	game_active = true
 	# Goals, rewards, milestones, and stance live in state; just backfill
 	# any keys missing from legacy saves.
@@ -1111,12 +1311,13 @@ func _on_tick_speed_changed(value: float) -> void:
 	request_settings_save()
 
 func _unhandled_input(event: InputEvent) -> void:
-	# A pending restore confirmation owns Escape (issue #521 review round 2):
-	# claim only ui_cancel here, so unrelated input still reaches the handlers
-	# below instead of being skipped for every event while the panel is open.
-	if restore_confirm_panel and restore_confirm_panel.visible \
-			and event.is_action_pressed("ui_cancel"):
-		_close_restore_confirm()
+	# A pending confirmation owns Escape (issues #521, #601): claim only
+	# ui_cancel here, so unrelated input still reaches the handlers below
+	# instead of being skipped for every event while a panel is open.
+	if event.is_action_pressed("ui_cancel") \
+			and ((restore_confirm_panel and restore_confirm_panel.visible) \
+			or (delete_confirm_panel and delete_confirm_panel.visible)):
+		_close_confirm_overlays()
 		get_viewport().set_input_as_handled()
 		return
 	if pending_build_kind.is_empty():
@@ -1140,17 +1341,48 @@ func _on_dock_side_selected(index: int) -> void:
 		return
 	var previous_family := anchor_family
 	var previous_mode := menu_mode
-	settings["dock_anchor"] = dock_anchor_from_option(index)
-	save_settings()
-	apply_dock_position()
-	if previous_family != anchor_family:
-		# bootstrap_state() force-persists a fresh colony over SAVE_PATH;
-		# back up the previous colony first so a stray orientation nudge at
-		# the startup menu stays restorable, mirroring _on_startup_new_game
-		# (issue #178, issue #515).
+	var chosen_anchor := dock_anchor_from_option(index)
+	var crossing_family := previous_family != LayoutMath.anchor_family_from_dock_anchor(chosen_anchor)
+	if crossing_family:
+		# Same gate as New Game: either observation seeing a save makes an
+		# empty backup a failed snapshot to block on, never a first run to
+		# erase over (#178, #515, #594, PR #599 review).
+		var had_live_save := GameState.has_live_save()
+		var identity_before := GameState.live_save_identity()
 		var backup_path: String = GameState.backup_save()
+		if backup_path.is_empty() and (had_live_save or not identity_before.is_empty()):
+			if GameState.live_save_identity() != identity_before:
+				# The slot changed while the snapshot was failing: binding the
+				# escape to a re-read identity could approve deleting a save
+				# the player was never warned about (PR #599 review).
+				sync_dock_option(String(settings.get("dock_anchor", "bottom")))
+				_push_startup_notice("Dock change cancelled: the save changed while it was being backed up, so nothing was changed. Try the change again to back up the newer save.")
+				set_menu_mode(previous_mode)
+				return
+			_reveal_delete_save(identity_before)
+			sync_dock_option(String(settings.get("dock_anchor", "bottom")))
+			_push_startup_notice("Dock change cancelled: the existing save could not be backed up, so nothing was changed. Free up space or check the save file, then try again — or use Delete Save from the startup menu to clear the un-backable save.")
+			set_menu_mode(previous_mode)
+			return
+		if GameState.live_save_identity() != identity_before:
+			# Another writer replaced the save during the backup window, so
+			# the snapshot above is not the save this change would overwrite.
+			sync_dock_option(String(settings.get("dock_anchor", "bottom")))
+			_push_startup_notice("Dock change cancelled: the save changed while it was being backed up, so nothing was changed. Try the change again to back up the newer save.")
+			set_menu_mode(previous_mode)
+			return
+		_delete_save_revealed = false
+		_delete_save_identity = ""
+		save_settings()
+		apply_dock_position()
 		build_world()
-		bootstrap_state()
+		if not bootstrap_state(identity_before):
+			# The slot was replaced while the fresh colony was being built:
+			# bootstrap_state discarded it instead of overwriting the newer
+			# save, and latched persist() against the quit flush.
+			_push_startup_notice("Dock change cancelled: the save changed while the new colony was being built, so the save was not overwritten. Use Load Game to pick the newer colony up, then try again.")
+			set_menu_mode(previous_mode)
+			return
 		push_event("Dock orientation changed. The colony replanned itself for the new strip.")
 		# Pushed after bootstrap_state() for the same reason as the New Game
 		# path: the fresh event log only exists once state is reseeded.
@@ -1159,6 +1391,9 @@ func _on_dock_side_selected(index: int) -> void:
 		if not backup_path.is_empty():
 			push_event("Backup saved before the change: %s" % backup_path.get_file())
 		render_all()
+	else:
+		save_settings()
+		apply_dock_position()
 	# Restore whatever popup mode was active before the dock change.
 	set_menu_mode(previous_mode)
 
@@ -2242,6 +2477,11 @@ func persist(force := false) -> bool:
 	# true (not false) keeps quit paths quiet — nothing was lost because
 	# nothing existed to lose.
 	if not has_persistable_colony():
+		return true
+	# The #594 gate has blocked a reset over an un-backable live save: the
+	# in-memory colony must not be written over it. Skipping loses nothing —
+	# the colony stays in memory and the protected save stays untouched.
+	if _reset_gate_blocked:
 		return true
 	# A forced save (explicit Save click, recruit, placement, quit) must
 	# always re-attempt the write, even if a previous write failed and left
