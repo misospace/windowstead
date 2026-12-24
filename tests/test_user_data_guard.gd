@@ -40,6 +40,8 @@ func run_tests() -> void:
 	_stash_owned_journal_leaves_backups_alone()
 	_interrupted_run_recovers_from_journal()
 	_malformed_journal_is_discarded_unapplied()
+	_unreadable_capture_refuses_reset()
+	_discard_drops_the_journal_without_replaying()
 	restore_user_data(previous_user_data)
 	assert_false(FileAccess.file_exists(_pending_snapshot_path()),
 			"restore with the first capture clears the journal")
@@ -483,6 +485,46 @@ func _malformed_journal_is_discarded_unapplied() -> void:
 			"escaped-key journal deleted nothing")
 	assert_false(FileAccess.file_exists(probe_journal),
 			"escaped-key journal is consumed")
+
+
+## PR #599 review: a capture that records null (file exists but unreadable)
+## can never be restored, so a suite that resets user:// refuses to run on
+## it. Pin the tri-state the refusal keys on: false (absent), "" (zero-byte),
+## and readable Strings are restorable; null is not — in any file slot or in
+## the backup set.
+func _unreadable_capture_refuses_reset() -> void:
+	print("")
+	print("--- a null capture is not restorable (PR #599 review) ---")
+	var restorable := {
+		"save": "SAVE", "settings": "", "undo": false, "undo_stage": "STAGE",
+		"backups": {"user://windowstead-backup-x.save": "B"},
+	}
+	assert_true(capture_is_restorable(restorable),
+		"absent, zero-byte, and readable captures are restorable")
+	for slot in ["save", "settings", "undo", "undo_stage"]:
+		var snapshot: Dictionary = restorable.duplicate(true)
+		snapshot[slot] = null
+		assert_false(capture_is_restorable(snapshot),
+			"a null %s capture is not restorable" % slot)
+	var unreadable_backup: Dictionary = restorable.duplicate(true)
+	unreadable_backup["backups"] = {"user://windowstead-backup-x.save": null}
+	assert_false(capture_is_restorable(unreadable_backup),
+		"a null backup capture is not restorable")
+
+
+## PR #599 review: a setup that aborts BEFORE any mutation drops the journal
+## instead of leaving it for the next run to replay — replaying a pre-mutation
+## snapshot over player progress made after the abort would clobber it.
+func _discard_drops_the_journal_without_replaying() -> void:
+	print("")
+	print("--- discarding drops the journal for a pre-mutation abort (PR #599 review) ---")
+	var journal_path := _pending_snapshot_path()
+	if not assert_true(FileAccess.file_exists(journal_path),
+			"fixture: this run's first capture journaled a snapshot"):
+		return
+	discard_pending_user_data()
+	assert_false(FileAccess.file_exists(journal_path),
+		"discard removes the journal without replaying it")
 
 
 func _read_user_text(path: String) -> String:

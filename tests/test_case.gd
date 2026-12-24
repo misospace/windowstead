@@ -251,6 +251,31 @@ func restore_non_backup_user_data(captured: Dictionary) -> void:
 		_remove_pending_snapshot()
 
 
+## True when every captured slot could be put back by restore_user_data():
+## a null slot (exists but unreadable) can never be written back, so a suite
+## that resets user:// must refuse to run rather than delete such a file for
+## good (PR #599 review). Checks the four file slots and every captured
+## backup.
+func capture_is_restorable(captured: Dictionary) -> bool:
+	for key in ["save", "settings", "undo", "undo_stage"]:
+		if typeof(captured.get(key, null)) == TYPE_NIL:
+			return false
+	var backups: Dictionary = captured.get("backups", {})
+	for value in backups.values():
+		if typeof(value) == TYPE_NIL:
+			return false
+	return true
+
+
+## Drop the crash-recovery journal without replaying it — for a setup that
+## aborts BEFORE any mutation. The journaled snapshot describes the pre-run
+## state, so replaying it after the player has made progress would overwrite
+## that progress with stale data (PR #599 review). Only safe while the run
+## knows it changed nothing.
+func discard_pending_user_data() -> void:
+	_remove_pending_snapshot()
+
+
 ## Re-apply one capture_user_data() snapshot (same tri-state contract).
 func _apply_user_data_snapshot(snapshot: Dictionary) -> void:
 	_apply_non_backup_user_data(snapshot)

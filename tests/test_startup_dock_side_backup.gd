@@ -15,9 +15,9 @@ extends "res://tests/test_case.gd"
 ## before the GameState autoload is registered in --script mode.
 ##
 ## Developer data safety (issue #521 review convention, issue #606): the
-## suite never writes to the developer's live user data. It creates a
-## per-run user data directory exclusively under the OS data directory,
-## redirects user:// to it before touching anything, and refuses the run
+## suite only touches the live directory to return legacy backups without
+## replacing root entries. It creates an exclusive per-run data directory,
+## redirects user:// before running tests, and refuses the run
 ## when the redirect cannot be proven — so every destructive cleanup only
 ## ever reaches files this run created, and even a metadata-preserving copy
 ## of a suite backup can never stand in for the original in the developer's
@@ -123,19 +123,9 @@ func _finalize() -> void:
 
 
 func run_tests() -> void:
-	# Live-directory recovery, before isolating: an interrupted run — or an
-	# earlier version of this suite that ran against the live directory — may
-	# have left the developer's backups hidden in the live stash or quarantine.
-	# This run redirects user:// to a fresh directory and would never see them,
-	# so return them to the live root now, where the game can see them. An
-	# incomplete return refuses the run rather than pass over a backup the game
-	# cannot see (PR #607 review).
-	if not _return_stashed_backups():
-		print("SETUP FAILED: stashed backups in the live directory could not be returned; refusing to run")
-		quit(1)
-		return
-	if not _return_isolated_backups():
-		print("SETUP FAILED: quarantined backups in the live directory could not be returned; refusing to run")
+	# Legacy backups need recovery before user:// is redirected to the test directory.
+	if not _recover_live_backups(STASH_DIR_NAME) or not _recover_live_backups(ISOLATION_DIR_NAME):
+		print("SETUP FAILED: live backup recovery is incomplete; refusing to run")
 		quit(1)
 		return
 
@@ -147,6 +137,7 @@ func run_tests() -> void:
 		print("SETUP FAILED: the isolated user data directory is unavailable; refusing to run")
 		quit(1)
 		return
+	_legacy_recovery_preserves_collisions()
 
 	# The suite deletes only the backups it can identify as its own, and it
 	# identifies them by a stamp it puts on the file it created: content
@@ -219,6 +210,18 @@ func run_tests() -> void:
 	assert_true(previous_user_data["backups"].is_empty(),
 			"the owner journal holds no backup inventory: the stash owns them")
 
+	# A captured null means the file exists but could not be read, so
+	# restore_user_data() can never put it back: the reset below would
+	# delete it for good. Refuse to run rather than risk developer data
+	# (PR #599 review). Drop the journal instead of leaving it for the
+	# next run to replay: this run mutates nothing, and replaying a
+	# pre-mutation snapshot over later player progress would clobber it.
+	if not capture_is_restorable(previous_user_data):
+		discard_pending_user_data()
+		print("SETUP FAILED: a user:// file exists but could not be captured; refusing to run")
+		quit(1)
+		return
+
 	game_state = load("res://scripts/game_state.gd").new()
 	root.add_child(game_state)
 	await process_frame
@@ -235,6 +238,16 @@ func run_tests() -> void:
 	await _orientation_change_without_prior_save_bootstraps_anyway()
 	await _same_family_change_leaves_save_alone()
 	await _new_game_backs_up_and_surfaces_notice()
+	await _new_game_blocked_when_backup_fails()
+	await _orientation_change_blocked_when_backup_fails()
+	await _new_game_on_web_blocks_when_payload_is_corrupt()
+	await _new_game_blocks_when_only_the_identity_saw_the_save()
+	await _new_game_cancels_when_the_save_changes_during_backup()
+	await _orientation_change_cancels_when_the_save_changes_during_backup()
+	await _bootstrap_refuses_a_save_replaced_during_the_build()
+	await _blocked_new_game_with_replace_mid_copy_cancels_without_reveal()
+	await _web_new_game_cancels_when_the_save_changes_during_the_build()
+	await _new_game_without_prior_save_bootstraps_anyway()
 	await _captured_user_data_restores_verbatim()
 	await _zero_byte_user_files_restore_verbatim()
 	_stash_return_resolves_root_collision()
@@ -464,6 +477,464 @@ func _new_game_backs_up_and_surfaces_notice() -> void:
 		"new-game backup restores the previous colony")
 	assert_true(_events_mention("Backup saved before reset"),
 		"new game surfaces the backup notice")
+
+
+## main.gd calls the GameState autoload, not this suite's own game_state node;
+## the two share user:// files but not hook overrides, so a failing-copy probe
+## must be installed on the autoload to reach the real reset paths (issue #594).
+func _autoload_game_state() -> Node:
+	return root.get_node("GameState")
+
+
+## Issue #594: when a live save exists but its snapshot fails, New Game must
+## not erase the colony. Forces the copy hook to fail so backup_save() returns
+## "" even though a save is on disk, then pins that the live save is untouched,
+## no backup or fresh colony appears, and the player is told why.
+func _new_game_blocked_when_backup_fails() -> void:
+	print("")
+	print("--- new game blocked when the existing save cannot be backed up (issue #594) ---")
+	_reset_session("bottom")
+	game_state.save_game(_previous_colony_save())
+	var save_before := _read_text(SAVE_PATH)
+	var autoload_state := _autoload_game_state()
+	var previous_hook: Callable = autoload_state._copy_write_hook
+	autoload_state._copy_write_hook = func(_tmp_path: String, _content: String) -> bool: return false
+
+	main.select_startup_anchor("bottom")
+	main._on_startup_new_game()
+	await process_frame
+	autoload_state._copy_write_hook = previous_hook
+
+	assert_eq(_read_text(SAVE_PATH), save_before,
+		"blocked new game leaves the live save byte-identical")
+	assert_eq(int(game_state.load_game().get("tick", -1)), PREVIOUS_TICK,
+		"blocked new game keeps the previous colony on disk")
+	assert_eq(game_state.list_backups().size(), 0,
+		"blocked new game creates no backup")
+	assert_false(main.game_active,
+		"blocked new game does not activate a colony")
+	assert_true(_events_mention("could not be backed up"),
+		"blocked new game surfaces the actionable failure notice")
+	assert_true(_events_mention("check the save file"),
+		"blocked new game advice covers non-space backup failures too")
+
+
+## The startup orientation change force-persists over SAVE_PATH just like New
+## Game, so a failed snapshot must block it too, and the dock nudge must be
+## reverted rather than left pointing at a family with no colony behind it.
+func _orientation_change_blocked_when_backup_fails() -> void:
+	print("")
+	print("--- startup orientation change blocked when backup fails (issue #594) ---")
+	_reset_session("bottom")
+	game_state.save_game(_previous_colony_save())
+	var save_before := _read_text(SAVE_PATH)
+	var autoload_state := _autoload_game_state()
+	var previous_hook: Callable = autoload_state._copy_write_hook
+	autoload_state._copy_write_hook = func(_tmp_path: String, _content: String) -> bool: return false
+
+	_select_dock_option(DOCK_OPTION_RIGHT)
+	await process_frame
+	autoload_state._copy_write_hook = previous_hook
+
+	assert_eq(_read_text(SAVE_PATH), save_before,
+		"blocked orientation change leaves the live save byte-identical")
+	assert_eq(int(game_state.load_game().get("tick", -1)), PREVIOUS_TICK,
+		"blocked orientation change keeps the previous colony on disk")
+	assert_eq(game_state.list_backups().size(), 0,
+		"blocked orientation change creates no backup")
+	assert_false(main.game_active,
+		"blocked orientation change does not bootstrap a colony")
+	assert_null(main.state.get("resources", null),
+		"blocked orientation change leaves no in-memory colony")
+	assert_eq(String(main.settings.get("dock_anchor", "")), "bottom",
+		"blocked orientation change does not persist the new dock anchor")
+	assert_eq(main.dock_side_option.selected, DOCK_OPTION_BOTTOM,
+		"blocked orientation change reverts the dropdown to the live colony's style")
+	assert_true(_events_mention("could not be backed up"),
+		"blocked orientation change surfaces the actionable failure notice")
+	assert_true(_events_mention("check the save file"),
+		"blocked orientation change advice covers non-space backup failures too")
+
+
+## A web save slot that exists but cannot be parsed is still a live save:
+## the #594 gate blocks the reset over it instead of overwriting data that
+## may still be recoverable, and the #601 Delete Save escape is what clears
+## it (PR #599 review).
+func _new_game_on_web_blocks_when_payload_is_corrupt() -> void:
+	print("")
+	print("--- web corrupt payload blocks new game until Delete Save clears it (PR #599 review) ---")
+	_reset_session("bottom")
+	var autoload_state := _autoload_game_state()
+	var ls := {}
+	var prior_use: bool = autoload_state.use_local_storage
+	var prior_reader: Callable = autoload_state._local_storage_reader
+	var prior_writer: Callable = autoload_state._local_storage_writer
+	var prior_remover: Callable = autoload_state._local_storage_remover
+	autoload_state.use_local_storage = true
+	autoload_state._local_storage_reader = func(key: String) -> Variant:
+		if not ls.has(key):
+			return {}
+		var raw := String(ls[key])
+		var parsed = JSON.parse_string(raw)
+		if typeof(parsed) == TYPE_STRING:
+			parsed = JSON.parse_string(parsed)
+		return parsed if parsed is Dictionary else raw
+	autoload_state._local_storage_writer = func(key: String, payload: String) -> bool:
+		ls[key] = payload
+		return true
+	autoload_state._local_storage_remover = func(key: String) -> void:
+		ls.erase(key)
+	ls[autoload_state.SAVE_KEY] = "{not json"
+
+	main.show_startup_menu()
+	main.select_startup_anchor("bottom")
+	main._on_startup_new_game()
+	await process_frame
+
+	assert_false(main.game_active,
+		"the corrupt web payload blocks the new game")
+	assert_eq(String(ls.get(autoload_state.SAVE_KEY, "")), "{not json",
+		"the blocked reset leaves the unparseable web payload untouched")
+	assert_true(_events_mention("could not be backed up"),
+		"the blocked web reset surfaces the failure notice")
+	assert_true(main.startup_delete_button.visible,
+		"the blocked web reset reveals the Delete Save escape")
+
+	main._on_delete_save_pressed()
+	if not assert_true(main.delete_confirm_panel.visible,
+			"the Delete Save confirmation opens over the corrupt payload"):
+		_restore_web_hooks(autoload_state, prior_use, prior_reader, prior_writer, prior_remover)
+		return
+	var delete_button: Button = main.delete_confirm_panel.find_child(
+		"DeleteConfirmDelete", true, false) as Button
+	if not assert_not_null(delete_button, "the confirmation names its Delete button"):
+		_restore_web_hooks(autoload_state, prior_use, prior_reader, prior_writer, prior_remover)
+		return
+	delete_button.pressed.emit()
+
+	assert_false(ls.has(autoload_state.SAVE_KEY),
+		"the confirmed delete clears the corrupt web slot")
+	assert_false(autoload_state.has_live_save(),
+		"the cleared web slot reads as absent")
+
+	main._on_startup_new_game()
+	await process_frame
+	assert_true(main.game_active,
+		"new game proceeds once the corrupt web slot is deleted")
+
+	_restore_web_hooks(autoload_state, prior_use, prior_reader, prior_writer, prior_remover)
+
+
+## (PR #599 review) Presence and identity are read separately, so a writer can
+## land between them and be seen by only one observation. New Game must treat
+## either observation seeing a save as "backup was mandatory": an empty backup
+## over a save the identity read observed is a failed snapshot, not a first
+## run, and the reset blocks with the escape bound to that save.
+func _new_game_blocks_when_only_the_identity_saw_the_save() -> void:
+	print("")
+	print("--- new game blocks when only the identity read saw the save (PR #599 review) ---")
+	_reset_session("bottom")
+	var autoload_state := _autoload_game_state()
+	var prior_use: bool = autoload_state.use_local_storage
+	var prior_reader: Callable = autoload_state._local_storage_reader
+	var prior_writer: Callable = autoload_state._local_storage_writer
+	var prior_remover: Callable = autoload_state._local_storage_remover
+	var colony := _previous_colony_save()
+	var reads := {"count": 0}
+	var writes := {"count": 0}
+	autoload_state.use_local_storage = true
+	# The presence read sees an empty slot; every later read sees the live
+	# save, reproducing a writer landing inside the gate's observation window.
+	autoload_state._local_storage_reader = func(key: String) -> Variant:
+		if key != autoload_state.SAVE_KEY:
+			return {}
+		reads["count"] += 1
+		return {} if int(reads["count"]) == 1 else colony
+	# Every write fails, so backing up the live save is a quota failure.
+	autoload_state._local_storage_writer = func(_key: String, _payload: String) -> bool:
+		writes["count"] += 1
+		return false
+	autoload_state._local_storage_remover = func(_key: String) -> void:
+		pass
+
+	main.show_startup_menu()
+	main.select_startup_anchor("bottom")
+	main._on_startup_new_game()
+	await process_frame
+
+	assert_false(main.game_active,
+		"a failed backup seen only by the identity read still blocks new game")
+	assert_true(_events_mention("could not be backed up"),
+		"the identity-only block surfaces the backup-failure notice")
+	assert_true(main.startup_delete_button.visible,
+		"the identity-only block reveals the Delete Save escape")
+	assert_eq(main._delete_save_identity, JSON.stringify(colony),
+		"the escape binds to the save the identity read observed")
+	assert_true(int(writes["count"]) > 0,
+		"the reset attempted the backup it was required to make")
+	assert_true(int(reads["count"]) >= 2,
+		"fixture: presence read before identity and saw the empty slot")
+
+	_restore_web_hooks(autoload_state, prior_use, prior_reader, prior_writer, prior_remover)
+
+
+func _restore_web_hooks(autoload_state: Node, prior_use: bool, prior_reader: Callable,
+		prior_writer: Callable, prior_remover: Callable) -> void:
+	autoload_state.use_local_storage = prior_use
+	autoload_state._local_storage_reader = prior_reader
+	autoload_state._local_storage_writer = prior_writer
+	autoload_state._local_storage_remover = prior_remover
+
+
+## (PR #599 review) Another writer replacing the live save during the backup
+## window must cancel the reset: the snapshot taken is of a save that no
+## longer exists, so proceeding would overwrite the newer save without ever
+## backing it up. The cancel leaves the replacement byte-identical, seeds no
+## colony, and a retry over the now-stable slot proceeds normally. With a
+## loaded colony in memory behind the menu the cancel also latches persist()
+## off, so the quit flush cannot write the stale colony over the newer save.
+func _new_game_cancels_when_the_save_changes_during_backup() -> void:
+	print("")
+	print("--- new game cancels when the save changes during backup (PR #599 review) ---")
+	_reset_session("bottom")
+	# The load gate measures tiles against the save's anchor, so the loaded-
+	# colony fixture carries a full bottom grid (the shared fixture does not).
+	var loaded_save := _previous_colony_save()
+	var dims: Vector2i = main.grid_dims_for_dock_anchor("bottom")
+	var tiles: Array = []
+	for _i in dims.x * dims.y:
+		tiles.append({"kind": "ground", "amount": 0, "resource": "", "build_kind": ""})
+	loaded_save["tiles"] = tiles
+	game_state.save_game(loaded_save)
+	if not assert_true(main.load_saved_game(),
+			"fixture: the colony loads through the normal path"):
+		return
+	main.open_startup_menu()
+	var autoload_state := _autoload_game_state()
+	var previous_hook: Callable = autoload_state._copy_write_hook
+	# Dict holder: GDScript lambdas capture by value, so the replacement text
+	# has to travel out through a shared Dictionary.
+	var race := {"replacement_text": ""}
+	# The backup copies normally, but the slot is replaced mid-copy — the
+	# other-tab race this guard exists for.
+	autoload_state._copy_write_hook = func(tmp_path: String, content: String) -> bool:
+		var ok := bool(previous_hook.call(tmp_path, content))
+		var replacement := _previous_colony_save()
+		replacement["tick"] = PREVIOUS_TICK + 7
+		game_state.save_game(replacement)
+		race["replacement_text"] = _read_text(SAVE_PATH)
+		return ok
+	main.show_startup_menu()
+	main.select_startup_anchor("bottom")
+	main._on_startup_new_game()
+	autoload_state._copy_write_hook = previous_hook
+
+	assert_true(_events_mention("changed while it was being backed up"),
+		"a save that changed during the backup surfaces the cancel notice")
+	assert_false(main.game_active,
+		"a cancelled New Game starts no colony")
+	assert_eq(_read_text(SAVE_PATH), String(race["replacement_text"]),
+		"the save replaced mid-backup is left byte-identical")
+	assert_eq(int(game_state.load_game().get("tick", -1)), PREVIOUS_TICK + 7,
+		"the cancelled New Game keeps the newer colony on disk")
+
+	# The review's quit-flush scenario: the loaded colony stays in memory,
+	# but persist() is latched so exit cannot write it over the newer save.
+	assert_true(main.has_persistable_colony(),
+		"the cancelled New Game keeps the loaded colony in memory")
+	main.save_game()
+	assert_true(_events_mention("Save refused while the reset is blocked"),
+		"the explicit Save refuses while the cancelled reset latches persistence")
+	main.persist(true)
+	assert_eq(_read_text(SAVE_PATH), String(race["replacement_text"]),
+		"the quit flush does not write the loaded colony over the newer save")
+
+	main._on_startup_new_game()
+	await process_frame
+	assert_true(main.game_active,
+		"a New Game retry over the now-stable slot proceeds")
+
+## Same race through the startup orientation-change entry point: the cancel
+## reverts the dropdown and persists no new dock anchor.
+func _orientation_change_cancels_when_the_save_changes_during_backup() -> void:
+	print("")
+	print("--- orientation change cancels when the save changes during backup (PR #599 review) ---")
+	_reset_session("bottom")
+	game_state.save_game(_previous_colony_save())
+	var autoload_state := _autoload_game_state()
+	var previous_hook: Callable = autoload_state._copy_write_hook
+	var race := {"replacement_text": ""}
+	autoload_state._copy_write_hook = func(tmp_path: String, content: String) -> bool:
+		var ok := bool(previous_hook.call(tmp_path, content))
+		var replacement := _previous_colony_save()
+		replacement["tick"] = PREVIOUS_TICK + 7
+		game_state.save_game(replacement)
+		race["replacement_text"] = _read_text(SAVE_PATH)
+		return ok
+	_select_dock_option(DOCK_OPTION_RIGHT)
+	await process_frame
+	autoload_state._copy_write_hook = previous_hook
+
+	assert_true(_events_mention("changed while it was being backed up"),
+		"a save that changed during the backup surfaces the cancel notice")
+	assert_false(main.game_active,
+		"a cancelled orientation change bootstraps no colony")
+	assert_eq(_read_text(SAVE_PATH), String(race["replacement_text"]),
+		"the save replaced mid-backup is left byte-identical")
+	assert_eq(String(main.settings.get("dock_anchor", "")), "bottom",
+		"a cancelled orientation change does not persist the new dock anchor")
+	assert_eq(main.dock_side_option.selected, DOCK_OPTION_BOTTOM,
+		"a cancelled orientation change reverts the dropdown")
+
+
+## The force-persist gate inside bootstrap_state (PR #599 review): the reset
+## carries its verified identity through the colony build and re-checks it
+## at the write. A replacement that lands during the build cancels the write,
+## discards the fresh colony, and leaves persist() latched.
+func _bootstrap_refuses_a_save_replaced_during_the_build() -> void:
+	print("")
+	print("--- bootstrap persist refuses a save replaced during the build (PR #599 review) ---")
+	_reset_session("bottom")
+	game_state.save_game(_previous_colony_save())
+	var bound_identity: String = _autoload_game_state().live_save_identity()
+
+	# The replacement lands after the reset's post-backup check, before persist.
+	var replacement := _previous_colony_save()
+	replacement["tick"] = PREVIOUS_TICK + 11
+	game_state.save_game(replacement)
+	var replacement_text := _read_text(SAVE_PATH)
+
+	assert_false(main.bootstrap_state(bound_identity),
+		"a save replaced during the build cancels the force-persist")
+	assert_eq(_read_text(SAVE_PATH), replacement_text,
+		"the replaced save stays byte-identical")
+	assert_false(main.has_persistable_colony(),
+		"the discarded fresh colony leaves nothing to flush")
+	assert_true(main._reset_gate_blocked,
+		"the cancelled persist keeps the quit-flush latch on")
+	main.persist(true)
+	assert_eq(_read_text(SAVE_PATH), replacement_text,
+		"the quit flush does not write the discarded colony over the replacement")
+
+	# Over a stable slot the same gate proceeds and writes the new colony.
+	assert_true(main.bootstrap_state(_autoload_game_state().live_save_identity()),
+		"a stable slot passes the persist gate")
+	assert_true(FileAccess.file_exists(SAVE_PATH), "the reset persists the new colony")
+	assert_eq(int(game_state.load_game().get("tick", -1)), 0,
+		"the fresh colony, not the replacement, is on disk")
+
+
+## A failed backup raced by a replacement must not reveal the Delete Save
+## escape bound to the re-read identity (PR #599 review): the warned save
+## is gone, so the reset cancels with the changed notice and the escape stays
+## hidden rather than binding to a save the player was never warned about.
+func _blocked_new_game_with_replace_mid_copy_cancels_without_reveal() -> void:
+	print("")
+	print("--- failed backup raced by a replacement cancels without revealing the escape (PR #599 review) ---")
+	_reset_session("bottom")
+	game_state.save_game(_previous_colony_save())
+	var autoload_state := _autoload_game_state()
+	var previous_hook: Callable = autoload_state._copy_write_hook
+	# The snapshot fails, and the slot is replaced inside the failed-copy window.
+	autoload_state._copy_write_hook = func(_tmp_path: String, _content: String) -> bool:
+		var replacement := _previous_colony_save()
+		replacement["tick"] = PREVIOUS_TICK + 5
+		game_state.save_game(replacement)
+		return false
+	main.show_startup_menu()
+	main.select_startup_anchor("bottom")
+	main._on_startup_new_game()
+	autoload_state._copy_write_hook = previous_hook
+
+	assert_false(main.game_active, "the raced, failed reset bootstraps no colony")
+	assert_false(main.startup_delete_button.visible,
+		"the escape is never revealed over a replacement of the warned save")
+	assert_true(_events_mention("changed while it was being backed up"),
+		"the cancel says the save changed during the backup")
+	assert_false(_events_mention("could not be backed up"),
+		"the stale backup-failure notice is not what the player is shown")
+
+
+## The same persist gate through the web entry point (PR #599 review): a
+## second tab's write landing between the reset's post-backup check and the
+## force-persist — modeled by the replacement during settings save, inside
+## the build window — cancels the write and latches persist().
+func _web_new_game_cancels_when_the_save_changes_during_the_build() -> void:
+	print("")
+	print("--- web new game cancels when the save changes during the build (PR #599 review) ---")
+	_reset_session("bottom")
+	var autoload_state := _autoload_game_state()
+	var ls := {}
+	var prior_use: bool = autoload_state.use_local_storage
+	var prior_reader: Callable = autoload_state._local_storage_reader
+	var prior_writer: Callable = autoload_state._local_storage_writer
+	var prior_remover: Callable = autoload_state._local_storage_remover
+	autoload_state.use_local_storage = true
+	autoload_state._local_storage_reader = func(key: String) -> Variant:
+		if not ls.has(key):
+			return {}
+		var raw := String(ls[key])
+		var parsed = JSON.parse_string(raw)
+		if typeof(parsed) == TYPE_STRING:
+			parsed = JSON.parse_string(parsed)
+		return parsed if parsed is Dictionary else raw
+	autoload_state._local_storage_remover = func(key: String) -> void:
+		ls.erase(key)
+	ls[autoload_state.SAVE_KEY] = JSON.stringify(_previous_colony_save())
+	var replacement := _previous_colony_save()
+	replacement["tick"] = PREVIOUS_TICK + 9
+	var replacement_payload := JSON.stringify(replacement)
+	# save_settings() runs after the post-backup check and before
+	# bootstrap_state's persist gate: that is the other tab's write moment.
+	autoload_state._local_storage_writer = func(key: String, payload: String) -> bool:
+		ls[key] = payload
+		if key == autoload_state.SETTINGS_KEY:
+			ls[autoload_state.SAVE_KEY] = replacement_payload
+		return true
+
+	main.show_startup_menu()
+	main.select_startup_anchor("bottom")
+	main._on_startup_new_game()
+	await process_frame
+
+	assert_false(main.game_active, "the raced web reset bootstraps no colony")
+	assert_eq(String(ls.get(autoload_state.SAVE_KEY, "")), replacement_payload,
+		"the tab-written replacement stays byte-identical")
+	assert_true(_events_mention("while the new colony was being built"),
+		"the build-window cancel notice is surfaced")
+	assert_true(main._reset_gate_blocked,
+		"the cancelled persist latches the quit flush off")
+	main.persist(true)
+	assert_eq(String(ls.get(autoload_state.SAVE_KEY, "")), replacement_payload,
+		"the quit flush does not overwrite the replacement")
+
+	_restore_web_hooks(autoload_state, prior_use, prior_reader, prior_writer, prior_remover)
+
+
+## First run through the New Game entry point (no save on disk): a failed copy
+## is irrelevant because there is nothing to back up, so the fresh colony must
+## still bootstrap exactly as before (issue #594 acceptance case 2).
+func _new_game_without_prior_save_bootstraps_anyway() -> void:
+	print("")
+	print("--- new game on a fresh install still bootstraps (issue #594) ---")
+	_reset_session("bottom")
+	if not assert_false(FileAccess.file_exists(SAVE_PATH),
+			"fixture: no save on disk"):
+		return
+	var backups_before: Array = game_state.list_backups()
+
+	main.select_startup_anchor("bottom")
+	main._on_startup_new_game()
+	await process_frame
+
+	assert_true(FileAccess.file_exists(SAVE_PATH),
+		"first-run new game bootstraps a colony to disk")
+	assert_eq(game_state.list_backups(), backups_before,
+		"first-run new game creates no backup")
+	assert_true(main.game_active,
+		"first-run new game activates the colony")
+	assert_false(_events_mention("could not be backed up"),
+		"first-run new game shows no backup-failure notice")
 
 
 ## The suite's teardown promise (PR #518 review): a developer's own save and
@@ -2115,6 +2586,7 @@ func _reset_session(anchor: String) -> void:
 	main.apply_dock_position()
 	main.state = {}
 	main.game_active = false
+	main._reset_gate_blocked = false
 	game_state.clear_game()
 	_delete_suite_backups()
 
@@ -2481,13 +2953,80 @@ func _restore_isolated_backups() -> bool:
 	return complete
 
 
-## Startup quarantine recovery: return a crashed run's isolation leftover to
-## the root before stashing, so it is hidden and returned byte-exactly like
-## any other pre-existing backup. Entries that are not backups are left
-## exactly where they are (the stash's unexpected-entry rule). Returns false
-## when anything stays behind or the directory exists but cannot be opened —
-## the caller must refuse the run rather than pass over a backup the game
-## cannot see (PR #607 review).
+## Live recovery never replaces a root entry or discards a stashed duplicate.
+func _recover_live_backups(directory_name: String) -> bool:
+	var root := DirAccess.open("user://")
+	if root == null or root.is_link(directory_name):
+		print("LIVE BACKUP RECOVERY: cannot safely open %s" % directory_name)
+		return false
+	var directory_path := "user://" + directory_name
+	var directory := DirAccess.open(directory_path)
+	if directory == null:
+		if _suite_dir_absent(directory_path):
+			return true
+		print("LIVE BACKUP RECOVERY: cannot open %s" % directory_path)
+		return false
+	directory.include_hidden = true
+	var complete := true
+	directory.list_dir_begin()
+	var names: Array[String] = []
+	var entry := directory.get_next()
+	while entry != "":
+		if directory.current_is_dir() or directory.is_link(entry) or not entry.begins_with(BACKUP_PREFIX):
+			print("LIVE BACKUP RECOVERY: leaving unexpected entry %s in %s" % [entry, directory_path])
+			complete = false
+		else:
+			names.append(entry)
+		entry = directory.get_next()
+	directory.list_dir_end()
+	for name in names:
+		if not _run_legacy_backup_helper(directory_name, name):
+			complete = false
+	return complete and _run_legacy_backup_helper(directory_name)
+
+
+func _run_legacy_backup_helper(directory_name: String, filename := "") -> bool:
+	# Godot's rename can overwrite a file created after an occupancy check.
+	var python := "python" if OS.get_name() == "Windows" else "python3"
+	var helper := ProjectSettings.globalize_path("res://tests/move_legacy_backup.py")
+	var args := PackedStringArray(["-I", helper, OS.get_user_data_dir(), directory_name])
+	if not filename.is_empty():
+		args.append(filename)
+	var output: Array = []
+	var exit_code := OS.execute(python, args, output, true)
+	if exit_code == 0:
+		return true
+	print("LIVE BACKUP RECOVERY: leaving %s/%s in place (%s)" % [
+			OS.get_user_data_dir().path_join(directory_name), filename, str(output).strip_edges()])
+	if exit_code == -1:
+		print("LIVE BACKUP RECOVERY: Python 3 is required to move legacy backups automatically")
+	return false
+
+
+func _legacy_recovery_preserves_collisions() -> void:
+	var root := DirAccess.open("user://")
+	for directory_name in [STASH_DIR_NAME, ISOLATION_DIR_NAME]:
+		if not assert_eq(root.make_dir(directory_name), OK, "legacy recovery fixture directory"):
+			continue
+		var name := _reserve_probe_backup_name("legacy-recovery")
+		var source := "user://%s/%s" % [directory_name, name]
+		var destination := "user://" + name
+		_write_text(source, "original")
+		_write_text(destination, "original")
+		assert_false(_recover_live_backups(directory_name), "legacy recovery refuses an identical collision")
+		assert_eq(_read_text(source), "original", "legacy recovery keeps the stashed duplicate")
+		_write_text(destination, "late arrival")
+		assert_false(_recover_live_backups(directory_name), "legacy recovery refuses a distinct collision")
+		assert_eq(_read_text(destination), "late arrival", "legacy recovery keeps the root file")
+		assert_eq(_read_text(source), "original", "legacy recovery keeps the original backup")
+		root.remove(name)
+		assert_true(_recover_live_backups(directory_name), "legacy recovery returns a backup to a free name")
+		assert_eq(_read_text(destination), "original", "legacy recovery preserves the returned bytes")
+		assert_false(_path_is_occupied("user://" + directory_name), "legacy recovery removes the empty directory")
+		root.remove(name)
+
+
+## Restore quarantine leftovers inside the disposable test directory.
 func _return_isolated_backups() -> bool:
 	var dir := DirAccess.open("user://")
 	if dir == null:
@@ -2676,18 +3215,11 @@ func _return_stashed_backups(stash_dir_name := STASH_DIR_NAME) -> bool:
 
 
 ## Test seam: called between dropping a verified stash duplicate and re-reading
-## the root, so a probe can put production pruning or a developer import inside
-## that window (PR #607 review).
+## the root inside the disposable test directory.
 var _duplicate_drop_window_observer: Callable = Callable()
 
 
-## Drop the duplicate the root copy already holds, then prove the root still
-## holds those bytes. Setup runs this return against the developer's live
-## directory before isolation, where the game prunes backups and an import can
-## replace one at any moment, so bytes read before the delete are no proof the
-## copy survives it: a root that stopped matching gets the copy re-filed from
-## the bytes held here, and the return reports itself incomplete so the run
-## refuses rather than pass over bytes it just destroyed (PR #607 review).
+## This duplicate cleanup is only used inside the disposable test directory.
 func _drop_verified_duplicate(stash: DirAccess, entry_name: String, stash_path: String,
 		stash_bytes: PackedByteArray, root_path: String) -> bool:
 	if stash.remove(entry_name) != OK:

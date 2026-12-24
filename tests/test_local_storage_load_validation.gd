@@ -287,8 +287,10 @@ func flow_non_dictionary_read_loads_as_fresh_start() -> void:
 		assert_eq(_gs.load_game(), {}, "non-Dictionary read %s loads as fresh start" % str(garbage))
 	_gs._local_storage_reader = prior_reader
 
-# 12) Issue #557: backup_save() on the web branch treats a non-Dictionary live
-#     read as "no live save": returns "" without attempting any storage write.
+# 12) Issue #557: backup_save() on the web branch cannot snapshot a
+#     non-Dictionary live read: returns "" without attempting any storage
+#     write (PR #599 review: the read counts as live but un-backable, so
+#     the #594 gate blocks the reset over it).
 func flow_non_dictionary_live_read_backup_returns_empty() -> void:
 	_gs.use_local_storage = true
 	var prior_reader: Callable = _gs._local_storage_reader
