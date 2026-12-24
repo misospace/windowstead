@@ -26,8 +26,11 @@ var suite_name := ""
 
 func _initialize() -> void:
 	# Any suite run — even one that never touches user:// — recovers a journal
-	# an interrupted run left behind (see the teardown guard below).
-	_recover_pending_user_data()
+	# an interrupted run left behind (see the teardown guard below). Suites
+	# that isolate user:// into a per-run directory skip it: the replay runs
+	# before that isolation and would apply to the live player data.
+	if _initialize_recovers_pending_journal():
+		_recover_pending_user_data()
 	if suite_name.is_empty():
 		suite_name = String(get_script().resource_path).get_file().get_basename()
 	await run_tests()
@@ -139,7 +142,11 @@ const USER_UNDO_STAGE_PATH := "user://windowstead-undo-stage.save"
 ## and pass it to restore_user_data() at teardown. A round-trip test may
 ## capture mid-run without clobbering its own teardown; only the first capture
 ## of the process owns (journals, and later clears) the crash-recovery file.
-func capture_user_data() -> Dictionary:
+## Pass backups_stashed when the suite has moved the backups out of user://
+## for the run: the journal then marks itself stash-owned, and crash replay
+## leaves root backups alone — they may be developer data the stash returned
+## (issue #606, PR #607 review).
+func capture_user_data(backups_stashed := false) -> Dictionary:
 	var is_first_capture := _guard_owner_capture.is_empty()
 	var backups := {}
 	for file_name in _user_backup_file_names():
@@ -152,10 +159,65 @@ func capture_user_data() -> Dictionary:
 		"undo_stage": _capture_user_file_text(USER_UNDO_STAGE_PATH),
 		"backups": backups,
 	}
+	if backups_stashed:
+		snapshot["backups_stashed"] = true
 	if is_first_capture:
 		_guard_owner_capture = snapshot
 		_write_pending_snapshot(snapshot)
 	return snapshot
+
+
+## True when the path holds a symbolic link or a directory, so a restore must
+## leave it alone: writing there follows the link into its target — a file
+## outside user:// — or lands inside a directory the suite does not own.
+## file_exists() follows links, so a dangling link reads as absent (PR #607).
+func _restore_path_is_link_or_dir(path: String) -> bool:
+	var dir := DirAccess.open(path.get_base_dir())
+	if dir == null:
+		return false
+	return dir.is_link(path.get_file()) or dir.dir_exists(path.get_file())
+
+
+## Restore the player data and only the backups the caller owns.
+## owned_backups lists the backup paths the caller created ("user://..." or a
+## bare file name): a captured backup among them is recreated when it is
+## missing, and an occupied destination is left exactly as it is on disk — a
+## backup a developer put at that name is never overwritten. Every other root
+## backup is left alone as well: nothing is deleted here, because the full
+## restore removes root backups the capture never held, which can delete a
+## backup the developer owns. The caller's own byte-verified cleanup removes
+## what the run created (PR #607 review).
+func restore_owned_user_data(captured: Dictionary, owned_backups: Array) -> void:
+	if captured.is_empty():
+		return
+	_apply_non_backup_user_data(captured)
+	_apply_owned_backups(captured, owned_backups)
+	if is_same(captured, _guard_owner_capture):
+		_remove_pending_snapshot()
+
+
+## The backup part of a constrained restore: the caller's own captured
+## backups are recreated, and only when they are missing. An occupied
+## destination keeps the file it holds (PR #607 review).
+func _apply_owned_backups(snapshot: Dictionary, owned_backups: Array) -> void:
+	var backups: Dictionary = snapshot.get("backups", {})
+	for owned: Variant in owned_backups:
+		if not (owned is String):
+			continue
+		var path := String(owned)
+		if not path.begins_with("user://"):
+			path = "user://%s" % path
+		if not backups.has(path):
+			continue
+		var content: Variant = backups[path]
+		if typeof(content) != TYPE_STRING:
+			continue
+		if FileAccess.file_exists(path) or _restore_path_is_link_or_dir(path):
+			# Someone else holds that name now: the captured content must not
+			# overwrite their file or be written through a link (PR #607).
+			print("restore note: %s is occupied; leaving the file in place" % path)
+			continue
+		_write_user_text(path, String(content))
 
 
 ## Leave the player data directory exactly as capture_user_data() found it:
@@ -172,6 +234,19 @@ func restore_user_data(captured: Dictionary) -> void:
 	if captured.is_empty():
 		return
 	_apply_user_data_snapshot(captured)
+	if is_same(captured, _guard_owner_capture):
+		_remove_pending_snapshot()
+
+
+## Restore the four tri-state player files and leave backups exactly as they
+## are on disk — no rewrite of captured ones, no deletion of root ones. Suites
+## that stash backups for the run own their byte-exact return and must not let
+## a lossy decoded-text rewrite meet it at the root (issue #606, PR #607
+## review). The owner restore still clears the crash-recovery journal.
+func restore_non_backup_user_data(captured: Dictionary) -> void:
+	if captured.is_empty():
+		return
+	_apply_non_backup_user_data(captured)
 	if is_same(captured, _guard_owner_capture):
 		_remove_pending_snapshot()
 
@@ -203,6 +278,31 @@ func discard_pending_user_data() -> void:
 
 ## Re-apply one capture_user_data() snapshot (same tri-state contract).
 func _apply_user_data_snapshot(snapshot: Dictionary) -> void:
+	_apply_non_backup_user_data(snapshot)
+	# A stash-owned journal holds no backup inventory: the suite moved the
+	# backups out of user:// for the run, so a root backup may be developer
+	# data the stash returned. Replay must not delete or rewrite it (PR #607
+	# review); the suite's own setup/teardown own the backup inventory.
+	var stash_owned: Variant = snapshot.get("backups_stashed", false)
+	if typeof(stash_owned) == TYPE_BOOL and stash_owned:
+		return
+	var backups: Dictionary = snapshot["backups"]
+	for file_name in _user_backup_file_names():
+		var backup_path := "user://%s" % file_name
+		if not backups.has(backup_path):
+			DirAccess.remove_absolute(ProjectSettings.globalize_path(backup_path))
+	for backup_path in backups:
+		var content: Variant = backups[backup_path]
+		if typeof(content) == TYPE_STRING:
+			if _restore_path_is_link_or_dir(String(backup_path)):
+				print("restore note: %s is a link or a directory; leaving it in place" % String(backup_path))
+				continue
+			_write_user_text(String(backup_path), String(content))
+
+
+## Rewrite the save, settings, and undo slots from the snapshot's tri-state
+## values; backups are left to the caller that owns them.
+func _apply_non_backup_user_data(snapshot: Dictionary) -> void:
 	for key in ["save", "settings", "undo", "undo_stage"]:
 		# A journal written before the undo slot existed has no "undo" key;
 		# null means "leave the path alone" so recovery never deletes it.
@@ -215,18 +315,12 @@ func _apply_user_data_snapshot(snapshot: Dictionary) -> void:
 		elif key == "undo_stage":
 			path = USER_UNDO_STAGE_PATH
 		if typeof(capture) == TYPE_STRING:
+			if _restore_path_is_link_or_dir(path):
+				print("restore note: %s is a link or a directory; leaving it in place" % path)
+				continue
 			_write_user_text(path, String(capture))
 		elif capture != null and FileAccess.file_exists(path):
 			DirAccess.remove_absolute(ProjectSettings.globalize_path(path))
-	var backups: Dictionary = snapshot["backups"]
-	for file_name in _user_backup_file_names():
-		var backup_path := "user://%s" % file_name
-		if not backups.has(backup_path):
-			DirAccess.remove_absolute(ProjectSettings.globalize_path(backup_path))
-	for backup_path in backups:
-		var content: Variant = backups[backup_path]
-		if typeof(content) == TYPE_STRING:
-			_write_user_text(String(backup_path), String(content))
 
 
 ## First capture of the process; an empty Dictionary until then. Identity,
@@ -276,6 +370,29 @@ func _is_journal_capture_value(value: Variant) -> bool:
 	var value_type := typeof(value)
 	return value_type == TYPE_STRING or value_type == TYPE_NIL \
 			or (value_type == TYPE_BOOL and not value)
+
+
+## Suite hook: false when the suite redirects user:// into a per-run isolated
+## directory before any test action, so _initialize() must not run the startup
+## journal replay. That replay happens before the isolation and applies the
+## journal's save, settings, and undo slots to the LIVE player data: a journal
+## recording an absent save deletes a save created after the capture, even
+## when the suite then refuses to run. An isolating suite owns no live journal
+## — its capture is keyed to its isolated directory — so recovering a stale
+## journal against live data is a deliberate act, never a startup side effect
+## (PR #607 review).
+func _initialize_recovers_pending_journal() -> bool:
+	return true
+
+
+## Suite hook: true when a startup journal replay must keep the backups that
+## are on disk. The shared replay removes every root backup the capture never
+## held and rewrites captured ones from decoded text, so a suite that owns
+## its backups byte-exactly overrides this: its replay recovers the player
+## files, recreates a captured backup only when that backup is missing, and
+## never deletes or rewrites a backup that is there (PR #607 review).
+func _journal_replay_keeps_existing_backups() -> bool:
+	return false
 
 
 ## Put back what a crashed suite run left trampled, from the journal its
@@ -332,7 +449,37 @@ func _recover_pending_user_data(path := "") -> void:
 			print("warning: pending user-data journal is malformed; ignoring it")
 			return
 	print("recovered user:// data journaled by an interrupted suite run")
-	_apply_user_data_snapshot(journal)
+	if _journal_replay_keeps_existing_backups():
+		# This suite owns its backups: recover the player files, and recreate a
+		# captured backup only when it is missing. A backup that is on disk is
+		# never deleted and never rewritten from decoded text, so a journal
+		# written before the stash-ownership flag existed cannot destroy a
+		# backup the developer imported after the capture (PR #607 review).
+		_apply_non_backup_user_data(journal)
+		_apply_missing_backups(journal)
+	else:
+		_apply_user_data_snapshot(journal)
+
+
+## Recreate the captured backups that are missing now, and leave the ones
+## that are there alone. The journal's backup inventory is applied this way
+## so an interrupted run that deleted a backup still gets it back, while a
+## backup the capture never held is never deleted (PR #607 review).
+func _apply_missing_backups(snapshot: Dictionary) -> void:
+	var backups: Dictionary = snapshot.get("backups", {})
+	for backup_path: Variant in backups:
+		if not (backup_path is String):
+			continue
+		var path := String(backup_path)
+		var content: Variant = backups[backup_path]
+		if typeof(content) != TYPE_STRING:
+			continue
+		if FileAccess.file_exists(path) or _restore_path_is_link_or_dir(path):
+			# The name is taken: a dangling link reads as absent, so writing
+			# would put the captured text into the link's target (PR #607).
+			print("restore note: %s is occupied; leaving the file in place" % path)
+			continue
+		_write_user_text(path, String(content))
 
 
 ## Names (not paths) of backup files currently in user://, listed directly via
