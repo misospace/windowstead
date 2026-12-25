@@ -153,7 +153,7 @@ func _cancel_keeps_the_live_save() -> void:
 	print("--- cancel keeps the live save (issue #601) ---")
 	_reset_session("bottom")
 	game_state.save_game(_previous_colony_save())
-	var save_before := _read_text(SAVE_PATH)
+	var save_before := read_user_text(SAVE_PATH)
 
 	main._on_delete_save_pressed()
 	assert_true(main.delete_confirm_panel.visible,
@@ -168,7 +168,7 @@ func _cancel_keeps_the_live_save() -> void:
 
 	assert_false(main.delete_confirm_panel.visible,
 		"cancelling hides the confirmation overlay")
-	assert_eq(_read_text(SAVE_PATH), save_before,
+	assert_eq(read_user_text(SAVE_PATH), save_before,
 		"cancelling leaves the live save byte-identical")
 
 
@@ -187,8 +187,8 @@ func _confirm_deletes_save_keeps_backups_and_settings() -> void:
 	var backup_path: String = String(game_state.backup_save())
 	if not assert_true(not backup_path.is_empty(), "fixture: backup created"):
 		return
-	var backup_before := _read_text(backup_path)
-	var settings_before := _read_text(SETTINGS_PATH)
+	var backup_before := read_user_text(backup_path)
+	var settings_before := read_user_text(SETTINGS_PATH)
 	if not assert_not_empty(settings_before, "fixture: settings file has content"):
 		return
 
@@ -208,9 +208,9 @@ func _confirm_deletes_save_keeps_backups_and_settings() -> void:
 		"the gate predicate sees no live save after deletion")
 	assert_eq(game_state.list_backups(), [backup_path],
 		"the backup survives deletion under its original name")
-	assert_eq(_read_text(backup_path), backup_before,
+	assert_eq(read_user_text(backup_path), backup_before,
 		"the backup content is untouched by deletion")
-	assert_eq(_read_text(SETTINGS_PATH), settings_before,
+	assert_eq(read_user_text(SETTINGS_PATH), settings_before,
 		"deleting the save leaves the settings file byte-identical")
 	assert_false(main.startup_delete_button.visible,
 		"delete button stays hidden once the save is gone")
@@ -327,7 +327,7 @@ func _startup_menu_dismisses_delete_confirm() -> void:
 	print("--- startup menu transition dismisses the delete confirm (issue #601) ---")
 	_reset_session("bottom")
 	game_state.save_game(_previous_colony_save())
-	var save_before := _read_text(SAVE_PATH)
+	var save_before := read_user_text(SAVE_PATH)
 
 	main._on_delete_save_pressed()
 	assert_true(main.delete_confirm_panel.visible,
@@ -336,7 +336,7 @@ func _startup_menu_dismisses_delete_confirm() -> void:
 
 	assert_false(main.delete_confirm_panel.visible,
 		"leaving the startup menu dismisses the pending confirmation")
-	assert_eq(_read_text(SAVE_PATH), save_before,
+	assert_eq(read_user_text(SAVE_PATH), save_before,
 		"dismissal leaves the live save byte-identical")
 
 
@@ -380,7 +380,7 @@ func _escape_dismisses_delete_confirm() -> void:
 	print("--- Escape dismisses the delete confirm (PR #604 review) ---")
 	_reset_session("bottom")
 	game_state.save_game(_previous_colony_save())
-	var save_before := _read_text(SAVE_PATH)
+	var save_before := read_user_text(SAVE_PATH)
 
 	main._on_delete_save_pressed()
 	assert_true(main.delete_confirm_panel.visible,
@@ -400,7 +400,7 @@ func _escape_dismisses_delete_confirm() -> void:
 
 	assert_false(main.delete_confirm_panel.visible,
 		"Escape dismisses the delete confirmation panel")
-	assert_eq(_read_text(SAVE_PATH), save_before,
+	assert_eq(read_user_text(SAVE_PATH), save_before,
 		"dismissing with Escape leaves the live save byte-identical")
 
 
@@ -481,12 +481,12 @@ func _confirm_after_an_external_replace_cancels() -> void:
 	var replacement := _previous_colony_save()
 	replacement["tick"] = PREVIOUS_TICK + 1
 	game_state.save_game(replacement)
-	var replacement_text := _read_text(SAVE_PATH)
+	var replacement_text := read_user_text(SAVE_PATH)
 
 	delete_button.pressed.emit()
 	autoload_state._copy_write_hook = previous_hook
 
-	assert_eq(_read_text(SAVE_PATH), replacement_text,
+	assert_eq(read_user_text(SAVE_PATH), replacement_text,
 		"the replacement save is untouched by the cancelled delete")
 	assert_true(_events_mention("The save changed since this warning"),
 		"the notice says the save changed and nothing was deleted")
@@ -515,7 +515,7 @@ func _blocked_reset_keeps_colony_and_latches_persist() -> void:
 	var replacement := _previous_colony_save()
 	replacement["tick"] = PREVIOUS_TICK + 1
 	game_state.save_game(replacement)
-	var live_text := _read_text(SAVE_PATH)
+	var live_text := read_user_text(SAVE_PATH)
 	main.open_startup_menu()
 
 	var autoload_state := _autoload_game_state()
@@ -533,11 +533,11 @@ func _blocked_reset_keeps_colony_and_latches_persist() -> void:
 	main.save_game()
 	assert_true(_events_mention("Save refused while the reset is blocked"),
 		"the explicit Save refuses while the gate blocks instead of claiming a save")
-	assert_eq(_read_text(SAVE_PATH), live_text,
+	assert_eq(read_user_text(SAVE_PATH), live_text,
 		"the refused save leaves the live save byte-identical")
 	# The flush exit_game(), window close, and the web unload all run.
 	main.persist(true)
-	assert_eq(_read_text(SAVE_PATH), live_text,
+	assert_eq(read_user_text(SAVE_PATH), live_text,
 		"the quit flush does not write the colony over the live save")
 
 	# A successful Load Game lifts the latch: the loaded colony saves again.
@@ -584,7 +584,7 @@ func _confirm_after_an_unverifiable_replace_cancels() -> void:
 	var replacement := _previous_colony_save()
 	replacement["tick"] = PREVIOUS_TICK + 1
 	game_state.save_game(replacement)
-	var replacement_text := _read_text(SAVE_PATH)
+	var replacement_text := read_user_text(SAVE_PATH)
 	if not _chmod_save(false):
 		print("SKIP: chmod unavailable; cannot make the save unreadable here")
 		autoload_state._copy_write_hook = previous_hook
@@ -597,7 +597,7 @@ func _confirm_after_an_unverifiable_replace_cancels() -> void:
 
 	assert_true(FileAccess.file_exists(SAVE_PATH),
 		"the unverifiable save is not unlinked")
-	assert_eq(_read_text(SAVE_PATH), replacement_text,
+	assert_eq(read_user_text(SAVE_PATH), replacement_text,
 		"the unverifiable save's content is untouched")
 	assert_true(_events_mention("The save changed since this warning"),
 		"the notice says nothing was deleted")
@@ -647,7 +647,7 @@ func _confirm_after_an_unreadable_replace_of_an_unreadable_save_cancels() -> voi
 	var replacement := _previous_colony_save()
 	replacement["tick"] = PREVIOUS_TICK + 1
 	game_state.save_game(replacement)
-	var replacement_text := _read_text(SAVE_PATH)
+	var replacement_text := read_user_text(SAVE_PATH)
 	_chmod_save(false)
 
 	delete_button.pressed.emit()
@@ -656,7 +656,7 @@ func _confirm_after_an_unreadable_replace_of_an_unreadable_save_cancels() -> voi
 
 	assert_true(FileAccess.file_exists(SAVE_PATH),
 		"the replacement unreadable save is not unlinked")
-	assert_eq(_read_text(SAVE_PATH), replacement_text,
+	assert_eq(read_user_text(SAVE_PATH), replacement_text,
 		"the replacement unreadable save's content is untouched")
 	assert_true(_events_mention("The save changed since this warning"),
 		"the notice says the stat identity changed and nothing was deleted")
@@ -677,11 +677,11 @@ func _delete_live_save_demands_a_verified_identity() -> void:
 	print("--- delete_live_save re-verifies at the moment of removal (PR #599 review) ---")
 	_reset_session("bottom")
 	game_state.save_game(_previous_colony_save())
-	var save_text := _read_text(SAVE_PATH)
+	var save_text := read_user_text(SAVE_PATH)
 
 	assert_false(game_state.delete_live_save("not-the-live-save"),
 		"delete_live_save refuses an identity the live save does not hold")
-	assert_eq(_read_text(SAVE_PATH), save_text,
+	assert_eq(read_user_text(SAVE_PATH), save_text,
 		"the refused delete leaves the save byte-identical")
 	assert_true(game_state.delete_live_save(game_state.live_save_identity()),
 		"delete_live_save removes the save matching the expected identity")
@@ -761,7 +761,7 @@ func _unlink_failure_rolls_the_save_back() -> void:
 	print("--- failed unlink rolls the save back instead of vacating it (PR #599 review) ---")
 	_reset_session("bottom")
 	game_state.save_game(_previous_colony_save())
-	var save_text := _read_text(SAVE_PATH)
+	var save_text := read_user_text(SAVE_PATH)
 	var previous_hook: Callable = game_state._delete_remove_hook
 	game_state._delete_remove_hook = func(_path: String) -> Error: return Error.ERR_LOCKED
 
@@ -769,7 +769,7 @@ func _unlink_failure_rolls_the_save_back() -> void:
 		"a failed unlink reports the delete as failed")
 	assert_true(FileAccess.file_exists(SAVE_PATH),
 		"the rollback renames the save back onto the vacated live path")
-	assert_eq(_read_text(SAVE_PATH), save_text,
+	assert_eq(read_user_text(SAVE_PATH), save_text,
 		"the rolled-back save is byte-identical")
 	assert_true(game_state.delete_recovery_path().is_empty(),
 		"a save rolled back onto its live path needs no recovery notice")
@@ -781,13 +781,13 @@ func _unlink_failure_rolls_the_save_back() -> void:
 	var recreated := _previous_colony_save()
 	recreated["tick"] = PREVIOUS_TICK + 1
 	game_state.save_game(recreated)
-	var recreated_text := _read_text(SAVE_PATH)
+	var recreated_text := read_user_text(SAVE_PATH)
 	game_state._delete_remove_hook = func(_path: String) -> Error:
 		game_state.save_game(recreated)
 		return Error.ERR_LOCKED
 	assert_false(game_state.delete_live_save(game_state.live_save_identity()),
 		"a failed unlink over a recreated live path reports failure")
-	assert_eq(_read_text(SAVE_PATH), recreated_text,
+	assert_eq(read_user_text(SAVE_PATH), recreated_text,
 		"the rollback never replaces the recreated live save")
 	assert_true(game_state.delete_recovery_path().is_empty(),
 		"an occupied live path needs no recovery notice")
@@ -1020,14 +1020,3 @@ func _staging_leftovers() -> Array[String]:
 		entry = dir.get_next()
 	dir.list_dir_end()
 	return leftovers
-
-
-func _read_text(path: String) -> String:
-	if not FileAccess.file_exists(path):
-		return ""
-	var file := FileAccess.open(path, FileAccess.READ)
-	if file == null:
-		return ""
-	var text := file.get_as_text()
-	file.close()
-	return text

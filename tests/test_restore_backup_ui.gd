@@ -316,7 +316,7 @@ func _rejected_restore_keeps_colony_and_backup() -> void:
 
 	# A backup whose contents the load gate must reject. The "zz" timestamp
 	# sorts newest, so the restore flow picks this one.
-	_write_text("user://%szz_corrupt.save" % GameStateScript.BACKUP_PREFIX,
+	write_user_text("user://%szz_corrupt.save" % GameStateScript.BACKUP_PREFIX,
 		"corrupt-not-a-save")
 	main._on_restore_backup_pressed()
 	assert_true(main.restore_confirm_panel.visible,
@@ -414,7 +414,7 @@ func _incompatible_backup_never_overwrites_the_live_save() -> void:
 	# the live save file.
 	var bad := _save_with_tick(84)
 	bad["workers"][0]["pos"] = {"x": 99, "y": 9}
-	_write_text("user://%szz_incompatible.save" % GameStateScript.BACKUP_PREFIX,
+	write_user_text("user://%szz_incompatible.save" % GameStateScript.BACKUP_PREFIX,
 		JSON.stringify(bad))
 	main._on_restore_backup_pressed()
 	assert_true(main.restore_confirm_panel.visible,
@@ -546,25 +546,6 @@ func _latest_event_mentions(needle: String) -> bool:
 	return String(latest.get("text", "")).find(needle) != -1
 
 
-func _read_text(path: String) -> String:
-	if not FileAccess.file_exists(path):
-		return ""
-	var file := FileAccess.open(path, FileAccess.READ)
-	if file == null:
-		return ""
-	var text := file.get_as_text()
-	file.close()
-	return text
-
-
-func _write_text(path: String, text: String) -> void:
-	var file := FileAccess.open(path, FileAccess.WRITE)
-	if file == null:
-		return
-	file.store_string(text)
-	file.close()
-
-
 ## Leave the player's data directory as the suite found it: the suite's own
 ## backups are deleted, the developer's own backups come back from the stash,
 ## and the harness snapshot is re-applied.
@@ -595,7 +576,7 @@ func _assert_live_user_data_matches(captured: Dictionary) -> void:
 		if typeof(value) == TYPE_STRING:
 			assert_true(FileAccess.file_exists(path),
 				"teardown restores the %s file in the live user directory" % label)
-			assert_eq(_read_text(path), String(value),
+			assert_eq(read_user_text(path), String(value),
 				"teardown restores the %s file byte-for-byte" % label)
 		else:
 			assert_false(FileAccess.file_exists(path),
