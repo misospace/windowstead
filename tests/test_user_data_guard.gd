@@ -54,18 +54,18 @@ func run_tests() -> void:
 func _trampled_data_restores_byte_for_byte() -> void:
 	print("")
 	print("--- trampled save, settings, undo slot, and backups restore byte-for-byte (issue #522) ---")
-	_write_user_text(USER_SAVE_PATH, FIXTURE_SAVE)
-	_write_user_text(USER_SETTINGS_PATH, FIXTURE_SETTINGS)
-	_write_user_text(USER_UNDO_PATH, "UNDO-SLOT")
-	_write_user_text(FIXTURE_BACKUP_A, "BACKUP-A")
-	_write_user_text(FIXTURE_BACKUP_B, "BACKUP-B")
+	write_user_text(USER_SAVE_PATH, FIXTURE_SAVE)
+	write_user_text(USER_SETTINGS_PATH, FIXTURE_SETTINGS)
+	write_user_text(USER_UNDO_PATH, "UNDO-SLOT")
+	write_user_text(FIXTURE_BACKUP_A, "BACKUP-A")
+	write_user_text(FIXTURE_BACKUP_B, "BACKUP-B")
 	var captured := capture_user_data()
-	_write_user_text(USER_SAVE_PATH, "SAVE-TRAMPLED")
-	_write_user_text(USER_SETTINGS_PATH, "SETTINGS-TRAMPLED")
-	_write_user_text(USER_UNDO_PATH, "UNDO-TRAMPLED")
+	write_user_text(USER_SAVE_PATH, "SAVE-TRAMPLED")
+	write_user_text(USER_SETTINGS_PATH, "SETTINGS-TRAMPLED")
+	write_user_text(USER_UNDO_PATH, "UNDO-TRAMPLED")
 	_remove_user_path(FIXTURE_BACKUP_A)
 	_remove_user_path(FIXTURE_BACKUP_B)
-	_write_user_text(FIXTURE_BACKUP_NEW, "BACKUP-NEW")
+	write_user_text(FIXTURE_BACKUP_NEW, "BACKUP-NEW")
 	if not assert_true(FileAccess.file_exists(USER_SAVE_PATH)
 			and not FileAccess.file_exists(FIXTURE_BACKUP_A),
 			"fixture: save overwritten and backups deleted"):
@@ -104,9 +104,9 @@ func _ci_shape_absent_capture_removes_run_files() -> void:
 	assert_false(captured["save"], "no save at capture")
 	assert_false(captured["settings"], "no settings at capture")
 	assert_false(captured["undo"], "no undo slot at capture")
-	_write_user_text(USER_SAVE_PATH, "FIXTURE-SAVE")
-	_write_user_text(USER_SETTINGS_PATH, "FIXTURE-SETTINGS")
-	_write_user_text(USER_UNDO_PATH, "FIXTURE-UNDO")
+	write_user_text(USER_SAVE_PATH, "FIXTURE-SAVE")
+	write_user_text(USER_SETTINGS_PATH, "FIXTURE-SETTINGS")
+	write_user_text(USER_UNDO_PATH, "FIXTURE-UNDO")
 	restore_user_data(captured)
 	assert_false(FileAccess.file_exists(USER_SAVE_PATH),
 			"save created after absent capture cleaned up")
@@ -122,16 +122,16 @@ func _ci_shape_absent_capture_removes_run_files() -> void:
 func _zero_byte_captures_restore_verbatim() -> void:
 	print("")
 	print("--- zero-byte captures restore; run-created files cleaned up (issue #522) ---")
-	_write_user_text(USER_SAVE_PATH, "")
-	_write_user_text(FIXTURE_BACKUP_A, "")
+	write_user_text(USER_SAVE_PATH, "")
+	write_user_text(FIXTURE_BACKUP_A, "")
 	if not assert_true(FileAccess.file_exists(USER_SAVE_PATH)
 			and FileAccess.file_exists(FIXTURE_BACKUP_A),
 			"fixture: zero-byte save and backup on disk"):
 		return
 	var captured := capture_user_data()
 	# Trample exactly as a destructive suite does: overwrite save, add backup.
-	_write_user_text(USER_SAVE_PATH, "SAVE-TRAMPLED")
-	_write_user_text(FIXTURE_BACKUP_NEW, "BACKUP-NEW")
+	write_user_text(USER_SAVE_PATH, "SAVE-TRAMPLED")
+	write_user_text(FIXTURE_BACKUP_NEW, "BACKUP-NEW")
 	restore_user_data(captured)
 	assert_true(FileAccess.file_exists(USER_SAVE_PATH),
 			"zero-byte save recreated, not left deleted")
@@ -153,12 +153,12 @@ func _zero_byte_captures_restore_verbatim() -> void:
 func _non_backup_restore_leaves_backups_alone() -> void:
 	print("")
 	print("--- non-backup restore leaves backups to their owner (issue #606) ---")
-	_write_user_text(USER_SAVE_PATH, FIXTURE_SAVE)
-	_write_user_text(FIXTURE_BACKUP_A, "BACKUP-A")
+	write_user_text(USER_SAVE_PATH, FIXTURE_SAVE)
+	write_user_text(FIXTURE_BACKUP_A, "BACKUP-A")
 	var captured := capture_user_data()
-	_write_user_text(USER_SAVE_PATH, "SAVE-TRAMPLED")
+	write_user_text(USER_SAVE_PATH, "SAVE-TRAMPLED")
 	_remove_user_path(FIXTURE_BACKUP_A)
-	_write_user_text(FIXTURE_BACKUP_NEW, "BACKUP-NEW")
+	write_user_text(FIXTURE_BACKUP_NEW, "BACKUP-NEW")
 	if not assert_true(FileAccess.file_exists(USER_SAVE_PATH)
 			and not FileAccess.file_exists(FIXTURE_BACKUP_A),
 			"fixture: save overwritten and captured backup deleted"):
@@ -182,12 +182,12 @@ func _non_backup_restore_leaves_backups_alone() -> void:
 func _owned_restore_leaves_foreign_backups_alone() -> void:
 	print("")
 	print("--- owned restore leaves foreign backups alone (PR #607 review) ---")
-	_write_user_text(USER_SAVE_PATH, FIXTURE_SAVE)
-	_write_user_text(FIXTURE_BACKUP_A, "BACKUP-A")
+	write_user_text(USER_SAVE_PATH, FIXTURE_SAVE)
+	write_user_text(FIXTURE_BACKUP_A, "BACKUP-A")
 	var captured := capture_user_data()
-	_write_user_text(USER_SAVE_PATH, "SAVE-TRAMPLED")
+	write_user_text(USER_SAVE_PATH, "SAVE-TRAMPLED")
 	_remove_user_path(FIXTURE_BACKUP_A)
-	_write_user_text(FIXTURE_BACKUP_NEW, "BACKUP-NEW")
+	write_user_text(FIXTURE_BACKUP_NEW, "BACKUP-NEW")
 	restore_owned_user_data(captured, [FIXTURE_BACKUP_A])
 	assert_eq(_read_user_text(USER_SAVE_PATH), FIXTURE_SAVE,
 			"the captured save is restored byte-for-byte")
@@ -201,7 +201,7 @@ func _owned_restore_leaves_foreign_backups_alone() -> void:
 			"the full restore still cleans up the run-created backup")
 	# An occupied owned destination keeps the file it holds: the captured
 	# content must not overwrite what a developer put there.
-	_write_user_text(FIXTURE_BACKUP_A, "DEVELOPER-COPY")
+	write_user_text(FIXTURE_BACKUP_A, "DEVELOPER-COPY")
 	restore_owned_user_data(captured, [FIXTURE_BACKUP_A])
 	assert_eq(_read_user_text(FIXTURE_BACKUP_A), "DEVELOPER-COPY",
 			"an occupied owned destination is not overwritten")
@@ -213,14 +213,14 @@ func _owned_restore_leaves_foreign_backups_alone() -> void:
 func _missing_backups_are_recreated_without_touching_the_rest() -> void:
 	print("")
 	print("--- missing captured backups are recreated, the rest untouched (PR #607 review) ---")
-	_write_user_text(FIXTURE_BACKUP_A, "BACKUP-A")
-	_write_user_text(FIXTURE_BACKUP_B, "BACKUP-B")
+	write_user_text(FIXTURE_BACKUP_A, "BACKUP-A")
+	write_user_text(FIXTURE_BACKUP_B, "BACKUP-B")
 	var captured := capture_user_data()
 	# The interrupted run deleted one captured backup, the developer changed
 	# the bytes of the other, and imported a third backup.
 	_remove_user_path(FIXTURE_BACKUP_A)
-	_write_user_text(FIXTURE_BACKUP_B, "DEVELOPER-BYTES")
-	_write_user_text(FIXTURE_BACKUP_NEW, "BACKUP-NEW")
+	write_user_text(FIXTURE_BACKUP_B, "DEVELOPER-BYTES")
+	write_user_text(FIXTURE_BACKUP_NEW, "BACKUP-NEW")
 	_apply_missing_backups(captured)
 	assert_eq(_read_user_text(FIXTURE_BACKUP_A), "BACKUP-A",
 			"a captured backup that is missing comes back")
@@ -260,7 +260,7 @@ func _restore_never_writes_through_a_link() -> void:
 		print("--- link case skipped: the fresh fixture path is unexpectedly occupied ---")
 		_remove_fixture_dir(fixture_dir)
 		return
-	_write_user_text(link_backup, "BACKUP-LINK")
+	write_user_text(link_backup, "BACKUP-LINK")
 	var captured := capture_user_data()
 	_remove_user_path(link_backup)
 	if not assert_true(_create_link(link_backup, target_path),
@@ -360,8 +360,8 @@ func _stash_owned_journal_leaves_backups_alone() -> void:
 		return
 	var probe_journal := fixture_dir.path_join(
 			"windowstead-test-user-data-guard-stash-owned-probe.json")
-	_write_user_text(USER_SAVE_PATH, FIXTURE_SAVE)
-	_write_user_text(FIXTURE_BACKUP_A, "BACKUP-A")
+	write_user_text(USER_SAVE_PATH, FIXTURE_SAVE)
+	write_user_text(FIXTURE_BACKUP_A, "BACKUP-A")
 	var journal_file := FileAccess.open(probe_journal, FileAccess.WRITE)
 	if not assert_true(journal_file != null, "probe journal file writable"):
 		_remove_fixture_dir(fixture_dir)
@@ -377,9 +377,9 @@ func _stash_owned_journal_leaves_backups_alone() -> void:
 	journal_file.close()
 	# What the crashed run left behind: an overwritten save, a deleted
 	# backup, and a backup the crashed run created.
-	_write_user_text(USER_SAVE_PATH, "SAVE-TRAMPLED")
+	write_user_text(USER_SAVE_PATH, "SAVE-TRAMPLED")
 	_remove_user_path(FIXTURE_BACKUP_A)
-	_write_user_text(FIXTURE_BACKUP_NEW, "BACKUP-NEW")
+	write_user_text(FIXTURE_BACKUP_NEW, "BACKUP-NEW")
 	_recover_pending_user_data(probe_journal)
 	assert_eq(_read_user_text(USER_SAVE_PATH), FIXTURE_SAVE,
 			"the stash-owned replay restores the player files")
@@ -422,16 +422,16 @@ func _interrupted_run_recovers_from_journal() -> void:
 		journal_file.store_string(JSON.stringify(journal))
 		journal_file.close()
 	# Lay out the on-disk state the recovery is meant to undo.
-	_write_user_text(USER_SAVE_PATH, FIXTURE_SAVE)
-	_write_user_text(USER_SETTINGS_PATH, FIXTURE_SETTINGS)
-	_write_user_text(FIXTURE_BACKUP_A, "BACKUP-A")
+	write_user_text(USER_SAVE_PATH, FIXTURE_SAVE)
+	write_user_text(USER_SETTINGS_PATH, FIXTURE_SETTINGS)
+	write_user_text(FIXTURE_BACKUP_A, "BACKUP-A")
 	if assert_true(journal_file != null, "probe journal file writable"):
 		# What the crashed run left behind: overwritten save, deleted settings,
 		# deleted backup, and a run-created backup.
-		_write_user_text(USER_SAVE_PATH, "SAVE-TRAMPLED")
+		write_user_text(USER_SAVE_PATH, "SAVE-TRAMPLED")
 		_remove_user_path(USER_SETTINGS_PATH)
 		_remove_user_path(FIXTURE_BACKUP_A)
-		_write_user_text(FIXTURE_BACKUP_NEW, "BACKUP-NEW")
+		write_user_text(FIXTURE_BACKUP_NEW, "BACKUP-NEW")
 		_recover_pending_user_data(probe_journal)
 		assert_eq(_read_user_text(USER_SAVE_PATH), FIXTURE_SAVE,
 				"journal puts the trampled save back byte-for-byte")
@@ -453,7 +453,7 @@ func _malformed_journal_is_discarded_unapplied() -> void:
 	print("--- malformed journal is discarded, data untouched (issue #522) ---")
 	var probe_journal := OS.get_temp_dir().path_join(
 			"windowstead-test-user-data-guard-malformed-probe.json")
-	_write_user_text(USER_SAVE_PATH, "SAVE-SHOULD-SURVIVE")
+	write_user_text(USER_SAVE_PATH, "SAVE-SHOULD-SURVIVE")
 	var journal_file := FileAccess.open(probe_journal, FileAccess.WRITE)
 	if not assert_true(journal_file != null, "malformed probe journal writable"):
 		return

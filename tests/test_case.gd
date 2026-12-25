@@ -217,7 +217,7 @@ func _apply_owned_backups(snapshot: Dictionary, owned_backups: Array) -> void:
 			# overwrite their file or be written through a link (PR #607).
 			print("restore note: %s is occupied; leaving the file in place" % path)
 			continue
-		_write_user_text(path, String(content))
+		write_user_text(path, String(content))
 
 
 ## Leave the player data directory exactly as capture_user_data() found it:
@@ -297,7 +297,7 @@ func _apply_user_data_snapshot(snapshot: Dictionary) -> void:
 			if _restore_path_is_link_or_dir(String(backup_path)):
 				print("restore note: %s is a link or a directory; leaving it in place" % String(backup_path))
 				continue
-			_write_user_text(String(backup_path), String(content))
+			write_user_text(String(backup_path), String(content))
 
 
 ## Rewrite the save, settings, and undo slots from the snapshot's tri-state
@@ -318,7 +318,7 @@ func _apply_non_backup_user_data(snapshot: Dictionary) -> void:
 			if _restore_path_is_link_or_dir(path):
 				print("restore note: %s is a link or a directory; leaving it in place" % path)
 				continue
-			_write_user_text(path, String(capture))
+			write_user_text(path, String(capture))
 		elif capture != null and FileAccess.file_exists(path):
 			DirAccess.remove_absolute(ProjectSettings.globalize_path(path))
 
@@ -479,7 +479,7 @@ func _apply_missing_backups(snapshot: Dictionary) -> void:
 			# would put the captured text into the link's target (PR #607).
 			print("restore note: %s is occupied; leaving the file in place" % path)
 			continue
-		_write_user_text(path, String(content))
+		write_user_text(path, String(content))
 
 
 ## Names (not paths) of backup files currently in user://, listed directly via
@@ -514,7 +514,23 @@ func _capture_user_file_text(path: String) -> Variant:
 	return text
 
 
-func _write_user_text(path: String, text: String) -> void:
+## Read a user:// file as text, or "" when it is absent or unreadable.
+## The lossy counterpart of _capture_user_file_text(): suites use it for
+## assertions and fixtures that only need the "what's on disk" reading.
+func read_user_text(path: String) -> String:
+	if not FileAccess.file_exists(path):
+		return ""
+	var file := FileAccess.open(path, FileAccess.READ)
+	if file == null:
+		return ""
+	var text := file.get_as_text()
+	file.close()
+	return text
+
+
+## Write a user:// file as text. Suites use it for fixtures; teardown
+## restores go through it too.
+func write_user_text(path: String, text: String) -> void:
 	var file := FileAccess.open(path, FileAccess.WRITE)
 	if file == null:
 		print("teardown could not write %s" % path)

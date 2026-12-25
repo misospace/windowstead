@@ -735,12 +735,6 @@ func flow_backfill_heals_missing_build_ids() -> void:
 # ── Helpers ───────────────────────────────────────────────────────────────────
 
 func _write_save_file(data: Dictionary) -> void:
-	_write_text(GameState.SAVE_PATH, JSON.stringify(data))
+	write_user_text(GameState.SAVE_PATH, JSON.stringify(data))
 
 
-func _write_text(path: String, text: String) -> void:
-	var file := FileAccess.open(path, FileAccess.WRITE)
-	if file == null:
-		return
-	file.store_string(text)
-	file.close()

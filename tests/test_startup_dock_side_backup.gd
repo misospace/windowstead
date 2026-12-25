@@ -310,10 +310,10 @@ func _return_refuses_unexpected_stash_entries() -> void:
 	if not assert_true(dir.make_dir(STASH_DIR_NAME) == OK,
 			"fixture: real stash directory created for the tamper probe"):
 		return
-	_write_text("user://%s/not-a-backup.txt" % STASH_DIR_NAME, "unrelated file")
+	write_user_text("user://%s/not-a-backup.txt" % STASH_DIR_NAME, "unrelated file")
 	assert_false(_return_stashed_backups(),
 			"an unexpected entry in the real stash makes the return incomplete")
-	assert_eq(_read_text("user://%s/not-a-backup.txt" % STASH_DIR_NAME), "unrelated file",
+	assert_eq(read_user_text("user://%s/not-a-backup.txt" % STASH_DIR_NAME), "unrelated file",
 			"the unexpected stash entry is left exactly where it was")
 	var tampered := DirAccess.open("user://" + STASH_DIR_NAME)
 	if tampered != null:
@@ -391,14 +391,14 @@ func _bootstrapped_colony_locks_further_orientation_changes() -> void:
 	if not assert_true(not main.state.is_empty(),
 			"fixture: in-memory colony is non-empty"):
 		return
-	var save_after_first := _read_text(SAVE_PATH)
+	var save_after_first := read_user_text(SAVE_PATH)
 
 	# Fire the signal directly: a disabled OptionButton cannot emit it, but
 	# the state check must hold even if it somehow arrives.
 	_select_dock_option(DOCK_OPTION_BOTTOM)
 	await process_frame
 
-	assert_eq(_read_text(SAVE_PATH), save_after_first,
+	assert_eq(read_user_text(SAVE_PATH), save_after_first,
 		"second change leaves the bootstrapped save untouched")
 	assert_eq(game_state.list_backups().size(), 1,
 		"second change takes no backup of the live save")
@@ -434,12 +434,12 @@ func _same_family_change_leaves_save_alone() -> void:
 	print("--- same-family startup change leaves the save alone (issue #515) ---")
 	_reset_session("left")
 	game_state.save_game(_previous_colony_save())
-	var save_before := _read_text(SAVE_PATH)
+	var save_before := read_user_text(SAVE_PATH)
 
 	_select_dock_option(DOCK_OPTION_RIGHT)
 	await process_frame
 
-	assert_eq(_read_text(SAVE_PATH), save_before,
+	assert_eq(read_user_text(SAVE_PATH), save_before,
 		"same-family change does not touch the save file")
 	assert_eq(game_state.list_backups().size(), 0,
 		"same-family change creates no backup")
@@ -495,7 +495,7 @@ func _new_game_blocked_when_backup_fails() -> void:
 	print("--- new game blocked when the existing save cannot be backed up (issue #594) ---")
 	_reset_session("bottom")
 	game_state.save_game(_previous_colony_save())
-	var save_before := _read_text(SAVE_PATH)
+	var save_before := read_user_text(SAVE_PATH)
 	var autoload_state := _autoload_game_state()
 	var previous_hook: Callable = autoload_state._copy_write_hook
 	autoload_state._copy_write_hook = func(_tmp_path: String, _content: String) -> bool: return false
@@ -505,7 +505,7 @@ func _new_game_blocked_when_backup_fails() -> void:
 	await process_frame
 	autoload_state._copy_write_hook = previous_hook
 
-	assert_eq(_read_text(SAVE_PATH), save_before,
+	assert_eq(read_user_text(SAVE_PATH), save_before,
 		"blocked new game leaves the live save byte-identical")
 	assert_eq(int(game_state.load_game().get("tick", -1)), PREVIOUS_TICK,
 		"blocked new game keeps the previous colony on disk")
@@ -527,7 +527,7 @@ func _orientation_change_blocked_when_backup_fails() -> void:
 	print("--- startup orientation change blocked when backup fails (issue #594) ---")
 	_reset_session("bottom")
 	game_state.save_game(_previous_colony_save())
-	var save_before := _read_text(SAVE_PATH)
+	var save_before := read_user_text(SAVE_PATH)
 	var autoload_state := _autoload_game_state()
 	var previous_hook: Callable = autoload_state._copy_write_hook
 	autoload_state._copy_write_hook = func(_tmp_path: String, _content: String) -> bool: return false
@@ -536,7 +536,7 @@ func _orientation_change_blocked_when_backup_fails() -> void:
 	await process_frame
 	autoload_state._copy_write_hook = previous_hook
 
-	assert_eq(_read_text(SAVE_PATH), save_before,
+	assert_eq(read_user_text(SAVE_PATH), save_before,
 		"blocked orientation change leaves the live save byte-identical")
 	assert_eq(int(game_state.load_game().get("tick", -1)), PREVIOUS_TICK,
 		"blocked orientation change keeps the previous colony on disk")
@@ -722,7 +722,7 @@ func _new_game_cancels_when_the_save_changes_during_backup() -> void:
 		var replacement := _previous_colony_save()
 		replacement["tick"] = PREVIOUS_TICK + 7
 		game_state.save_game(replacement)
-		race["replacement_text"] = _read_text(SAVE_PATH)
+		race["replacement_text"] = read_user_text(SAVE_PATH)
 		return ok
 	main.show_startup_menu()
 	main.select_startup_anchor("bottom")
@@ -733,7 +733,7 @@ func _new_game_cancels_when_the_save_changes_during_backup() -> void:
 		"a save that changed during the backup surfaces the cancel notice")
 	assert_false(main.game_active,
 		"a cancelled New Game starts no colony")
-	assert_eq(_read_text(SAVE_PATH), String(race["replacement_text"]),
+	assert_eq(read_user_text(SAVE_PATH), String(race["replacement_text"]),
 		"the save replaced mid-backup is left byte-identical")
 	assert_eq(int(game_state.load_game().get("tick", -1)), PREVIOUS_TICK + 7,
 		"the cancelled New Game keeps the newer colony on disk")
@@ -746,7 +746,7 @@ func _new_game_cancels_when_the_save_changes_during_backup() -> void:
 	assert_true(_events_mention("Save refused while the reset is blocked"),
 		"the explicit Save refuses while the cancelled reset latches persistence")
 	main.persist(true)
-	assert_eq(_read_text(SAVE_PATH), String(race["replacement_text"]),
+	assert_eq(read_user_text(SAVE_PATH), String(race["replacement_text"]),
 		"the quit flush does not write the loaded colony over the newer save")
 
 	main._on_startup_new_game()
@@ -769,7 +769,7 @@ func _orientation_change_cancels_when_the_save_changes_during_backup() -> void:
 		var replacement := _previous_colony_save()
 		replacement["tick"] = PREVIOUS_TICK + 7
 		game_state.save_game(replacement)
-		race["replacement_text"] = _read_text(SAVE_PATH)
+		race["replacement_text"] = read_user_text(SAVE_PATH)
 		return ok
 	_select_dock_option(DOCK_OPTION_RIGHT)
 	await process_frame
@@ -779,7 +779,7 @@ func _orientation_change_cancels_when_the_save_changes_during_backup() -> void:
 		"a save that changed during the backup surfaces the cancel notice")
 	assert_false(main.game_active,
 		"a cancelled orientation change bootstraps no colony")
-	assert_eq(_read_text(SAVE_PATH), String(race["replacement_text"]),
+	assert_eq(read_user_text(SAVE_PATH), String(race["replacement_text"]),
 		"the save replaced mid-backup is left byte-identical")
 	assert_eq(String(main.settings.get("dock_anchor", "")), "bottom",
 		"a cancelled orientation change does not persist the new dock anchor")
@@ -802,18 +802,18 @@ func _bootstrap_refuses_a_save_replaced_during_the_build() -> void:
 	var replacement := _previous_colony_save()
 	replacement["tick"] = PREVIOUS_TICK + 11
 	game_state.save_game(replacement)
-	var replacement_text := _read_text(SAVE_PATH)
+	var replacement_text := read_user_text(SAVE_PATH)
 
 	assert_false(main.bootstrap_state(bound_identity),
 		"a save replaced during the build cancels the force-persist")
-	assert_eq(_read_text(SAVE_PATH), replacement_text,
+	assert_eq(read_user_text(SAVE_PATH), replacement_text,
 		"the replaced save stays byte-identical")
 	assert_false(main.has_persistable_colony(),
 		"the discarded fresh colony leaves nothing to flush")
 	assert_true(main._reset_gate_blocked,
 		"the cancelled persist keeps the quit-flush latch on")
 	main.persist(true)
-	assert_eq(_read_text(SAVE_PATH), replacement_text,
+	assert_eq(read_user_text(SAVE_PATH), replacement_text,
 		"the quit flush does not write the discarded colony over the replacement")
 
 	# Over a stable slot the same gate proceeds and writes the new colony.
@@ -960,11 +960,11 @@ func _captured_user_data_restores_verbatim() -> void:
 		return
 
 	var captured := capture_user_data()
-	var expected_save := _read_text(SAVE_PATH)
+	var expected_save := read_user_text(SAVE_PATH)
 	var expected_backups: Array = game_state.list_backups()
 	var expected_contents := {}
 	for backup_path in expected_backups:
-		expected_contents[String(backup_path)] = _read_text(String(backup_path))
+		expected_contents[String(backup_path)] = read_user_text(String(backup_path))
 	if not assert_eq(expected_backups.size(), 2, "fixture: two backups on disk"):
 		return
 
@@ -984,13 +984,13 @@ func _captured_user_data_restores_verbatim() -> void:
 			return
 
 	restore_owned_user_data(captured, [first_backup, second_backup])
-	assert_eq(_read_text(SAVE_PATH), expected_save,
+	assert_eq(read_user_text(SAVE_PATH), expected_save,
 		"the captured save is restored byte-for-byte")
 	var restored_backups: Array = game_state.list_backups()
 	assert_eq(restored_backups, expected_backups,
 		"both backups return under their original names")
 	for backup_path in expected_backups:
-		assert_eq(_read_text(String(backup_path)),
+		assert_eq(read_user_text(String(backup_path)),
 			String(expected_contents[String(backup_path)]),
 			"backup content restored unchanged: %s" % String(backup_path).get_file())
 	# The restore recreated the suite's own backups under names the sweep
@@ -1019,13 +1019,13 @@ func _zero_byte_user_files_restore_verbatim() -> void:
 	restore_owned_user_data(fresh_capture, [])
 	assert_false(FileAccess.file_exists(SAVE_PATH),
 		"save created after an absent capture is cleaned up")
-	_write_text(SAVE_PATH, "")
+	write_user_text(SAVE_PATH, "")
 	var zero_backup_name := _reserve_probe_backup_name("zero-byte")
 	if not assert_true(not zero_backup_name.is_empty(),
 			"fixture: a free zero-byte probe name was reserved"):
 		return
 	var zero_backup_path := "user://%s" % zero_backup_name
-	_write_text(zero_backup_path, "")
+	write_user_text(zero_backup_path, "")
 	_note_created_backup_with_expected(zero_backup_name, PackedByteArray())
 	if not assert_true(FileAccess.file_exists(SAVE_PATH)
 			and FileAccess.file_exists(zero_backup_path),
@@ -1050,7 +1050,7 @@ func _zero_byte_user_files_restore_verbatim() -> void:
 			"fixture: a free imported-backup name was reserved"):
 		return
 	var imported_text := "backup imported after the capture"
-	_write_text("user://%s" % imported_name, imported_text)
+	write_user_text("user://%s" % imported_name, imported_text)
 	_note_probe_fixture("user://%s" % imported_name)
 
 	restore_owned_user_data(captured, [zero_backup_path])
@@ -1058,10 +1058,10 @@ func _zero_byte_user_files_restore_verbatim() -> void:
 		"zero-byte save is recreated, not left deleted")
 	assert_true(FileAccess.file_exists(zero_backup_path),
 		"zero-byte backup is recreated, not left deleted")
-	assert_eq(_read_text(SAVE_PATH), "", "restored save holds its zero bytes")
-	assert_eq(_read_text(zero_backup_path), "",
+	assert_eq(read_user_text(SAVE_PATH), "", "restored save holds its zero bytes")
+	assert_eq(read_user_text(zero_backup_path), "",
 		"restored backup holds its zero bytes")
-	assert_eq(_read_text("user://%s" % imported_name), imported_text,
+	assert_eq(read_user_text("user://%s" % imported_name), imported_text,
 		"a backup imported after the capture survives the restore")
 	assert_true(FileAccess.file_exists(created_backup),
 		"a backup the restore does not own is left alone")
@@ -1104,12 +1104,12 @@ func _stash_return_resolves_root_collision() -> void:
 	_probe_dirs[stash_dir] = true
 	var root_path := "user://%s" % probe_name
 	var stash_path := "user://%s/%s" % [stash_dir, probe_name]
-	_write_text(stash_path, "identical bytes")
+	write_user_text(stash_path, "identical bytes")
 	_note_probe_fixture(stash_path)
-	_write_text(root_path, "identical bytes")
+	write_user_text(root_path, "identical bytes")
 	_note_probe_fixture(root_path)
 	_return_stashed_backups(stash_dir)
-	assert_eq(_read_text(root_path), "identical bytes",
+	assert_eq(read_user_text(root_path), "identical bytes",
 		"an identical root copy collapses to a single root file")
 	assert_true(DirAccess.open("user://%s" % stash_dir) == null,
 		"the emptied probe stash directory is removed")
@@ -1128,14 +1128,14 @@ func _stash_return_resolves_root_collision() -> void:
 	_probe_dirs[stash_dir] = true
 	root_path = "user://%s" % probe_name
 	stash_path = "user://%s/%s" % [stash_dir, probe_name]
-	_write_text(stash_path, "stashed original")
+	write_user_text(stash_path, "stashed original")
 	_note_probe_fixture(stash_path)
-	_write_text(root_path, "a different root file")
+	write_user_text(root_path, "a different root file")
 	_note_probe_fixture(root_path)
 	_return_stashed_backups(stash_dir)
-	assert_eq(_read_text(root_path), "a different root file",
+	assert_eq(read_user_text(root_path), "a different root file",
 		"a differing root file is not overwritten")
-	assert_eq(_read_text(stash_path), "stashed original",
+	assert_eq(read_user_text(stash_path), "stashed original",
 		"the stashed copy is kept, not overwritten")
 	_clear_probe_fixtures()
 
@@ -1180,7 +1180,7 @@ func _stash_return_resolves_root_collision() -> void:
 		_probe_dirs[stash_dir] = true
 		root_path = "user://%s" % probe_name
 		stash_path = "user://%s/%s" % [stash_dir, probe_name]
-		_write_text(stash_path, "the only copy")
+		write_user_text(stash_path, "the only copy")
 		_note_probe_fixture(stash_path)
 		if not assert_true(_create_link(root_path, stash_path),
 				"fixture: root symlink to the stash file created"):
@@ -1188,9 +1188,9 @@ func _stash_return_resolves_root_collision() -> void:
 			return
 		assert_false(_return_stashed_backups(stash_dir),
 				"a symlinked root file makes the return incomplete")
-		assert_eq(_read_text(stash_path), "the only copy",
+		assert_eq(read_user_text(stash_path), "the only copy",
 				"a symlinked root never costs the stash its only copy")
-		assert_eq(_read_text(root_path), "the only copy",
+		assert_eq(read_user_text(root_path), "the only copy",
 				"the root link still resolves to the stashed backup")
 		# Unlink the root fixture before the stash fixture: it points at the
 		# stash copy, so removing the stash first would leave it dangling.
@@ -1206,7 +1206,7 @@ func _stash_return_resolves_root_collision() -> void:
 		if not assert_true(dir.make_dir(link_target_dir) == OK,
 				"fixture: link target directory created"):
 			return
-		_write_text("user://%s/foreign.txt" % link_target_dir, "unrelated file")
+		write_user_text("user://%s/foreign.txt" % link_target_dir, "unrelated file")
 		stash_dir = _reserve_probe_dir(PROBE_STASH_DIR_NAME)
 		if not assert_true(not stash_dir.is_empty(),
 				"fixture: a fresh linked-stash name was reserved"):
@@ -1220,7 +1220,7 @@ func _stash_return_resolves_root_collision() -> void:
 			return
 		assert_false(_return_stashed_backups(stash_dir),
 				"a symlinked stash path is refused")
-		assert_eq(_read_text("user://%s/foreign.txt" % link_target_dir), "unrelated file",
+		assert_eq(read_user_text("user://%s/foreign.txt" % link_target_dir), "unrelated file",
 				"files behind a linked stash path are never relocated")
 		_clear_probe_fixtures()
 		var link_target := DirAccess.open("user://" + link_target_dir)
@@ -1242,7 +1242,7 @@ func _stash_return_resolves_root_collision() -> void:
 		_probe_dirs[stash_dir] = true
 		root_path = "user://%s" % probe_name
 		stash_path = "user://%s/%s" % [stash_dir, probe_name]
-		_write_text(stash_path, "the stashed copy")
+		write_user_text(stash_path, "the stashed copy")
 		_note_probe_fixture(stash_path)
 		if not assert_true(_create_link(root_path, "user://absent-dangling-link-target"),
 				"fixture: dangling root symlink created"):
@@ -1250,7 +1250,7 @@ func _stash_return_resolves_root_collision() -> void:
 			return
 		assert_false(_return_stashed_backups(stash_dir),
 				"a dangling root link makes the return incomplete")
-		assert_eq(_read_text(stash_path), "the stashed copy",
+		assert_eq(read_user_text(stash_path), "the stashed copy",
 				"a dangling root link never costs the stash its copy")
 		assert_true(dir.is_link(probe_name),
 				"the dangling root link is left in place, not renamed over")
@@ -1280,9 +1280,9 @@ func _stashed_links_are_never_dropped_as_duplicates() -> void:
 		return
 	_probe_dirs[probe_stash] = true
 	var duplicate_text := "the same bytes on both sides"
-	_write_text("user://%s" % target_name, duplicate_text)
+	write_user_text("user://%s" % target_name, duplicate_text)
 	_note_probe_fixture("user://%s" % target_name)
-	_write_text("user://%s" % backup_name, duplicate_text)
+	write_user_text("user://%s" % backup_name, duplicate_text)
 	_note_probe_fixture("user://%s" % backup_name)
 	if OS.get_name() != "Windows":
 		if not assert_true(_create_link("user://%s/%s" % [probe_stash, backup_name],
@@ -1294,7 +1294,7 @@ func _stashed_links_are_never_dropped_as_duplicates() -> void:
 			return
 		assert_false(_return_stashed_backups(probe_stash),
 				"a stashed link makes the return incomplete")
-		assert_eq(_read_text("user://%s" % backup_name), duplicate_text,
+		assert_eq(read_user_text("user://%s" % backup_name), duplicate_text,
 				"the root file is untouched")
 		var stash := DirAccess.open("user://" + probe_stash)
 		if assert_true(stash != null, "fixture: the probe stash is still openable"):
@@ -1332,16 +1332,16 @@ func _duplicate_drop_reverifies_the_root_copy() -> void:
 	_probe_dirs[stash_dir] = true
 	var stash_path := "user://%s/%s" % [stash_dir, probe_name]
 	var root_path := "user://%s" % probe_name
-	_write_text(stash_path, original_text)
+	write_user_text(stash_path, original_text)
 	_note_probe_fixture(stash_path)
-	_write_text(root_path, original_text)
+	write_user_text(root_path, original_text)
 	_note_probe_fixture(root_path)
 	_duplicate_drop_window_observer = func() -> void:
 		dir.remove(probe_name)
 	assert_false(_return_stashed_backups(stash_dir),
 			"a root pruned during the drop makes the return incomplete")
 	_duplicate_drop_window_observer = Callable()
-	assert_eq(_read_text(stash_path), original_text,
+	assert_eq(read_user_text(stash_path), original_text,
 			"the dropped copy is re-filed in the stash, so no bytes are lost")
 	assert_false(FileAccess.file_exists(root_path),
 			"the pruned root is left as the game left it")
@@ -1363,21 +1363,21 @@ func _duplicate_drop_reverifies_the_root_copy() -> void:
 	_probe_dirs[stash_dir] = true
 	stash_path = "user://%s/%s" % [stash_dir, probe_name]
 	root_path = "user://%s" % probe_name
-	_write_text(stash_path, original_text)
+	write_user_text(stash_path, original_text)
 	_note_probe_fixture(stash_path)
-	_write_text(root_path, original_text)
+	write_user_text(root_path, original_text)
 	_note_probe_fixture(root_path)
 	var imported_text := "a backup imported mid-return"
 	_duplicate_drop_window_observer = func() -> void:
 		dir.remove(probe_name)
-		_write_text(root_path, imported_text)
+		write_user_text(root_path, imported_text)
 		_note_probe_fixture(root_path)
 	assert_false(_return_stashed_backups(stash_dir),
 			"a root replaced during the drop makes the return incomplete")
 	_duplicate_drop_window_observer = Callable()
-	assert_eq(_read_text(root_path), imported_text,
+	assert_eq(read_user_text(root_path), imported_text,
 			"a root file that arrived during the drop is never overwritten")
-	assert_eq(_read_text(stash_path), original_text,
+	assert_eq(read_user_text(stash_path), original_text,
 			"the stashed bytes are re-filed beside the import")
 	# The re-filed copy is a new file: re-claim it so cleanup can free it.
 	_note_probe_fixture(stash_path)
@@ -1395,9 +1395,9 @@ func _duplicate_drop_reverifies_the_root_copy() -> void:
 	_probe_dirs[stash_dir] = true
 	stash_path = "user://%s/%s" % [stash_dir, probe_name]
 	root_path = "user://%s" % probe_name
-	_write_text(stash_path, original_text)
+	write_user_text(stash_path, original_text)
 	_note_probe_fixture(stash_path)
-	_write_text(root_path, original_text)
+	write_user_text(root_path, original_text)
 	_note_probe_fixture(root_path)
 	assert_true(_return_stashed_backups(stash_dir),
 			"an untouched identical root still collapses to one file")
@@ -1430,25 +1430,25 @@ func _stash_refusal_rolls_back_partial_moves() -> void:
 	_probe_dirs[probe_stash] = true
 	# The failed attempt moved this file into the stash before hitting the
 	# collision; the rollback must put it back with its content.
-	_write_text("user://%s" % probe_name, "moved before the collision")
+	write_user_text("user://%s" % probe_name, "moved before the collision")
 	_note_probe_fixture("user://%s" % probe_name)
 	dir.rename(probe_name, "%s/%s" % [probe_stash, probe_name])
 	_unstash_moved_backups([probe_name], probe_stash)
-	assert_eq(_read_text("user://%s" % probe_name), "moved before the collision",
+	assert_eq(read_user_text("user://%s" % probe_name), "moved before the collision",
 		"a moved backup is rolled back to the root with its content")
 	assert_false(FileAccess.file_exists("user://%s/%s" % [probe_stash, probe_name]),
 		"the rolled-back file leaves the stash")
 
 	# A root name that reappeared keeps its file: the stashed copy is the safe
 	# leftover, never an overwrite of what now sits at the root.
-	_write_text("user://%s/%s" % [probe_stash, probe_name], "stashed original")
+	write_user_text("user://%s/%s" % [probe_stash, probe_name], "stashed original")
 	_note_probe_fixture("user://%s/%s" % [probe_stash, probe_name])
-	_write_text("user://%s" % probe_name, "a different root file")
+	write_user_text("user://%s" % probe_name, "a different root file")
 	_note_probe_fixture("user://%s" % probe_name)
 	_unstash_moved_backups([probe_name], probe_stash)
-	assert_eq(_read_text("user://%s" % probe_name), "a different root file",
+	assert_eq(read_user_text("user://%s" % probe_name), "a different root file",
 		"a reappeared root file is not overwritten by the rollback")
-	assert_eq(_read_text("user://%s/%s" % [probe_stash, probe_name]), "stashed original",
+	assert_eq(read_user_text("user://%s/%s" % [probe_stash, probe_name]), "stashed original",
 			"the stashed copy stays in the stash when the root file reappeared")
 	_clear_probe_fixtures()
 
@@ -1473,13 +1473,13 @@ func _probe_cleanup_leaves_foreign_entries_alone() -> void:
 		return
 	_probe_dirs[probe_stash] = true
 	var foreign_entry := "foreign stash entry.txt"
-	_write_text("user://%s/%s" % [probe_stash, foreign_entry], "not the suite's")
-	_write_text("user://%s/%s" % [probe_stash, probe_name], "the suite's own")
+	write_user_text("user://%s/%s" % [probe_stash, foreign_entry], "not the suite's")
+	write_user_text("user://%s/%s" % [probe_stash, probe_name], "the suite's own")
 	_note_probe_fixture("user://%s/%s" % [probe_stash, probe_name])
-	_write_text("user://%s" % probe_name, "the suite's own at the root")
+	write_user_text("user://%s" % probe_name, "the suite's own at the root")
 	_note_probe_fixture("user://%s" % probe_name)
 	_clear_probe_fixtures()
-	assert_eq(_read_text("user://%s/%s" % [probe_stash, foreign_entry]), "not the suite's",
+	assert_eq(read_user_text("user://%s/%s" % [probe_stash, foreign_entry]), "not the suite's",
 			"a foreign probe stash entry survives the fixture cleanup")
 	assert_false(FileAccess.file_exists("user://%s" % probe_name),
 			"the suite's own root fixture is removed")
@@ -1515,7 +1515,7 @@ func _journal_replay_honors_stash_ownership() -> void:
 			"fixture: a free replay probe name was reserved"):
 		_clear_probe_fixtures()
 		return
-	_write_text("user://%s" % replay_backup_name, "moved out of the stash")
+	write_user_text("user://%s" % replay_backup_name, "moved out of the stash")
 	_note_created_backup_with_expected(replay_backup_name,
 			"moved out of the stash".to_utf8_buffer())
 	var probe_stash := _reserve_probe_dir(PROBE_STASH_DIR_NAME)
@@ -1528,7 +1528,7 @@ func _journal_replay_honors_stash_ownership() -> void:
 			"fixture: probe stash directory created"):
 		return
 	_probe_dirs[probe_stash] = true
-	_write_text("user://%s/%s" % [probe_stash, stashed_name],
+	write_user_text("user://%s/%s" % [probe_stash, stashed_name],
 			"stashed original bytes")
 	_note_probe_fixture("user://%s/%s" % [probe_stash, stashed_name])
 	# user:// is this run's exclusive fixture directory, so a fixed journal name
@@ -1548,14 +1548,14 @@ func _journal_replay_honors_stash_ownership() -> void:
 	}))
 	journal_file.close()
 	_recover_pending_user_data(probe_journal)
-	assert_eq(_read_text(SAVE_PATH), "SAVE-TRAMPLED-BY-INTERRUPTED-RUN",
+	assert_eq(read_user_text(SAVE_PATH), "SAVE-TRAMPLED-BY-INTERRUPTED-RUN",
 			"replay restored the journaled player files")
 	var root_names := _backup_file_names(dir)
 	assert_eq(root_names.size(), 1,
 			"replay neither deleted the root backup nor created another")
 	assert_eq(root_names[0], replay_backup_name,
 			"the root backup survived replay under its own name")
-	assert_eq(_read_text("user://%s/%s" % [probe_stash, stashed_name]),
+	assert_eq(read_user_text("user://%s/%s" % [probe_stash, stashed_name]),
 			"stashed original bytes",
 			"the stashed backup stayed in the stash, untouched")
 	assert_false(FileAccess.file_exists(probe_journal),
@@ -1585,11 +1585,11 @@ func _journal_replay_preserves_backups_for_this_suite() -> void:
 			and not imported_name.is_empty(),
 			"fixture: free legacy-journal probe names were reserved"):
 		return
-	_write_text("user://%s" % captured_name, "captured backup bytes")
+	write_user_text("user://%s" % captured_name, "captured backup bytes")
 	_note_probe_fixture("user://%s" % captured_name)
-	_write_text("user://%s" % deleted_name, "captured backup the run deleted")
+	write_user_text("user://%s" % deleted_name, "captured backup the run deleted")
 	_note_probe_fixture("user://%s" % deleted_name)
-	_write_text("user://%s" % imported_name, "backup imported after the capture")
+	write_user_text("user://%s" % imported_name, "backup imported after the capture")
 	_note_probe_fixture("user://%s" % imported_name)
 	# user:// is this run's exclusive fixture directory, so a fixed journal name
 	# cannot truncate or delete another run's or a developer's file (PR #607 review).
@@ -1613,20 +1613,20 @@ func _journal_replay_preserves_backups_for_this_suite() -> void:
 	# The developer swapped the captured backup's bytes after the capture: a
 	# replay that rewrites it from decoded text would corrupt them. The
 	# interrupted run deleted the other captured backup.
-	_write_text("user://%s" % captured_name, "developer bytes after the capture")
+	write_user_text("user://%s" % captured_name, "developer bytes after the capture")
 	_note_probe_fixture("user://%s" % captured_name)
 	dir.remove(deleted_name)
 	_recover_pending_user_data(probe_journal)
 	# Replay recreated the deleted backup as a fresh file: re-record the name
 	# so the probe's cleanup removes exactly the file now present.
 	_note_probe_fixture("user://%s" % deleted_name)
-	assert_eq(_read_text(SAVE_PATH), "SAVE-TRAMPLED-BY-INTERRUPTED-RUN",
+	assert_eq(read_user_text(SAVE_PATH), "SAVE-TRAMPLED-BY-INTERRUPTED-RUN",
 			"replay restored the journaled player files")
-	assert_eq(_read_text("user://%s" % captured_name), "developer bytes after the capture",
+	assert_eq(read_user_text("user://%s" % captured_name), "developer bytes after the capture",
 			"a captured backup is not rewritten from decoded text")
-	assert_eq(_read_text("user://%s" % deleted_name), "captured backup the run deleted",
+	assert_eq(read_user_text("user://%s" % deleted_name), "captured backup the run deleted",
 			"a captured backup the interrupted run deleted comes back")
-	assert_eq(_read_text("user://%s" % imported_name), "backup imported after the capture",
+	assert_eq(read_user_text("user://%s" % imported_name), "backup imported after the capture",
 			"a root backup the capture never held is not deleted")
 	assert_false(FileAccess.file_exists(probe_journal),
 			"the probe journal was consumed")
@@ -1651,7 +1651,7 @@ func _cleanup_keeps_backups_the_suite_did_not_create() -> void:
 			"fixture: a free foreign probe name was reserved"):
 		return
 	var foreign_text := "developer backup dropped mid-run"
-	_write_text("user://%s" % foreign_name, foreign_text)
+	write_user_text("user://%s" % foreign_name, foreign_text)
 	_note_probe_fixture("user://%s" % foreign_name)
 	_delete_suite_backups()
 	assert_true(FileAccess.file_exists("user://%s" % foreign_name),
@@ -1676,7 +1676,7 @@ func _backup_creation_cannot_prune_foreign_backups() -> void:
 		if not assert_true(not foreign_name.is_empty(),
 				"fixture: a free foreign probe name was reserved"):
 			return
-		_write_text("user://%s" % foreign_name, foreign_text)
+		write_user_text("user://%s" % foreign_name, foreign_text)
 		_note_probe_fixture("user://%s" % foreign_name)
 		foreign_names.append(foreign_name)
 	_reset_session("bottom")
@@ -1729,7 +1729,7 @@ func _retired_backup_names_are_free_again() -> void:
 			"fixture: a free suite probe name was reserved"):
 		return
 	var suite_text := "suite created this backup"
-	_write_text("user://%s" % suite_name, suite_text)
+	write_user_text("user://%s" % suite_name, suite_text)
 	_note_created_backup_with_expected(suite_name, suite_text.to_utf8_buffer())
 	_delete_suite_backups()
 	assert_false(FileAccess.file_exists("user://%s" % suite_name),
@@ -1737,10 +1737,10 @@ func _retired_backup_names_are_free_again() -> void:
 	# A developer drops a different backup at the freed name: the next sweep
 	# must not claim it.
 	var replacement_text := "developer copy at the freed name"
-	_write_text("user://%s" % suite_name, replacement_text)
+	write_user_text("user://%s" % suite_name, replacement_text)
 	_note_probe_fixture("user://%s" % suite_name)
 	_delete_suite_backups()
-	assert_eq(_read_text("user://%s" % suite_name), replacement_text,
+	assert_eq(read_user_text("user://%s" % suite_name), replacement_text,
 		"a backup dropped at a retired name survives the next sweep")
 	# Isolation trusts only recorded bytes, not the name: the replacement is
 	# quarantined like any foreign file.
@@ -1751,7 +1751,7 @@ func _retired_backup_names_are_free_again() -> void:
 	assert_false(FileAccess.file_exists("user://%s" % suite_name),
 		"the replacement at a retired name is quarantined, not trusted")
 	assert_true(_restore_isolated_backups(), "the quarantine return completed")
-	assert_eq(_read_text("user://%s" % suite_name), replacement_text,
+	assert_eq(read_user_text("user://%s" % suite_name), replacement_text,
 		"the quarantined replacement is back at the root")
 	# A recorded name whose bytes were swapped in place is not ours either.
 	var swap_name := _reserve_probe_backup_name("swap-probe")
@@ -1759,14 +1759,14 @@ func _retired_backup_names_are_free_again() -> void:
 			"fixture: a free swap probe name was reserved"):
 		_delete_probe_backup_if_mine(suite_name, replacement_text)
 		return
-	_write_text("user://%s" % swap_name, "original suite bytes")
+	write_user_text("user://%s" % swap_name, "original suite bytes")
 	_note_created_backup_with_expected(swap_name, "original suite bytes".to_utf8_buffer())
-	_write_text("user://%s" % swap_name, "developer swap-in bytes")
+	write_user_text("user://%s" % swap_name, "developer swap-in bytes")
 	# The rewrite is the probe's own: re-record the name so its cleanup can
 	# remove the file the probe left behind.
 	_note_probe_fixture("user://%s" % swap_name)
 	_delete_suite_backups()
-	assert_eq(_read_text("user://%s" % swap_name), "developer swap-in bytes",
+	assert_eq(read_user_text("user://%s" % swap_name), "developer swap-in bytes",
 		"a recorded name whose bytes no longer match is left in place")
 	_delete_probe_backup_if_mine(swap_name, "developer swap-in bytes")
 	_delete_probe_backup_if_mine(suite_name, replacement_text)
@@ -1871,7 +1871,7 @@ func _moves_refuse_occupied_destinations() -> void:
 			"fixture: a free occupied-destination probe name was reserved"):
 		return
 	var root_copy_text := "root backup facing an occupied destination"
-	_write_text("user://%s" % occupied_name, root_copy_text)
+	write_user_text("user://%s" % occupied_name, root_copy_text)
 	_note_probe_fixture("user://%s" % occupied_name)
 	var links_supported := OS.get_name() != "Windows"
 
@@ -1891,7 +1891,7 @@ func _moves_refuse_occupied_destinations() -> void:
 			return
 		assert_false(_isolate_foreign_backups(),
 				"isolation refuses a destination occupied by a dangling link")
-		assert_eq(_read_text("user://%s" % occupied_name), root_copy_text,
+		assert_eq(read_user_text("user://%s" % occupied_name), root_copy_text,
 				"the root backup survives the refused isolation")
 		var iso := DirAccess.open("user://" + ISOLATION_DIR_NAME)
 		if assert_true(iso != null, "fixture: isolation directory still openable"):
@@ -1929,7 +1929,7 @@ func _moves_refuse_occupied_destinations() -> void:
 		return
 	assert_false(_stash_preexisting_backups(probe_stash, [occupied_name]),
 			"stashing refuses a destination occupied by a directory")
-	assert_eq(_read_text("user://%s" % occupied_name), root_copy_text,
+	assert_eq(read_user_text("user://%s" % occupied_name), root_copy_text,
 			"the root backup survives the refused stash")
 	assert_true(DirAccess.dir_exists_absolute(
 			"user://%s/%s" % [probe_stash, occupied_name]),
@@ -1945,7 +1945,7 @@ func _moves_refuse_occupied_destinations() -> void:
 			return
 		assert_false(_stash_preexisting_backups(probe_stash, [occupied_name]),
 				"stashing refuses a destination occupied by a dangling link")
-		assert_eq(_read_text("user://%s" % occupied_name), root_copy_text,
+		assert_eq(read_user_text("user://%s" % occupied_name), root_copy_text,
 				"the root backup survives the refused linked-destination stash")
 		stash_dir.remove(occupied_name)
 
@@ -1953,7 +1953,7 @@ func _moves_refuse_occupied_destinations() -> void:
 	# the root destination, and returns only once the name is free.
 	_delete_probe_backup_if_mine(occupied_name, root_copy_text)
 	var rolled_text := "rolled-back bytes held in the stash"
-	_write_text("user://%s/%s" % [probe_stash, occupied_name], rolled_text)
+	write_user_text("user://%s/%s" % [probe_stash, occupied_name], rolled_text)
 	_note_probe_fixture("user://%s/%s" % [probe_stash, occupied_name])
 	if links_supported:
 		if not assert_true(_create_link("user://" + occupied_name,
@@ -1964,7 +1964,7 @@ func _moves_refuse_occupied_destinations() -> void:
 		_unstash_moved_backups([occupied_name], probe_stash)
 		assert_true(dir.is_link(occupied_name),
 				"rollback leaves a dangling root link untouched")
-		assert_eq(_read_text("user://%s/%s" % [probe_stash, occupied_name]), rolled_text,
+		assert_eq(read_user_text("user://%s/%s" % [probe_stash, occupied_name]), rolled_text,
 				"the rolled-back file stays in the stash behind the link")
 		dir.remove(occupied_name)
 	if not assert_true(dir.make_dir(occupied_name) == OK,
@@ -1974,19 +1974,19 @@ func _moves_refuse_occupied_destinations() -> void:
 	_unstash_moved_backups([occupied_name], probe_stash)
 	assert_true(DirAccess.dir_exists_absolute("user://" + occupied_name),
 			"rollback leaves a root directory untouched")
-	assert_eq(_read_text("user://%s/%s" % [probe_stash, occupied_name]), rolled_text,
+	assert_eq(read_user_text("user://%s/%s" % [probe_stash, occupied_name]), rolled_text,
 			"the rolled-back file stays in the stash behind the directory")
 	dir.remove(occupied_name)
-	_write_text("user://%s" % occupied_name, "a file at the rollback destination")
+	write_user_text("user://%s" % occupied_name, "a file at the rollback destination")
 	_note_probe_fixture("user://%s" % occupied_name)
 	_unstash_moved_backups([occupied_name], probe_stash)
-	assert_eq(_read_text("user://%s" % occupied_name), "a file at the rollback destination",
+	assert_eq(read_user_text("user://%s" % occupied_name), "a file at the rollback destination",
 			"rollback never overwrites a root file")
-	assert_eq(_read_text("user://%s/%s" % [probe_stash, occupied_name]), rolled_text,
+	assert_eq(read_user_text("user://%s/%s" % [probe_stash, occupied_name]), rolled_text,
 			"the rolled-back file stays in the stash behind the file")
 	_delete_probe_backup_if_mine(occupied_name, "a file at the rollback destination")
 	_unstash_moved_backups([occupied_name], probe_stash)
-	assert_eq(_read_text("user://%s" % occupied_name), rolled_text,
+	assert_eq(read_user_text("user://%s" % occupied_name), rolled_text,
 			"rollback completes once the destination is free")
 	_probe_fixtures.erase("user://%s/%s" % [probe_stash, occupied_name])
 	_note_probe_fixture("user://" + occupied_name)
@@ -2010,9 +2010,9 @@ func _ownership_never_claims_a_link() -> void:
 			"fixture: free link-ownership probe names were reserved"):
 		return
 	var probe_text := "suite created this backup"
-	_write_text("user://%s" % probe_name, probe_text)
+	write_user_text("user://%s" % probe_name, probe_text)
 	_note_created_backup_with_expected(probe_name, probe_text.to_utf8_buffer())
-	_write_text("user://%s" % target_name, probe_text)
+	write_user_text("user://%s" % target_name, probe_text)
 	_note_probe_fixture("user://%s" % target_name)
 	# The developer swaps the suite's backup for a link to a byte-identical
 	# copy: the bytes match, but the path is a link.
@@ -2026,7 +2026,7 @@ func _ownership_never_claims_a_link() -> void:
 		var root := DirAccess.open("user://")
 		assert_true(root != null and root.is_link(probe_name),
 				"a link is never deleted as suite-owned")
-		assert_eq(_read_text("user://%s" % target_name), probe_text,
+		assert_eq(read_user_text("user://%s" % target_name), probe_text,
 				"the link's target keeps its bytes")
 		if not assert_true(_isolate_foreign_backups(),
 				"the link is quarantined, not trusted as suite-owned"):
@@ -2059,12 +2059,12 @@ func _byte_identical_replacement_is_never_claimed() -> void:
 			"fixture: a free replacement probe name was reserved"):
 		return
 	var probe_text := "suite created this backup"
-	_write_text("user://%s" % probe_name, probe_text)
+	write_user_text("user://%s" % probe_name, probe_text)
 	_note_created_backup_with_expected(probe_name, probe_text.to_utf8_buffer())
 	# The developer swaps the suite's backup for a separate copy of the same
 	# bytes: the content still matches, the file is not the suite's.
 	dir.remove(probe_name)
-	_write_text("user://%s" % probe_name, probe_text)
+	write_user_text("user://%s" % probe_name, probe_text)
 	_delete_suite_backups()
 	# The replacement is the probe's own fixture: record it so its cleanup can
 	# remove the file the probe leaves behind, without ever trusting it as the
@@ -2072,7 +2072,7 @@ func _byte_identical_replacement_is_never_claimed() -> void:
 	_note_probe_fixture("user://%s" % probe_name)
 	assert_true(FileAccess.file_exists("user://%s" % probe_name),
 			"a byte-identical replacement is not deleted as suite-owned")
-	assert_eq(_read_text("user://%s" % probe_name), probe_text,
+	assert_eq(read_user_text("user://%s" % probe_name), probe_text,
 			"the replacement keeps its bytes")
 	if not assert_true(_isolate_foreign_backups(),
 			"the replacement is quarantined, not trusted as suite-owned"):
@@ -2116,11 +2116,11 @@ func _claim_lands_before_the_frame_yield() -> void:
 	# file, so the byte-identical replacement is foreign to the sweep.
 	var swap_text := String(expected_backup_bytes.get_string_from_utf8())
 	dir.remove(claimed_name)
-	_write_text("user://%s" % claimed_name, swap_text)
+	write_user_text("user://%s" % claimed_name, swap_text)
 	assert_false(_still_owns_backup(claimed_name),
 			"a byte-identical swap after the claim is not suite-owned")
 	_delete_suite_backups()
-	assert_eq(_read_text("user://%s" % claimed_name), swap_text,
+	assert_eq(read_user_text("user://%s" % claimed_name), swap_text,
 			"the swap survives the cleanup sweep")
 	_note_probe_fixture("user://%s" % claimed_name)
 	_delete_probe_backup_if_mine(claimed_name, swap_text)
@@ -2152,9 +2152,9 @@ func _probe_stash_moves_only_its_own_fixture() -> void:
 	_probe_dirs[probe_stash] = true
 	var foreign_text := "a developer backup imported mid-run"
 	var fixture_text := "the probe's own fixture"
-	_write_text("user://%s" % foreign_name, foreign_text)
+	write_user_text("user://%s" % foreign_name, foreign_text)
 	_note_probe_fixture("user://%s" % foreign_name)
-	_write_text("user://%s" % fixture_name, fixture_text)
+	write_user_text("user://%s" % fixture_name, fixture_text)
 	_note_probe_fixture("user://%s" % fixture_name)
 	assert_true(_stash_preexisting_backups(probe_stash, [fixture_name]),
 			"the probe stashes its own fixture")
@@ -2162,7 +2162,7 @@ func _probe_stash_moves_only_its_own_fixture() -> void:
 			"the probe's own fixture sits in the probe stash")
 	assert_true(FileAccess.file_exists("user://%s" % foreign_name),
 			"a developer's backup stays at the root, never hidden in the probe stash")
-	assert_eq(_read_text("user://%s" % foreign_name), foreign_text,
+	assert_eq(read_user_text("user://%s" % foreign_name), foreign_text,
 			"the developer's backup keeps its bytes")
 	_unstash_moved_backups([fixture_name], probe_stash)
 	_delete_probe_backup_if_mine(foreign_name, foreign_text)
@@ -2184,7 +2184,7 @@ func _unreadable_backups_cannot_be_claimed() -> void:
 		return
 	var probe_path := "user://%s" % probe_name
 	var probe_text := "bytes the ledger cannot read"
-	_write_text(probe_path, probe_text)
+	write_user_text(probe_path, probe_text)
 	if FileAccess.set_unix_permissions(probe_path, PERM_NONE) != OK \
 			or _read_file_bytes(probe_path) != null:
 		FileAccess.set_unix_permissions(probe_path, PERM_READ_WRITE)
@@ -2241,7 +2241,7 @@ func _unopenable_suite_directories_fail_recovery() -> void:
 			"fixture: probe stash directory created"):
 		return
 	_probe_dirs[probe_stash] = true
-	_write_text("user://%s/%s" % [probe_stash, probe_name], "hidden backup bytes")
+	write_user_text("user://%s/%s" % [probe_stash, probe_name], "hidden backup bytes")
 	_note_probe_fixture("user://%s/%s" % [probe_stash, probe_name])
 	var stash_dir_path := "user://" + probe_stash
 	if FileAccess.set_unix_permissions(stash_dir_path, PERM_NONE) != OK \
@@ -2259,7 +2259,7 @@ func _unopenable_suite_directories_fail_recovery() -> void:
 	# record the root copy so cleanup removes exactly the file now present.
 	_probe_fixtures.erase("user://%s/%s" % [probe_stash, probe_name])
 	_note_probe_fixture("user://%s" % probe_name)
-	assert_eq(_read_text("user://%s" % probe_name), "hidden backup bytes",
+	assert_eq(read_user_text("user://%s" % probe_name), "hidden backup bytes",
 			"the hidden backup reached the root once the stash was readable")
 	_clear_probe_fixtures()
 	# The quarantine return follows the same rule.
@@ -2272,7 +2272,7 @@ func _unopenable_suite_directories_fail_recovery() -> void:
 		dir.remove(ISOLATION_DIR_NAME)
 		return
 	var stranded_text := "quarantined but unreachable"
-	_write_text("user://%s/%s" % [ISOLATION_DIR_NAME, stranded], stranded_text)
+	write_user_text("user://%s/%s" % [ISOLATION_DIR_NAME, stranded], stranded_text)
 	var iso_dir_path := "user://" + ISOLATION_DIR_NAME
 	if FileAccess.set_unix_permissions(iso_dir_path, PERM_NONE) != OK \
 			or DirAccess.open(iso_dir_path) != null:
@@ -2288,7 +2288,7 @@ func _unopenable_suite_directories_fail_recovery() -> void:
 	FileAccess.set_unix_permissions(iso_dir_path, PERM_DIR_ACCESS)
 	assert_true(_return_isolated_backups(),
 			"the quarantine return completes once the directory can be opened again")
-	assert_eq(_read_text("user://%s" % stranded), stranded_text,
+	assert_eq(read_user_text("user://%s" % stranded), stranded_text,
 			"the quarantined backup reached the root")
 	# The return moved the stranded file to the root: record it there.
 	_note_probe_fixture("user://%s" % stranded)
@@ -2314,9 +2314,9 @@ func _quarantine_recovery_returns_leftovers_and_reports_incomplete() -> void:
 			"fixture: a free leftover probe name was reserved"):
 		return
 	var leftover_text := "stranded by a crashed run"
-	_write_text("user://%s/%s" % [ISOLATION_DIR_NAME, leftover_name], leftover_text)
+	write_user_text("user://%s/%s" % [ISOLATION_DIR_NAME, leftover_name], leftover_text)
 	assert_true(_return_isolated_backups(), "the leftover return completed")
-	assert_eq(_read_text("user://%s" % leftover_name), leftover_text,
+	assert_eq(read_user_text("user://%s" % leftover_name), leftover_text,
 		"the crashed run's leftover is back at the root")
 	assert_true(DirAccess.open("user://%s" % ISOLATION_DIR_NAME) == null,
 		"the emptied isolation directory is removed")
@@ -2325,24 +2325,24 @@ func _quarantine_recovery_returns_leftovers_and_reports_incomplete() -> void:
 	if not assert_true(dir.make_dir(ISOLATION_DIR_NAME) == OK,
 			"fixture: isolation directory recreated for the collision probe"):
 		return
-	_write_text("user://%s/%s" % [ISOLATION_DIR_NAME, leftover_name], leftover_text)
-	_write_text("user://%s" % leftover_name, "a different root file")
+	write_user_text("user://%s/%s" % [ISOLATION_DIR_NAME, leftover_name], leftover_text)
+	write_user_text("user://%s" % leftover_name, "a different root file")
 	_note_probe_fixture("user://%s" % leftover_name)
 	assert_false(_return_isolated_backups(),
 		"a reappeared root name makes the quarantine return incomplete")
-	assert_eq(_read_text("user://%s" % leftover_name), "a different root file",
+	assert_eq(read_user_text("user://%s" % leftover_name), "a different root file",
 		"the reappeared root file is not overwritten")
-	assert_eq(_read_text("user://%s/%s" % [ISOLATION_DIR_NAME, leftover_name]), leftover_text,
+	assert_eq(read_user_text("user://%s/%s" % [ISOLATION_DIR_NAME, leftover_name]), leftover_text,
 		"the isolated copy stays in the directory")
 	# An unexpected (non-backup) entry is left in place and reported.
-	_write_text("user://%s/not-a-backup.txt" % ISOLATION_DIR_NAME, "unrelated file")
+	write_user_text("user://%s/not-a-backup.txt" % ISOLATION_DIR_NAME, "unrelated file")
 	assert_false(_return_isolated_backups(),
 		"an unexpected quarantine entry makes the return incomplete")
-	assert_eq(_read_text("user://%s/not-a-backup.txt" % ISOLATION_DIR_NAME), "unrelated file",
+	assert_eq(read_user_text("user://%s/not-a-backup.txt" % ISOLATION_DIR_NAME), "unrelated file",
 			"the unexpected entry is left exactly where it was")
 	assert_false(_restore_isolated_backups(),
 			"the teardown restore also refuses an unexpected entry")
-	assert_eq(_read_text("user://%s/not-a-backup.txt" % ISOLATION_DIR_NAME), "unrelated file",
+	assert_eq(read_user_text("user://%s/not-a-backup.txt" % ISOLATION_DIR_NAME), "unrelated file",
 			"the teardown restore also leaves the unexpected entry in place")
 	# The teardown restore reports completeness the same way: with the
 	# unexpected entry gone but the root name still occupied, it stays
@@ -2356,7 +2356,7 @@ func _quarantine_recovery_returns_leftovers_and_reports_incomplete() -> void:
 	_delete_probe_backup_if_mine(leftover_name, "a different root file")
 	assert_true(_restore_isolated_backups(),
 		"the teardown restore completes once the root name is free")
-	assert_eq(_read_text("user://%s" % leftover_name), leftover_text,
+	assert_eq(read_user_text("user://%s" % leftover_name), leftover_text,
 		"the isolated leftover is back at the root")
 	assert_true(DirAccess.open("user://%s" % ISOLATION_DIR_NAME) == null,
 		"the isolation directory is freed")
@@ -2567,7 +2567,7 @@ func _delete_probe_backup_if_mine(name: String, expected_text: String) -> void:
 	if FileAccess.get_extended_attribute_string(path, CLAIM_ATTRIBUTE) != held_claim:
 		print("probe note: %s no longer carries the probe's claim stamp; leaving it in place" % name)
 		return
-	if _read_text(path) != expected_text:
+	if read_user_text(path) != expected_text:
 		print("probe note: %s no longer holds the probe text; leaving it in place" % name)
 		return
 	var dir := DirAccess.open("user://")
@@ -2632,7 +2632,7 @@ func _claim_stamp_supported() -> bool:
 	if probe_name.is_empty():
 		return false
 	var path := "user://%s" % probe_name
-	_write_text(path, "probe")
+	write_user_text(path, "probe")
 	var stamped := not _stamp_claim(path).is_empty()
 	DirAccess.remove_absolute(ProjectSettings.globalize_path(path))
 	return stamped
@@ -3011,17 +3011,17 @@ func _legacy_recovery_preserves_collisions() -> void:
 		var name := _reserve_probe_backup_name("legacy-recovery")
 		var source := "user://%s/%s" % [directory_name, name]
 		var destination := "user://" + name
-		_write_text(source, "original")
-		_write_text(destination, "original")
+		write_user_text(source, "original")
+		write_user_text(destination, "original")
 		assert_false(_recover_live_backups(directory_name), "legacy recovery refuses an identical collision")
-		assert_eq(_read_text(source), "original", "legacy recovery keeps the stashed duplicate")
-		_write_text(destination, "late arrival")
+		assert_eq(read_user_text(source), "original", "legacy recovery keeps the stashed duplicate")
+		write_user_text(destination, "late arrival")
 		assert_false(_recover_live_backups(directory_name), "legacy recovery refuses a distinct collision")
-		assert_eq(_read_text(destination), "late arrival", "legacy recovery keeps the root file")
-		assert_eq(_read_text(source), "original", "legacy recovery keeps the original backup")
+		assert_eq(read_user_text(destination), "late arrival", "legacy recovery keeps the root file")
+		assert_eq(read_user_text(source), "original", "legacy recovery keeps the original backup")
 		root.remove(name)
 		assert_true(_recover_live_backups(directory_name), "legacy recovery returns a backup to a free name")
-		assert_eq(_read_text(destination), "original", "legacy recovery preserves the returned bytes")
+		assert_eq(read_user_text(destination), "original", "legacy recovery preserves the returned bytes")
 		assert_false(_path_is_occupied("user://" + directory_name), "legacy recovery removes the empty directory")
 		root.remove(name)
 
@@ -3260,26 +3260,6 @@ func _events_mention(needle: String) -> bool:
 		if entry is Dictionary and String(entry.get("text", "")).find(needle) != -1:
 			return true
 	return false
-
-
-func _read_text(path: String) -> String:
-	if not FileAccess.file_exists(path):
-		return ""
-	var file := FileAccess.open(path, FileAccess.READ)
-	if file == null:
-		return ""
-	var text := file.get_as_text()
-	file.close()
-	return text
-
-
-func _write_text(path: String, text: String) -> void:
-	var file := FileAccess.open(path, FileAccess.WRITE)
-	if file == null:
-		print("teardown could not write %s" % path)
-		return
-	file.store_string(text)
-	file.close()
 
 
 ## Writes `bytes` and verifies by re-reading. open(WRITE) truncates first, so

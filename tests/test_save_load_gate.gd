@@ -187,7 +187,7 @@ func _rejected_restore_reverts_the_disk() -> void:
 	main.load_saved_game()
 	await process_frame
 
-	var disk := _read_text(USER_SAVE_PATH)
+	var disk := read_user_text(USER_SAVE_PATH)
 	assert_true(disk.contains("pre-restore marker"),
 		"revert: the disk holds the pre-restore save again")
 	assert_true(disk.contains("\"tick\":%d" % COLONY_TICK),
@@ -249,7 +249,7 @@ func _unpromoted_restore_reverts_via_staging() -> void:
 	main.load_saved_game()
 	await process_frame
 
-	var disk := _read_text(USER_SAVE_PATH)
+	var disk := read_user_text(USER_SAVE_PATH)
 	assert_true(disk.contains("unpromoted pre-restore marker"),
 		"unpromoted revert: the disk holds the pre-restore save again")
 	assert_true(disk.contains("\"tick\":%d" % COLONY_TICK),
@@ -317,7 +317,7 @@ func _assert_configuration_untouched(before: Dictionary, label: String) -> void:
 		"%s: world grid not rebuilt" % label)
 	assert_eq(main.world_grid.columns, int(before["columns"]),
 		"%s: world grid layout not reconfigured" % label)
-	assert_eq(_read_text(SETTINGS_PATH), String(before["settings_file"]),
+	assert_eq(read_user_text(SETTINGS_PATH), String(before["settings_file"]),
 		"%s: persisted settings unchanged" % label)
 	assert_eq(int(main.state.get("tick", -1)), int(before["tick"]),
 		"%s: the running colony is left alone" % label)
@@ -332,7 +332,7 @@ func _snapshot() -> Dictionary:
 		"family": String(main.anchor_family),
 		"panels": main.world_grid.get_child_count(),
 		"columns": main.world_grid.columns,
-		"settings_file": _read_text(SETTINGS_PATH),
+		"settings_file": read_user_text(SETTINGS_PATH),
 		"tick": int(main.state.get("tick", -1)),
 	}
 
@@ -381,15 +381,4 @@ func _latest_event_mentions(needle: String) -> bool:
 
 
 func _settings_file_contains(needle: String) -> bool:
-	return _read_text(SETTINGS_PATH).find(needle) != -1
-
-
-func _read_text(path: String) -> String:
-	if not FileAccess.file_exists(path):
-		return ""
-	var file := FileAccess.open(path, FileAccess.READ)
-	if file == null:
-		return ""
-	var text := file.get_as_text()
-	file.close()
-	return text
+	return read_user_text(SETTINGS_PATH).find(needle) != -1
