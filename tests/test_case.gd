@@ -133,6 +133,12 @@ const USER_UNDO_PATH := "user://windowstead-undo.save"
 ## Mirrors GameState.UNDO_STAGE_PATH (scripts/game_state.gd): the transient
 ## pre-restore staging slot (issue #595).
 const USER_UNDO_STAGE_PATH := "user://windowstead-undo-stage.save"
+## Mirrors GameState.SAVE_LOCK_PATH (scripts/game_state.gd): the cross-process
+## save lock directory (issue #608).
+const USER_LOCK_PATH := "user://windowstead.save.lock"
+## Mirrors GameState.SAVE_LOCK_OWNER_PREFIX (scripts/game_state.gd): the
+## lock's owner files are named after their own token (issue #608).
+const USER_LOCK_OWNER_PREFIX := "owner-"
 
 ## Snapshot the player data this suite may trample: save, settings, the
 ## restore-undo slot, its staging slot, and every existing backup, keyed
@@ -157,6 +163,7 @@ func capture_user_data(backups_stashed := false) -> Dictionary:
 		"settings": _capture_user_file_text(USER_SETTINGS_PATH),
 		"undo": _capture_user_file_text(USER_UNDO_PATH),
 		"undo_stage": _capture_user_file_text(USER_UNDO_STAGE_PATH),
+		"lock": _capture_user_lock_owner(),
 		"backups": backups,
 	}
 	if backups_stashed:
@@ -221,8 +228,10 @@ func _apply_owned_backups(snapshot: Dictionary, owned_backups: Array) -> void:
 
 
 ## Leave the player data directory exactly as capture_user_data() found it:
-## rewrite original files (names and contents) and remove files the run
-## created. Values follow the _capture_user_file_text tri-state contract:
+## rewrite original files (names and contents), remove files the run
+## created, and put the save lock (issue #608) back the way
+## they were. Values follow the _capture_user_file_text tri-state
+## contract:
 ## a captured String — even "" for a zero-byte file — is written back
 ## verbatim (WRITE truncates in place, so there is no window where a failed
 ## step could leave the real save gone); false (absent at capture) authorizes
@@ -238,8 +247,9 @@ func restore_user_data(captured: Dictionary) -> void:
 		_remove_pending_snapshot()
 
 
-## Restore the four tri-state player files and leave backups exactly as they
-## are on disk — no rewrite of captured ones, no deletion of root ones. Suites
+## Restore the four tri-state player files and the save lock,
+## and leave backups exactly as they are on disk — no rewrite of captured
+## ones, no deletion of root ones. Suites
 ## that stash backups for the run own their byte-exact return and must not let
 ## a lossy decoded-text rewrite meet it at the root (issue #606, PR #607
 ## review). The owner restore still clears the crash-recovery journal.
@@ -255,7 +265,9 @@ func restore_non_backup_user_data(captured: Dictionary) -> void:
 ## a null slot (exists but unreadable) can never be written back, so a suite
 ## that resets user:// must refuse to run rather than delete such a file for
 ## good (PR #599 review). Checks the four file slots and every captured
-## backup.
+## backup. The save lock (issue #608) is not part of this
+## check: an unreadable lock is left in place by the restore, so nothing is
+## lost and the run can continue.
 func capture_is_restorable(captured: Dictionary) -> bool:
 	for key in ["save", "settings", "undo", "undo_stage"]:
 		if typeof(captured.get(key, null)) == TYPE_NIL:
@@ -300,8 +312,9 @@ func _apply_user_data_snapshot(snapshot: Dictionary) -> void:
 			write_user_text(String(backup_path), String(content))
 
 
-## Rewrite the save, settings, and undo slots from the snapshot's tri-state
-## values; backups are left to the caller that owns them.
+## Rewrite the save, settings, undo slots and the save lock
+## from the snapshot's tri-state values; backups are left to the caller
+## that owns them.
 func _apply_non_backup_user_data(snapshot: Dictionary) -> void:
 	for key in ["save", "settings", "undo", "undo_stage"]:
 		# A journal written before the undo slot existed has no "undo" key;
@@ -321,6 +334,7 @@ func _apply_non_backup_user_data(snapshot: Dictionary) -> void:
 			write_user_text(path, String(capture))
 		elif capture != null and FileAccess.file_exists(path):
 			DirAccess.remove_absolute(ProjectSettings.globalize_path(path))
+	_apply_user_lock(snapshot)
 
 
 ## First capture of the process; an empty Dictionary until then. Identity,
@@ -437,6 +451,13 @@ func _recover_pending_user_data(path := "") -> void:
 					and not _is_journal_capture_value(journal["undo_stage"])):
 		print("warning: pending user-data journal is malformed; ignoring it")
 		return
+	# The save lock slot (issue #608) follows the same rule: a journal
+	# written before the lock existed leaves the lock alone, and a present
+	# value must be a valid capture value. Unknown keys — a journal written
+	# by an older harness — are ignored.
+	if journal.has("lock") and not _is_journal_capture_value(journal["lock"]):
+		print("warning: pending user-data journal is malformed; ignoring it")
+		return
 	var journal_backups: Dictionary = journal["backups"]
 	for backup_path: Variant in journal_backups:
 		# Journal keys authorize writing a file; only plain names under this
@@ -526,6 +547,160 @@ func read_user_text(path: String) -> String:
 	var text := file.get_as_text()
 	file.close()
 	return text
+
+
+## The save lock's tri-state (issue #608): false when no lock exists (the
+## run may not leave one behind), the owner metadata when it is readable,
+## and null when the lock exists but its owner cannot be read — an
+## unreadable or ambiguous lock is never deleted or overwritten.
+func _capture_user_lock_owner() -> Variant:
+	if _user_lock_path_is_link_or_file(USER_LOCK_PATH):
+		# A symlink or a plain file at the lock path is not a lock this
+		# harness owns: it is left exactly as it is.
+		return null
+	if not _user_lock_path_exists(USER_LOCK_PATH):
+		return false
+	var owner_paths := user_lock_owner_paths()
+	if owner_paths.size() != 1:
+		# No owner file, or more than one: the lock's owner is ambiguous,
+		# so the lock is left alone.
+		return null
+	var text := read_user_text(owner_paths[0])
+	if text.is_empty():
+		return null
+	return text
+
+
+## The owner files inside the save lock directory (issue #608).
+func user_lock_owner_paths() -> Array[String]:
+	return _user_lock_owner_paths(USER_LOCK_PATH)
+
+
+## The owner files inside a lock directory: the regular files named after a
+## token. Symlinks are left out — the harness never follows one.
+func _user_lock_owner_paths(lock_path: String) -> Array[String]:
+	var paths: Array[String] = []
+	var dir := DirAccess.open(lock_path)
+	if dir == null:
+		return paths
+	dir.list_dir_begin()
+	var entry := dir.get_next()
+	while entry != "":
+		if not dir.current_is_dir() and not dir.is_link(entry) \
+				and entry.begins_with(USER_LOCK_OWNER_PREFIX):
+			paths.append(lock_path.path_join(entry))
+		entry = dir.get_next()
+	dir.list_dir_end()
+	return paths
+
+
+## Whether the lock path is a symbolic link or a plain file instead of a
+## directory: the harness never writes through a link and never removes a
+## file it did not create (issue #608).
+func _user_lock_path_is_link_or_file(lock_path: String) -> bool:
+	var dir := DirAccess.open(lock_path.get_base_dir())
+	if dir == null:
+		return false
+	if dir.is_link(lock_path.get_file()):
+		return true
+	return FileAccess.file_exists(lock_path)
+
+
+## Whether the save lock directory is on disk right now (issue #608).
+func _user_lock_exists() -> bool:
+	return _user_lock_path_exists(USER_LOCK_PATH)
+
+
+## Whether a lock directory is on disk right now (issue #608).
+func _user_lock_path_exists(lock_path: String) -> bool:
+	return DirAccess.dir_exists_absolute(ProjectSettings.globalize_path(lock_path))
+
+
+## Put the save lock back the way the capture found it (issue #608): a
+## captured owner is recreated under its own token name, an absent path is
+## removed, and an unreadable or ambiguous path is left alone — never
+## deleted, never overwritten.
+func _apply_user_lock(snapshot: Dictionary) -> void:
+	var capture: Variant = snapshot.get("lock", null)
+	if typeof(capture) == TYPE_NIL:
+		# No slot in the snapshot (a journal written before the lock existed)
+		# or an unreadable lock: leave the path alone.
+		return
+	if typeof(capture) == TYPE_BOOL:
+		# The path was absent at capture, so whatever the run left there is
+		# its own and may be removed.
+		_remove_user_lock_path(USER_LOCK_PATH)
+		return
+	if not (capture is String):
+		return
+	var token := _lock_owner_token_of(String(capture))
+	if token.is_empty():
+		print("restore note: the captured save lock has no readable owner token; leaving it in place")
+		return
+	if _user_lock_path_is_link_or_file(USER_LOCK_PATH):
+		print("restore note: %s is a link or a file; leaving it in place" % USER_LOCK_PATH)
+		return
+	_remove_user_lock_path(USER_LOCK_PATH)
+	DirAccess.make_dir_absolute(ProjectSettings.globalize_path(USER_LOCK_PATH))
+	write_user_text("%s/%s%s" % [USER_LOCK_PATH, USER_LOCK_OWNER_PREFIX, token],
+			String(capture))
+
+
+## The token in captured owner metadata, "" when it cannot be read.
+func _lock_owner_token_of(owner_text: String) -> String:
+	var json := JSON.new()
+	if json.parse(owner_text) != OK:
+		return ""
+	var parsed: Variant = json.get_data()
+	if not (parsed is Dictionary):
+		return ""
+	return String(parsed.get("token", ""))
+
+
+## Remove the save lock directory and the owner files in it (issue #608).
+func _remove_user_lock() -> void:
+	_remove_user_lock_path(USER_LOCK_PATH)
+
+
+## Remove a lock directory and the owner files in it (issue #608). A path
+## that is a symlink or a plain file is left alone: the harness never
+## follows a link and never removes a file it did not create.
+func _remove_user_lock_path(lock_path: String) -> void:
+	if _user_lock_path_is_link_or_file(lock_path):
+		print("restore note: %s is a link or a file; leaving it in place" % lock_path)
+		return
+	for owner_path in _user_lock_owner_paths(lock_path):
+		DirAccess.remove_absolute(ProjectSettings.globalize_path(owner_path))
+	DirAccess.remove_absolute(ProjectSettings.globalize_path(lock_path))
+
+
+## Simulate another process holding the save lock (issue #608): create the
+## lock directory with owner metadata for a foreign process. `age_seconds`
+## decides how the lock reads — 0 is a live lock, an age past the staleness
+## window is an abandoned one. Returns false when the lock could not be
+## created.
+func write_foreign_save_lock(age_seconds := 0.0) -> bool:
+	return write_save_lock_owner("foreign-%d" % Time.get_ticks_usec(), age_seconds)
+
+
+## Write one owner file into the save lock directory, named after its own
+## token (issue #608). `age_seconds` decides how the owner reads — 0 is a
+## live owner, an age past the staleness window is an abandoned one.
+## Returns false when the owner file could not be written.
+func write_save_lock_owner(token: String, age_seconds := 0.0) -> bool:
+	if _user_lock_path_is_link_or_file(USER_LOCK_PATH):
+		return false
+	var made := DirAccess.make_dir_absolute(ProjectSettings.globalize_path(USER_LOCK_PATH))
+	if made != OK and not _user_lock_exists():
+		return false
+	var owner := {
+		"pid": OS.get_process_id() + 1,
+		"time": Time.get_unix_time_from_system() - age_seconds,
+		"token": token,
+	}
+	write_user_text("%s/%s%s" % [USER_LOCK_PATH, USER_LOCK_OWNER_PREFIX, token],
+			JSON.stringify(owner))
+	return true
 
 
 ## Write a user:// file as text. Suites use it for fixtures; teardown

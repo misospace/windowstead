@@ -328,34 +328,15 @@ func position_startup_panel() -> void:
 		_center_overlay(startup_panel, 316.0)
 
 func _on_startup_new_game() -> void:
-	# An empty backup_save() also means "no prior save". Presence and identity
-	# are separate observations and a writer can land between them, so either
-	# one seeing a save makes an empty backup a failed snapshot to block on
-	# rather than a first run to proceed through (#178, #594, PR #599 review).
-	var had_live_save := GameState.has_live_save()
-	var identity_before := GameState.live_save_identity()
-	var backup_path: String = GameState.backup_save()
-	if backup_path.is_empty() and (had_live_save or not identity_before.is_empty()):
-		# Latch persist() off: the colony may hold unsaved progress, and the
-		# quit flush must not write it over this un-backable save.
-		_reset_gate_blocked = true
-		if GameState.live_save_identity() != identity_before:
-			# The slot changed while the snapshot was failing: the save the
-			# Delete Save escape would bind to is not the one that was just
-			# warned about, so cancel without revealing it (PR #599 review).
-			_push_startup_notice("New Game cancelled: the save changed while it was being backed up, so nothing was changed. Try New Game again to back up the newer save.")
-			return
-		_reveal_delete_save(identity_before)
-		_push_startup_notice("New Game cancelled: the existing save could not be backed up, so nothing was changed. Free up space or check the save file, then try again — or use Delete Save to clear the un-backable save.")
+	# The backup and the identity re-check that follows it are one critical
+	# section: they must not be split by another instance writing the same
+	# save (issue #608). Everything after the gate runs without the lock, so
+	# a slow UI step never holds it.
+	var gate := _new_game_backup_gate()
+	if not bool(gate.get("proceed", false)):
 		return
-	if GameState.live_save_identity() != identity_before:
-		# Another writer replaced the save during the backup window, so the
-		# snapshot above is not the save this reset would overwrite (#594).
-		# A loaded colony may still be in memory behind the menu; latch
-		# persist() so the quit flush cannot write it over that newer save.
-		_reset_gate_blocked = true
-		_push_startup_notice("New Game cancelled: the save changed while it was being backed up, so nothing was changed. Try New Game again to back up the newer save.")
-		return
+	var identity_before := String(gate.get("identity", ""))
+	var backup_path := String(gate.get("backup", ""))
 	_delete_save_revealed = false
 	_delete_save_identity = ""
 	var chosen_anchor := startup_selected_anchor
@@ -378,6 +359,60 @@ func _on_startup_new_game() -> void:
 	game_active = true
 	hide_startup_menu()
 	render_all()
+
+## The New Game backup gate, run under the save lock: the backup and the
+## identity re-check that follows it must not be split by another instance
+## writing the same save (issue #608). The lock is released before the
+## notice and the UI work the caller does next. Returns the gate's verdict:
+## whether the reset may proceed, the identity it is bound to, and the
+## backup it took.
+func _new_game_backup_gate() -> Dictionary:
+	var notice := ""
+	var reveal_identity := ""
+	var proceed := false
+	var identity_before := ""
+	var backup_path := ""
+	if not GameState.acquire_save_lock():
+		notice = "New Game cancelled: another Windowstead instance is writing the save, so nothing was changed. Close the other instance or try again in a moment."
+	else:
+		# An empty backup_save() also means "no prior save". Presence and
+		# identity are separate observations and a writer can land between
+		# them, so either one seeing a save makes an empty backup a failed
+		# snapshot to block on rather than a first run to proceed through
+		# (#178, #594, PR #599 review).
+		var had_live_save := GameState.has_live_save()
+		identity_before = GameState.live_save_identity()
+		backup_path = GameState.backup_save()
+		proceed = true
+		if backup_path.is_empty() and (had_live_save or not identity_before.is_empty()):
+			proceed = false
+			# Latch persist() off: the colony may hold unsaved progress, and
+			# the quit flush must not write it over this un-backable save.
+			_reset_gate_blocked = true
+			if GameState.live_save_identity() != identity_before:
+				# The slot changed while the snapshot was failing: the save
+				# the Delete Save escape would bind to is not the one that
+				# was just warned about, so cancel without revealing it
+				# (PR #599 review).
+				notice = "New Game cancelled: the save changed while it was being backed up, so nothing was changed. Try New Game again to back up the newer save."
+			else:
+				reveal_identity = identity_before
+				notice = "New Game cancelled: the existing save could not be backed up, so nothing was changed. Free up space or check the save file, then try again — or use Delete Save to clear the un-backable save."
+		elif GameState.live_save_identity() != identity_before:
+			proceed = false
+			# Another writer replaced the save during the backup window, so
+			# the snapshot above is not the save this reset would overwrite
+			# (#594). A loaded colony may still be in memory behind the menu;
+			# latch persist() so the quit flush cannot write it over that
+			# newer save.
+			_reset_gate_blocked = true
+			notice = "New Game cancelled: the save changed while it was being backed up, so nothing was changed. Try New Game again to back up the newer save."
+		GameState.release_save_lock()
+	if not reveal_identity.is_empty():
+		_reveal_delete_save(reveal_identity)
+	if not notice.is_empty():
+		_push_startup_notice(notice)
+	return {"proceed": proceed, "identity": identity_before, "backup": backup_path}
 
 func select_startup_anchor(anchor: String) -> void:
 	if not DOCK_OPTIONS.has(anchor):
@@ -518,29 +553,22 @@ func _on_backdrop_resized() -> void:
 ## normal load path, and leave the startup menu if the load worked (issue #521).
 func _confirm_restore_backup() -> void:
 	_close_restore_confirm()
-	# Issue #521 review round 2: validate the backup payload through the same
-	# gates as load_saved_game() BEFORE restore_backup() overwrites the active
-	# save, so a corrupt or incompatible backup can never destroy a good live
-	# save. #525 will additionally snapshot the live save before restoring.
-	var backups: Array[String] = GameState.list_backups()
-	var preview: Dictionary = GameState.validate_backup(backups[0]) if not backups.is_empty() else {}
-	if preview.is_empty() or not is_save_compatible(preview):
+	# The validation and the write that follows must not be split by
+	# another instance writing the same save (issue #608). The lock is
+	# released before the load and the notice that follow.
+	if not GameState.acquire_save_lock():
+		_push_startup_notice("Restore not started: another Windowstead instance is writing the save, so nothing was changed. Close the other instance or try again in a moment.")
+		return
+	var outcome := _restore_backup_under_lock()
+	GameState.release_save_lock()
+	var status := String(outcome.get("status", ""))
+	if status == "rejected":
 		_push_startup_notice("Restore not started: the backup save was rejected. The live save is untouched.")
 		return
-	var restored: String = GameState.restore_backup()
-	if restored.is_empty():
-		# A replace double-failure can leave the live save only in the .old
-		# sibling; the failed restore's own staging capture is then its only
-		# in-app copy, so re-apply that capture — not the undo slot, which
-		# may hold an older snapshot — so recovery is player-reachable and
-		# the failed restore never removes the previous undo snapshot
-		# (issue #595 review). Gated on the live save being gone so an
-		# intact save is never overwritten by a capture.
-		if not GameState.has_live_save() and not GameState.reapply_failed_restore_capture().is_empty():
+	if status == "failed":
+		if bool(outcome.get("recovered", false)):
 			_push_startup_notice("Restore failed: the live save was recovered from the pre-restore snapshot.")
 		else:
-			# The abort can be a failed staging write or live write; name no
-			# single cause (issue #595).
 			_push_startup_notice("Restore failed: the live save could not be captured or overwritten.")
 		return
 	# The backup file itself survives restore_backup(); if the load gate
@@ -551,10 +579,37 @@ func _confirm_restore_backup() -> void:
 	if load_saved_game():
 		# load_saved_game() clears the Delete Save reveal: the restored save
 		# replaces the one the gate blocked on (issue #601).
-		push_event("Save restored from backup: %s" % restored.get_file())
+		push_event("Save restored from backup: %s" % String(outcome.get("restored", "")).get_file())
 		hide_startup_menu()
 	else:
 		push_event("Restore not loaded: the backup save was rejected. The backup is still available.")
+
+## The restore's verify-then-write critical section, run under the save lock
+## (issue #608). Returns the outcome the caller reports.
+func _restore_backup_under_lock() -> Dictionary:
+	# Issue #521 review round 2: validate the backup payload through the same
+	# gates as load_saved_game() BEFORE restore_backup() overwrites the active
+	# save, so a corrupt or incompatible backup can never destroy a good live
+	# save. #525 will additionally snapshot the live save before restoring.
+	var backups: Array[String] = GameState.list_backups()
+	var preview: Dictionary = GameState.validate_backup(backups[0]) if not backups.is_empty() else {}
+	if preview.is_empty() or not is_save_compatible(preview):
+		return {"status": "rejected"}
+	var restored: String = GameState.restore_backup()
+	if restored.is_empty():
+		# A replace double-failure can leave the live save only in the .old
+		# sibling; the failed restore's own staging capture is then its only
+		# in-app copy, so re-apply that capture — not the undo slot, which
+		# may hold an older snapshot — so recovery is player-reachable and
+		# the failed restore never removes the previous undo snapshot
+		# (issue #595 review). Gated on the live save being gone so an
+		# intact save is never overwritten by a capture.
+		if not GameState.has_live_save() and not GameState.reapply_failed_restore_capture().is_empty():
+			return {"status": "failed", "recovered": true}
+		# The abort can be a failed staging write or live write; name no
+		# single cause (issue #595).
+		return {"status": "failed", "recovered": false}
+	return {"status": "restored", "restored": restored}
 
 ## Issue #601 escape hatch: when #594's backup gate blocks New Game because
 ## the live save cannot be snapshotted, confirming here deletes that save so
@@ -568,24 +623,23 @@ func _on_delete_save_pressed() -> void:
 
 func _confirm_delete_save() -> void:
 	_close_delete_confirm()
-	# Bind the confirmation to the save the gate warned about: cancel untouched
-	# unless the slot verifiably still holds it. live_save_identity() stays
-	# verifiable through stat metadata when the file's contents cannot be
-	# read, so an unreadable save is a safe delete rather than a lockout; one
-	# whose identity reads empty is still never deleted (PR #599 review). An
-	# absent save falls through to the "No save to delete" notice below.
-	var live_identity := GameState.live_save_identity()
-	var had_live_save := GameState.has_live_save()
-	if _delete_save_revealed and had_live_save and live_identity != _delete_save_identity:
+	# The identity check and the removal that follows must not be split by
+	# another instance writing the same save (issue #608). The lock is
+	# released before the notice and the button refresh that follow.
+	if not GameState.acquire_save_lock():
+		_push_startup_notice("Delete not started: another Windowstead instance is writing the save, so nothing was changed. Close the other instance or try again in a moment.")
+		return
+	var outcome := _delete_save_under_lock()
+	GameState.release_save_lock()
+	var status := String(outcome.get("status", ""))
+	if status == "changed":
 		_push_startup_notice("The save changed since this warning, so nothing was deleted. Try New Game again to re-check it.")
 		return
-	if had_live_save and live_identity.is_empty():
+	if status == "unreadable":
 		_push_startup_notice("The save on disk cannot be read or identified, so nothing was deleted. Remove the save file by hand only if you are sure it can be lost.")
 		return
-	# delete_live_save re-verifies this identity at the moment of removal, so
-	# a replacement written after the check above is not deleted either.
-	if not GameState.delete_live_save(live_identity):
-		var recovery := GameState.delete_recovery_path()
+	if status == "failed":
+		var recovery := String(outcome.get("recovery", ""))
 		if not recovery.is_empty():
 			_push_startup_notice("Delete failed partway: the save now sits at %s. Close anything using it, then move it back to the save path or delete it, and try again." % recovery)
 		else:
@@ -600,12 +654,33 @@ func _confirm_delete_save() -> void:
 	_delete_save_identity = ""
 	_reset_gate_blocked = false
 	refresh_save_action_buttons()
-	if had_live_save:
+	if bool(outcome.get("had_live_save", false)):
 		_push_startup_notice("Save deleted. Backups stay on disk if you want Restore Backup.")
 	else:
 		# The save was removed while the confirmation was open; the notice
 		# must not claim a deletion that removed nothing (PR #604 review).
 		_push_startup_notice("No save to delete.")
+
+## The delete's verify-then-write critical section, run under the save lock
+## (issue #608). Returns the outcome the caller reports.
+func _delete_save_under_lock() -> Dictionary:
+	# Bind the confirmation to the save the gate warned about: cancel untouched
+	# unless the slot verifiably still holds it. live_save_identity() stays
+	# verifiable through stat metadata when the file's contents cannot be
+	# read, so an unreadable save is a safe delete rather than a lockout; one
+	# whose identity reads empty is still never deleted (PR #599 review). An
+	# absent save falls through to the "No save to delete" notice below.
+	var live_identity := GameState.live_save_identity()
+	var had_live_save := GameState.has_live_save()
+	if _delete_save_revealed and had_live_save and live_identity != _delete_save_identity:
+		return {"status": "changed"}
+	if had_live_save and live_identity.is_empty():
+		return {"status": "unreadable"}
+	# delete_live_save re-verifies this identity at the moment of removal, so
+	# a replacement written after the check above is not deleted either.
+	if not GameState.delete_live_save(live_identity):
+		return {"status": "failed", "recovery": GameState.delete_recovery_path()}
+	return {"status": "deleted", "had_live_save": had_live_save}
 
 func open_startup_menu() -> void:
 	close_menu()
@@ -936,15 +1011,54 @@ func apply_loaded_dock_anchor(loaded: Dictionary) -> void:
 const RESET_BIND_NONE := "\u0000reset-bind-none"
 
 func bootstrap_state(expected_identity: String = RESET_BIND_NONE) -> bool:
-	# A reset that proceeds ends any #594 block: the fresh colony is the save.
-	_reset_gate_blocked = false
-	# A fresh colony must not inherit the previous colony's restore
-	# bookkeeping: the pending flag would let a later rejected load revert
-	# the disk onto the old snapshot, and the slot itself would stay
-	# undoable (or be mistaken for fresh staging) over the new save
-	# (issue #525).
+	# The colony is built without the lock: the build is slow, and holding
+	# the lock across it would let the lock go stale under a live writer
+	# (issue #608). The verify-then-persist pair below is the part that
+	# must be atomic, and it takes the lock for itself.
+	_bootstrap_state_build()
+	if not GameState.acquire_save_lock():
+		# The lock could not be taken, so another instance may be writing
+		# the same save: the fresh colony is discarded rather than
+		# persisted over it.
+		state = {}
+		if expected_identity != RESET_BIND_NONE:
+			# Same shape as the identity-mismatch path below: the reset is
+			# blocked, so persist() stays latched off.
+			_reset_gate_blocked = true
+			apply_orientation_lock_ui()
+		return false
+	# Under the lock: a fresh colony must not inherit the previous
+	# colony's restore bookkeeping. The pending flag would let a later
+	# rejected load revert the disk onto the old snapshot, and the slot
+	# itself would stay undoable (or be mistaken for fresh staging) over
+	# the new save (issue #525). The clear runs under the lock because it
+	# is a writer of its own: without the lock it would silently no-op
+	# under contention and leave the slot behind.
 	GameState.clear_restore_pending()
 	GameState.clear_restore_undo()
+	var persisted := false
+	if expected_identity != RESET_BIND_NONE \
+			and GameState.live_save_identity() != expected_identity:
+		# The slot was replaced while this colony was being built, discard
+		# the build and keep persist() latched instead of overwriting an
+		# un-backupped save. On web this check and the persist below are one
+		# synchronous sequence no other tab can split; on desktop the save
+		# lock keeps them atomic (issue #608).
+		state = {}
+		_reset_gate_blocked = true
+		apply_orientation_lock_ui()
+	else:
+		persist(true)
+		apply_orientation_lock_ui()
+		persisted = true
+	GameState.release_save_lock()
+	return persisted
+
+## The fresh colony a bootstrap seeds. Runs without the save lock: only the
+## identity check and the persist that follows it are a critical section.
+func _bootstrap_state_build() -> void:
+	# A reset that proceeds ends any #594 block: the fresh colony is the save.
+	_reset_gate_blocked = false
 	state = {
 		"tick": 0,
 		"harvested": {"wood": 0, "stone": 0, "food": 0},
@@ -979,21 +1093,6 @@ func bootstrap_state(expected_identity: String = RESET_BIND_NONE) -> bool:
 	sim.ensure_defaults()
 	apply_priority_order()
 	_mark_dirty()
-	# A gated reset passes the identity of the save it backed up: if the
-	# slot was replaced while this colony was being built, discard the build
-	# and keep persist() latched instead of overwriting an un-backupped save.
-	# On web this check and the persist below are one synchronous sequence no
-	# other tab can split; the desktop cross-process window would need an OS
-	# lock (issue #608).
-	if expected_identity != RESET_BIND_NONE \
-			and GameState.live_save_identity() != expected_identity:
-		state = {}
-		_reset_gate_blocked = true
-		apply_orientation_lock_ui()
-		return false
-	persist(true)
-	apply_orientation_lock_ui()
-	return true
 
 func load_settings() -> void:
 	settings = validate_settings(GameState.load_settings())
@@ -1344,33 +1443,16 @@ func _on_dock_side_selected(index: int) -> void:
 	var chosen_anchor := dock_anchor_from_option(index)
 	var crossing_family := previous_family != LayoutMath.anchor_family_from_dock_anchor(chosen_anchor)
 	if crossing_family:
-		# Same gate as New Game: either observation seeing a save makes an
-		# empty backup a failed snapshot to block on, never a first run to
-		# erase over (#178, #515, #594, PR #599 review).
-		var had_live_save := GameState.has_live_save()
-		var identity_before := GameState.live_save_identity()
-		var backup_path: String = GameState.backup_save()
-		if backup_path.is_empty() and (had_live_save or not identity_before.is_empty()):
-			if GameState.live_save_identity() != identity_before:
-				# The slot changed while the snapshot was failing: binding the
-				# escape to a re-read identity could approve deleting a save
-				# the player was never warned about (PR #599 review).
-				sync_dock_option(String(settings.get("dock_anchor", "bottom")))
-				_push_startup_notice("Dock change cancelled: the save changed while it was being backed up, so nothing was changed. Try the change again to back up the newer save.")
-				set_menu_mode(previous_mode)
-				return
-			_reveal_delete_save(identity_before)
-			sync_dock_option(String(settings.get("dock_anchor", "bottom")))
-			_push_startup_notice("Dock change cancelled: the existing save could not be backed up, so nothing was changed. Free up space or check the save file, then try again — or use Delete Save from the startup menu to clear the un-backable save.")
+		# The change rewrites the save, so its backup and the identity
+		# re-check that follows run under the save lock: they must not
+		# interleave with another instance writing the same save
+		# (issue #608). The lock is released before the UI work below.
+		var gate := _cross_family_dock_gate()
+		if not bool(gate.get("proceed", false)):
 			set_menu_mode(previous_mode)
 			return
-		if GameState.live_save_identity() != identity_before:
-			# Another writer replaced the save during the backup window, so
-			# the snapshot above is not the save this change would overwrite.
-			sync_dock_option(String(settings.get("dock_anchor", "bottom")))
-			_push_startup_notice("Dock change cancelled: the save changed while it was being backed up, so nothing was changed. Try the change again to back up the newer save.")
-			set_menu_mode(previous_mode)
-			return
+		var identity_before := String(gate.get("identity", ""))
+		var backup_path := String(gate.get("backup", ""))
 		_delete_save_revealed = false
 		_delete_save_identity = ""
 		save_settings()
@@ -1396,6 +1478,51 @@ func _on_dock_side_selected(index: int) -> void:
 		apply_dock_position()
 	# Restore whatever popup mode was active before the dock change.
 	set_menu_mode(previous_mode)
+
+## The cross-family dock change's backup gate, run under the save lock
+## (issue #608). Same gate as New Game: either observation seeing a save
+## makes an empty backup a failed snapshot to block on, never a first run to
+## erase over (#178, #515, #594, PR #599 review). The lock is released
+## before the notice and the UI work the caller does next. Returns the
+## gate's verdict: whether the change may proceed, the identity it is bound
+## to, and the backup it took.
+func _cross_family_dock_gate() -> Dictionary:
+	var notice := ""
+	var reveal_identity := ""
+	var proceed := false
+	var identity_before := ""
+	var backup_path := ""
+	if not GameState.acquire_save_lock():
+		notice = "Dock change cancelled: another Windowstead instance is writing the save, so nothing was changed. Close the other instance or try again in a moment."
+	else:
+		var had_live_save := GameState.has_live_save()
+		identity_before = GameState.live_save_identity()
+		backup_path = GameState.backup_save()
+		proceed = true
+		if backup_path.is_empty() and (had_live_save or not identity_before.is_empty()):
+			proceed = false
+			if GameState.live_save_identity() != identity_before:
+				# The slot changed while the snapshot was failing: binding
+				# the escape to a re-read identity could approve deleting a
+				# save the player was never warned about (PR #599 review).
+				notice = "Dock change cancelled: the save changed while it was being backed up, so nothing was changed. Try the change again to back up the newer save."
+			else:
+				reveal_identity = identity_before
+				notice = "Dock change cancelled: the existing save could not be backed up, so nothing was changed. Free up space or check the save file, then try again — or use Delete Save from the startup menu to clear the un-backable save."
+		elif GameState.live_save_identity() != identity_before:
+			proceed = false
+			# Another writer replaced the save during the backup window, so
+			# the snapshot above is not the save this change would overwrite.
+			notice = "Dock change cancelled: the save changed while it was being backed up, so nothing was changed. Try the change again to back up the newer save."
+		GameState.release_save_lock()
+	if not reveal_identity.is_empty():
+		_reveal_delete_save(reveal_identity)
+	if not notice.is_empty():
+		# The dropdown is reverted before the notice, as on the cancel paths
+		# this gate replaces.
+		sync_dock_option(String(settings.get("dock_anchor", "bottom")))
+		_push_startup_notice(notice)
+	return {"proceed": proceed, "identity": identity_before, "backup": backup_path}
 
 func update_tick_speed_label() -> void:
 	var setting := clampi(int(tick_speed_slider.value), 0, TICK_SPEEDS.size() - 1)

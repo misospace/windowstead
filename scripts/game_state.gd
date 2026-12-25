@@ -12,6 +12,23 @@ const BACKUP_STORAGE_KEY := "windowstead-save-v2-backups"
 const BACKUP_PREFIX := "windowstead-backup-"
 const SAVE_PATH := "user://windowstead.save"
 const SAVE_VERSION := 2
+
+# Cross-process save lock (issue #608). Desktop Godot exposes no
+# compare-and-swap and no advisory file lock, so two instances sharing one
+# user:// directory could each read the save and then overwrite the other's
+# colony. The lock is a directory: creating one is the only exclusive
+# operation available on every desktop platform. The owner metadata lives
+# inside the lock directory, in a file named after the owner's own token, so
+# a lock that exists always says who holds it.
+const SAVE_LOCK_PATH := "user://windowstead.save.lock"
+## Owner files are named after their token (owner-<token>). The token name
+## is what makes breaking a stale lock safe without a second lock: a stale
+## breaker deletes only the owner files it observed, never the file of a
+## lock a live owner installed in the meantime.
+const SAVE_LOCK_OWNER_PREFIX := "owner-"
+## A lock whose owner metadata is older than this belonged to a process
+## that died mid-write; the next writer breaks it instead of waiting.
+const SAVE_LOCK_STALE_SECONDS := 30.0
 const SETTINGS_KEY := "windowstead-settings-v1"
 const SETTINGS_PATH := "user://windowstead.settings"
 const MAX_BACKUPS := 5
@@ -56,6 +73,13 @@ const PATH_SAVE_PREFIX := "windowstead-save-v2-path:"
 const _LEGACY_GRID_SIZES: Array = [25, 36, 64, 100, 150]
 
 var use_local_storage := false
+
+# Save-lock state is script-level so every GameState instance in this
+# process shares it: a second instance must join the lock the first one
+# holds instead of deadlocking against it (issue #608).
+static var _save_lock_depth := 0
+static var _save_lock_token := ""
+static var _save_lock_serial := 0
 
 # Function-pointer hook for the localStorage read path. Defaults to
 # _local_storage_read (which goes through JavaScriptBridge on the web build).
@@ -312,7 +336,249 @@ func _read_json_file(path: String) -> Variant:
 		return null
 	return JSON.parse_string(text)
 
+# ── Cross-process save lock (issue #608) ─────────────────────────────────────
+# Every writer of SAVE_PATH takes this lock first, so two instances sharing
+# a user:// directory cannot each read the save and then overwrite the
+# other's colony. Two rules make the lock safe:
+#
+# - The owner metadata (pid, time, token) lives inside the lock directory,
+#   in a file named after the owner's own token: owner-<token>. A missing,
+#   unreadable, or malformed owner is never "abandoned" on sight: staleness
+#   comes from the owner's own timestamp, or from the owner file's (or the
+#   directory's) mtime when the owner cannot be read, and a lock whose age
+#   cannot be established is kept rather than broken.
+# - The token name is what makes breaking a stale lock safe without a
+#   second lock. A stale breaker removes only the owner files it observed,
+#   so it can never remove the owner file of a lock a live owner installed
+#   in the meantime: that file carries a different token. The directory
+#   itself goes only while it is empty, so a fresh owner file inside it
+#   keeps the lock alive. Only the mkdir is exclusive, so at most one
+#   process wins the directory, and a process that wins it but cannot
+#   publish its owner file gives the lock up instead of writing through it.
+
+## Acquires the save lock. Returns false when another process holds it, in
+## which case the caller must leave every save file untouched. Reentrant: a
+## nested acquisition inside this process joins the lock the outer call
+## holds instead of deadlocking against it.
+func acquire_save_lock() -> bool:
+	if use_local_storage:
+		# The web build keeps the save in a synchronous, single-threaded
+		# localStorage: two writes cannot interleave, so there is nothing
+		# to lock (issue #608).
+		return true
+	if _save_lock_depth > 0:
+		_save_lock_depth += 1
+		return true
+	var token := _new_save_lock_token()
+	if not _take_save_lock(token):
+		return false
+	_save_lock_depth = 1
+	_save_lock_token = token
+	return true
+
+## Releases the save lock. The outermost release removes this acquisition's
+## owner file and the lock directory, and the directory goes only while it
+## is empty: a lock another owner holds keeps its own owner file and stays.
+func release_save_lock() -> void:
+	if use_local_storage:
+		return
+	if _save_lock_depth <= 0:
+		return
+	_save_lock_depth -= 1
+	if _save_lock_depth > 0:
+		return
+	var token := _save_lock_token
+	_save_lock_token = ""
+	_remove_save_lock(token)
+
+## Takes the lock for a write and confirms the lock still carries our
+## token: a lock another process took over in the meantime (a race on the
+## lock path itself) must not be written through. Only a readable owner
+## counts as ours — a lock whose owner file is missing or cannot be read is
+## not ours, so the write is refused rather than written through a lock
+## somebody else may hold.
+func _acquire_save_lock_for_write() -> bool:
+	if not acquire_save_lock():
+		return false
+	if use_local_storage:
+		return true
+	if _save_lock_is_ours():
+		return true
+	release_save_lock()
+	return false
+
+## Whether the lock on disk still carries this acquisition's token.
+func _save_lock_is_ours() -> bool:
+	if _save_lock_token.is_empty():
+		return false
+	return _lock_owner_token(ProjectSettings.globalize_path(SAVE_LOCK_PATH),
+			_save_lock_token) == _save_lock_token
+
+## The token in a lock directory's owner file for this acquisition, or ""
+## when that file is missing or cannot be read.
+func _lock_owner_token(lock_dir: String, token: String) -> String:
+	var owner_path := lock_dir.path_join(SAVE_LOCK_OWNER_PREFIX + token)
+	if not FileAccess.file_exists(owner_path):
+		return ""
+	var file := FileAccess.open(owner_path, FileAccess.READ)
+	if file == null:
+		return ""
+	var text := file.get_as_text()
+	file.close()
+	return String(_parse_json_object(text).get("token", ""))
+
+## Publishes the lock. The directory is won by the mkdir; the owner file
+## named after this acquisition's token says who holds it. Returns false
+## when another process holds the lock.
+func _take_save_lock(token: String) -> bool:
+	var lock_path := ProjectSettings.globalize_path(SAVE_LOCK_PATH)
+	for _attempt in 3:
+		if DirAccess.make_dir_absolute(lock_path) == OK:
+			if _write_save_lock_owner(lock_path, token) \
+					and _lock_owner_token(lock_path, token) == token:
+				return true
+			# The owner could not be published: drop this acquisition's own
+			# owner file, and the directory while it is still empty. Another
+			# owner's file keeps the directory, and this acquisition gives
+			# the lock up instead of writing through it.
+			_remove_save_lock_owner_file(lock_path, token)
+			DirAccess.remove_absolute(lock_path)
+			return false
+		if not DirAccess.dir_exists_absolute(lock_path):
+			# The lock vanished between the mkdir and this check: try again.
+			continue
+		var inspection := _inspect_save_lock_owners(lock_path)
+		if not bool(inspection.get("stale", false)):
+			# Another process holds the lock.
+			return false
+		# An abandoned lock: break it and retry the mkdir.
+		_break_stale_save_lock(lock_path, inspection)
+	return false
+
+## Breaks an abandoned lock. Only the owner files the inspection observed
+## are removed — a lock a live owner installed in the meantime carries its
+## own token-named file, which this never touches — and the directory goes
+## only while it is empty.
+func _break_stale_save_lock(lock_path: String, inspection: Dictionary) -> void:
+	for owner_path: Variant in inspection.get("owner_paths", []):
+		DirAccess.remove_absolute(String(owner_path))
+	DirAccess.remove_absolute(lock_path)
+
+## Inspects a lock directory's owner files. The result says whether the
+## lock is stale ("stale"), whether a live owner holds it ("fresh"), and
+## which owner files the inspection observed ("owner_paths") — the only
+## files a stale break may remove.
+func _inspect_save_lock_owners(lock_dir: String) -> Dictionary:
+	var owner_paths: Array[String] = []
+	var fresh_count := 0
+	var stale_count := 0
+	var dir := DirAccess.open(lock_dir)
+	if dir != null:
+		dir.list_dir_begin()
+		var entry := dir.get_next()
+		while entry != "":
+			if entry != "." and entry != ".." \
+					and entry.begins_with(SAVE_LOCK_OWNER_PREFIX):
+				var owner_path := lock_dir.path_join(entry)
+				owner_paths.append(owner_path)
+				if _lock_owner_is_fresh(owner_path):
+					fresh_count += 1
+				else:
+					stale_count += 1
+			entry = dir.get_next()
+		dir.list_dir_end()
+	if owner_paths.is_empty():
+		# A lock with no owner file ages out by the directory's own mtime.
+		if _lock_owner_is_fresh(lock_dir):
+			fresh_count += 1
+		else:
+			stale_count += 1
+	return {
+		"owner_paths": owner_paths,
+		"fresh": fresh_count > 0,
+		"stale": stale_count > 0 and fresh_count == 0,
+	}
+
+## Whether an owner file (or an ownerless lock directory) is fresh. A
+## readable owner ages out by its own timestamp; an owner that cannot be
+## read ages out by the file's mtime. An age that cannot be established
+## counts as fresh: a lock of unknown age is kept, not broken.
+func _lock_owner_is_fresh(path: String) -> bool:
+	var stamp := 0.0
+	if FileAccess.file_exists(path):
+		var file := FileAccess.open(path, FileAccess.READ)
+		if file != null:
+			var text := file.get_as_text()
+			file.close()
+			stamp = float(_parse_json_object(text).get("time", 0.0))
+	if stamp <= 0.0:
+		stamp = float(FileAccess.get_modified_time(path))
+	if stamp <= 0.0:
+		return true
+	return Time.get_unix_time_from_system() - stamp < SAVE_LOCK_STALE_SECONDS
+
+## Parses JSON text into a Dictionary, or {} when it does not parse into
+## one. JSON.parse_string() would log a parse error for every owner file
+## that cannot be read.
+func _parse_json_object(text: String) -> Dictionary:
+	var json := JSON.new()
+	if json.parse(text) != OK:
+		return {}
+	var data: Variant = json.get_data()
+	return data if data is Dictionary else {}
+
+## Writes the owner metadata (pid, time, token) into a lock directory, in
+## the file named after this acquisition's token.
+func _write_save_lock_owner(lock_dir: String, token: String) -> bool:
+	var payload := {
+		"pid": OS.get_process_id(),
+		"time": Time.get_unix_time_from_system(),
+		"token": token,
+	}
+	var file := FileAccess.open(
+			lock_dir.path_join(SAVE_LOCK_OWNER_PREFIX + token), FileAccess.WRITE)
+	if file == null:
+		return false
+	file.store_string(JSON.stringify(payload))
+	file.flush()
+	var err := file.get_error()
+	file.close()
+	return err == OK
+
+## Removes this acquisition's owner file and the lock directory. The
+## directory goes only while it is empty, so a lock another owner holds
+## keeps its own owner file and stays.
+func _remove_save_lock(token: String) -> void:
+	if token.is_empty():
+		return
+	var lock_path := ProjectSettings.globalize_path(SAVE_LOCK_PATH)
+	if not DirAccess.dir_exists_absolute(lock_path):
+		return
+	_remove_save_lock_owner_file(lock_path, token)
+	DirAccess.remove_absolute(lock_path)
+
+## Removes one acquisition's owner file from a lock directory.
+func _remove_save_lock_owner_file(lock_dir: String, token: String) -> void:
+	if token.is_empty():
+		return
+	var owner_path := lock_dir.path_join(SAVE_LOCK_OWNER_PREFIX + token)
+	if FileAccess.file_exists(owner_path):
+		DirAccess.remove_absolute(owner_path)
+
+## A token that identifies this acquisition: the process, the clock, and a
+## per-process counter.
+func _new_save_lock_token() -> String:
+	_save_lock_serial += 1
+	return "%d-%d-%d" % [OS.get_process_id(), Time.get_ticks_usec(), _save_lock_serial]
+
 func save_game(data: Dictionary, path: String = "") -> bool:
+	if not _acquire_save_lock_for_write():
+		return false
+	var written := _save_game_locked(data, path)
+	release_save_lock()
+	return written
+
+func _save_game_locked(data: Dictionary, path: String = "") -> bool:
 	return _save_game_hook.call(data, path)
 
 func _save_game_impl(data: Dictionary, path: String = "") -> bool:
@@ -829,6 +1095,12 @@ func migrate_v1_to_v2(data: Dictionary) -> Dictionary:
 	return data
 
 func clear_game() -> void:
+	if not _acquire_save_lock_for_write():
+		return
+	_clear_game_locked()
+	release_save_lock()
+
+func _clear_game_locked() -> void:
 	if use_local_storage:
 		_local_storage_remover.call(SAVE_KEY)
 		_local_storage_remover.call(SETTINGS_KEY)
@@ -857,6 +1129,13 @@ func clear_game() -> void:
 ## with every file untouched, when the save could not be removed; after a
 ## false return, delete_recovery_path() may name a moved-aside copy.
 func delete_live_save(expected_identity: String) -> bool:
+	if not _acquire_save_lock_for_write():
+		return false
+	var deleted := _delete_live_save_locked(expected_identity)
+	release_save_lock()
+	return deleted
+
+func _delete_live_save_locked(expected_identity: String) -> bool:
 	_delete_recovery_path = ""
 	if live_save_identity() != expected_identity \
 			or (expected_identity.is_empty() and has_live_save()):
@@ -1157,6 +1436,13 @@ func backup_save() -> String:
 	newest snapshot inside the cap, but we still verify the file is on
 	disk before claiming it as success — restore_backup() trusts the
 	returned path (issue #411)."""
+	if not _acquire_save_lock_for_write():
+		return ""
+	var backup_path := _backup_save_locked()
+	release_save_lock()
+	return backup_path
+
+func _backup_save_locked() -> String:
 	if use_local_storage:
 		return _backup_save_local_storage()
 	if not has_live_save():
@@ -1322,6 +1608,13 @@ func restore_backup(path: String = "") -> String:
 	(clear_game + restore recovery, issue #404).
 	Returns the restored backup path/key on success, empty string on
 	failure."""
+	if not _acquire_save_lock_for_write():
+		return ""
+	var restored := _restore_backup_locked(path)
+	release_save_lock()
+	return restored
+
+func _restore_backup_locked(path: String = "") -> String:
 	var backups := list_backups()
 	if backups.is_empty():
 		return ""
@@ -1429,6 +1722,13 @@ func restore_backup(path: String = "") -> String:
 ## path/key on success, empty string when there is no live save or the
 ## write failed.
 func snapshot_for_restore() -> String:
+	if not _acquire_save_lock_for_write():
+		return ""
+	var snapshot := _snapshot_for_restore_locked()
+	release_save_lock()
+	return snapshot
+
+func _snapshot_for_restore_locked() -> String:
 	return String(_snapshot_live_save().snapshot)
 
 ## Live-save probe behind snapshot_for_restore(): {found: whether a live
@@ -1477,6 +1777,13 @@ func has_restore_undo() -> bool:
 ## in-memory colony must reload the save afterwards (or exit), or its next
 ## persist overwrites the undo (issue #525).
 func undo_restore_backup() -> String:
+	if not _acquire_save_lock_for_write():
+		return ""
+	var slot := _undo_restore_backup_locked()
+	release_save_lock()
+	return slot
+
+func _undo_restore_backup_locked() -> String:
 	if use_local_storage:
 		var slot := UNDO_SAVE_KEY
 		var payload := _read_storage_payload(slot)
@@ -1519,6 +1826,13 @@ func clear_restore_pending() -> void:
 ## success, empty string when the staging slot holds no capture or the write
 ## fails.
 func reapply_failed_restore_capture() -> String:
+	if not _acquire_save_lock_for_write():
+		return ""
+	var slot := _reapply_failed_restore_capture_locked()
+	release_save_lock()
+	return slot
+
+func _reapply_failed_restore_capture_locked() -> String:
 	if use_local_storage:
 		var payload := _read_storage_payload(UNDO_STAGE_KEY)
 		if payload.is_empty():
@@ -1540,6 +1854,12 @@ func reapply_failed_restore_capture() -> String:
 ## pre-restore snapshot can never be applied over the next colony
 ## (issue #525).
 func clear_restore_undo() -> void:
+	if not _acquire_save_lock_for_write():
+		return
+	_clear_restore_undo_locked()
+	release_save_lock()
+
+func _clear_restore_undo_locked() -> void:
 	_clear_undo_slot()
 	_discard_undo_staging()
 
