@@ -35,6 +35,7 @@ func run_tests() -> void:
 	test_save_schema_resources_harvested(game_state)
 	test_two_worker_race_condition(game_state)
 	test_delivery_clamping(game_state)
+	test_save_lock(game_state)
 
 	restore_user_data(previous_user_data)
 
@@ -1110,3 +1111,317 @@ func test_delivery_clamping(gs: Node) -> void:
 
 	main.free()
 
+
+# ── Cross-process save lock (issue #608) ─────────────────────────────────────
+# Two instances sharing one user:// directory must not destroy each other's
+# saves: every writer takes a lock first, and a live foreign lock blocks the
+# write instead of racing it.
+
+## The lock exists while the write runs and is gone once it returns.
+func test_save_lock(gs: Node) -> void:
+	print("")
+	print("--- save lock (issue #608) ---")
+	_lock_is_held_during_the_write(gs)
+	_lock_is_reentrant(gs)
+	_live_foreign_lock_blocks_every_writer(gs)
+	_stale_foreign_lock_is_broken(gs)
+	_stale_readable_owner_lock_is_broken(gs)
+	_a_fresh_owner_keeps_a_stale_lock_alive(gs)
+	_ownerless_lock_blocks_and_survives(gs)
+	_malformed_owner_lock_blocks_and_survives(gs)
+	_lost_lock_token_refuses_a_nested_write(gs)
+	_failed_write_releases_the_lock(gs)
+	_web_branch_needs_no_lock(gs)
+
+
+## The lock directory is on disk for the whole write, and removed after it.
+func _lock_is_held_during_the_write(gs: Node) -> void:
+	var previous_hook: Callable = gs._save_game_hook
+	var held_during_write := {"value": false}
+	gs._save_game_hook = func(data: Dictionary, path: String) -> bool:
+		held_during_write["value"] = _user_lock_exists()
+		return bool(previous_hook.call(data, path))
+
+	assert_true(gs.save_game(_base_save({"tick": 7})),
+		"lock: the write succeeds while the lock is free")
+	assert_true(held_during_write["value"],
+		"lock: the lock is held for the whole write")
+	assert_false(_user_lock_exists(),
+		"lock: the lock is released after the write")
+	gs._save_game_hook = previous_hook
+
+
+## A second acquisition inside the same process joins the lock the first one
+## holds, and the lock survives until the outermost release.
+func _lock_is_reentrant(gs: Node) -> void:
+	var other = load("res://scripts/game_state.gd").new()
+
+	assert_true(gs.acquire_save_lock(), "lock: the first acquisition succeeds")
+	assert_true(_user_lock_exists(), "lock: the acquisition creates the lock")
+	assert_true(gs.acquire_save_lock(),
+		"lock: a nested acquisition joins the held lock")
+	assert_true(other.acquire_save_lock(),
+		"lock: a second instance joins the lock this process holds")
+	other.release_save_lock()
+	gs.release_save_lock()
+	assert_true(_user_lock_exists(),
+		"lock: the lock survives until the outermost release")
+	gs.release_save_lock()
+	assert_false(_user_lock_exists(), "lock: the last release removes the lock")
+	other.free()
+
+
+## A live lock held by another process blocks every writer, and none of them
+## touches a save file.
+func _live_foreign_lock_blocks_every_writer(gs: Node) -> void:
+	_remove_user_lock()
+	gs.save_game(_base_save({"tick": 11}))
+	if not assert_true(FileAccess.file_exists(USER_SAVE_PATH),
+			"lock fixture: the colony save is on disk"):
+		return
+	var save_before := read_user_text(USER_SAVE_PATH)
+	var identity: String = gs.live_save_identity()
+	# A backup the restore path could use, and the undo slots a snapshot
+	# would write.
+	gs.save_game(_base_save({"tick": 12}))
+	var backup_path: String = gs.backup_save()
+	var backup_before := read_user_text(backup_path)
+	gs.save_game(_base_save({"tick": 11}))
+	assert_not_empty(gs.snapshot_for_restore(),
+		"lock fixture: an undo slot is on disk")
+	write_user_text(USER_UNDO_STAGE_PATH, read_user_text(USER_SAVE_PATH))
+	var undo_before := read_user_text(USER_UNDO_PATH)
+	var stage_before := read_user_text(USER_UNDO_STAGE_PATH)
+	assert_true(write_foreign_save_lock(),
+		"lock fixture: a foreign lock is on disk")
+
+	assert_false(gs.save_game(_base_save({"tick": 99})),
+		"lock: a live foreign lock blocks save_game")
+	assert_eq(read_user_text(USER_SAVE_PATH), save_before,
+		"lock: the blocked write leaves the save byte-identical")
+	assert_eq(gs.backup_save(), "",
+		"lock: a live foreign lock blocks backup_save")
+	assert_eq(read_user_text(backup_path), backup_before,
+		"lock: the blocked backup leaves the backup byte-identical")
+	assert_eq(gs.restore_backup(), "",
+		"lock: a live foreign lock blocks restore_backup")
+	assert_eq(read_user_text(USER_SAVE_PATH), save_before,
+		"lock: the blocked restore leaves the save byte-identical")
+	assert_false(gs.delete_live_save(identity),
+		"lock: a live foreign lock blocks delete_live_save")
+	assert_true(FileAccess.file_exists(USER_SAVE_PATH),
+		"lock: the blocked delete leaves the save on disk")
+	assert_eq(gs.snapshot_for_restore(), "",
+		"lock: a live foreign lock blocks snapshot_for_restore")
+	assert_eq(read_user_text(USER_UNDO_PATH), undo_before,
+		"lock: the blocked snapshot leaves the undo slot byte-identical")
+	assert_eq(gs.undo_restore_backup(), "",
+		"lock: a live foreign lock blocks undo_restore_backup")
+	assert_eq(read_user_text(USER_UNDO_PATH), undo_before,
+		"lock: the blocked undo leaves the undo slot intact")
+	assert_eq(gs.reapply_failed_restore_capture(), "",
+		"lock: a live foreign lock blocks reapply_failed_restore_capture")
+	assert_eq(read_user_text(USER_UNDO_STAGE_PATH), stage_before,
+		"lock: the blocked reapply leaves the staging slot intact")
+	gs.clear_restore_undo()
+	assert_eq(read_user_text(USER_UNDO_PATH), undo_before,
+		"lock: the blocked clear_restore_undo leaves the undo slot intact")
+	assert_eq(read_user_text(USER_UNDO_STAGE_PATH), stage_before,
+		"lock: the blocked clear_restore_undo leaves the staging slot intact")
+	gs.clear_game()
+	assert_true(FileAccess.file_exists(USER_SAVE_PATH),
+		"lock: the blocked clear_game leaves the save on disk")
+	assert_eq(read_user_text(USER_SAVE_PATH), save_before,
+		"lock: the blocked clear_game leaves the save byte-identical")
+	assert_eq(read_user_text(USER_UNDO_PATH), undo_before,
+		"lock: the blocked clear_game leaves the undo slot byte-identical")
+	assert_true(_user_lock_exists(),
+		"lock: a blocked writer leaves the foreign lock alone")
+
+	_remove_user_lock()
+	gs.clear_restore_undo()
+	gs.save_game(_base_save({"tick": 11}))
+	_remove_suite_backup(backup_path)
+
+
+## A lock whose owner died is broken, so the write proceeds.
+func _stale_foreign_lock_is_broken(gs: Node) -> void:
+	assert_true(write_foreign_save_lock(120.0),
+		"lock fixture: an abandoned lock is on disk")
+	assert_true(gs.save_game(_base_save({"tick": 21})),
+		"lock: an abandoned foreign lock is broken and the write proceeds")
+	assert_false(_user_lock_exists(),
+		"lock: the broken lock is gone after the write")
+	assert_eq(int(gs.load_game().get("tick", -1)), 21,
+		"lock: the write after the broken lock landed")
+
+
+## A stale lock whose owner can be read is broken the same way, and only its
+## own owner file goes: the write runs with the writing process's owner file
+## alone in the directory.
+func _stale_readable_owner_lock_is_broken(gs: Node) -> void:
+	_remove_user_lock()
+	gs.save_game(_base_save({"tick": 51}))
+	assert_true(write_save_lock_owner("stale-owner", 120.0),
+		"lock fixture: a lock with a stale owner is on disk")
+	var observed := {"owners": []}
+	var previous_hook: Callable = gs._save_game_hook
+	gs._save_game_hook = func(data: Dictionary, path: String) -> bool:
+		observed["owners"] = _lock_owner_file_names()
+		return bool(previous_hook.call(data, path))
+
+	assert_true(gs.save_game(_base_save({"tick": 52})),
+		"lock: a stale lock with a readable owner is broken and the write proceeds")
+	gs._save_game_hook = previous_hook
+
+	assert_false(_lock_owner_file_names().has("owner-stale-owner"),
+		"lock: the stale owner file is gone once the write ran")
+	assert_false(observed["owners"].has("owner-stale-owner"),
+		"lock: the stale owner file is already gone while the write runs")
+	assert_false(_user_lock_exists(),
+		"lock: the broken lock is gone after the write")
+	assert_eq(int(gs.load_game().get("tick", -1)), 52,
+		"lock: the write after the broken lock landed")
+
+
+## A fresh owner keeps a stale lock alive: the lock is fresh while any owner
+## is fresh, and a stale owner file next to a fresh one is never removed —
+## the fresh owner's file has a token of its own.
+func _a_fresh_owner_keeps_a_stale_lock_alive(gs: Node) -> void:
+	_remove_user_lock()
+	gs.save_game(_base_save({"tick": 53}))
+	var save_before := read_user_text(USER_SAVE_PATH)
+	assert_true(write_save_lock_owner("stale-owner", 120.0),
+		"lock fixture: a stale owner is on disk")
+	assert_true(write_save_lock_owner("fresh-owner"),
+		"lock fixture: a fresh owner is on disk")
+
+	assert_false(gs.save_game(_base_save({"tick": 95})),
+		"lock: a fresh owner blocks the write")
+	assert_eq(read_user_text(USER_SAVE_PATH), save_before,
+		"lock: the blocked write leaves the save byte-identical")
+	assert_true(_lock_owner_file_names().has("owner-fresh-owner"),
+		"lock: the fresh owner file survives the blocked write")
+	assert_true(_lock_owner_file_names().has("owner-stale-owner"),
+		"lock: the stale owner file is not removed while a fresh owner holds the lock")
+
+	_remove_user_lock()
+
+
+## A lock with no owner metadata is not abandoned on sight: its age comes
+## from the directory's mtime, so a fresh one blocks the write and is left
+## exactly where it is.
+func _ownerless_lock_blocks_and_survives(gs: Node) -> void:
+	_remove_user_lock()
+	gs.save_game(_base_save({"tick": 22}))
+	var save_before := read_user_text(USER_SAVE_PATH)
+	var made := DirAccess.make_dir_absolute(ProjectSettings.globalize_path(USER_LOCK_PATH))
+	assert_eq(made, OK, "lock fixture: an ownerless lock is on disk")
+
+	assert_false(gs.save_game(_base_save({"tick": 98})),
+		"lock: a fresh ownerless lock blocks the write")
+	assert_eq(read_user_text(USER_SAVE_PATH), save_before,
+		"lock: the blocked write leaves the save byte-identical")
+	assert_true(_user_lock_exists(),
+		"lock: an ownerless lock is not deleted")
+	assert_true(_lock_owner_file_names().is_empty(),
+		"lock: the ownerless lock still has no owner file")
+
+	_remove_user_lock()
+
+
+## A lock whose owner file cannot be parsed is not abandoned on sight
+## either: it blocks the write and stays on disk, untouched.
+func _malformed_owner_lock_blocks_and_survives(gs: Node) -> void:
+	_remove_user_lock()
+	gs.save_game(_base_save({"tick": 23}))
+	var save_before := read_user_text(USER_SAVE_PATH)
+	var made := DirAccess.make_dir_absolute(ProjectSettings.globalize_path(USER_LOCK_PATH))
+	assert_eq(made, OK, "lock fixture: a malformed-owner lock is on disk")
+	var owner_path := "%s/%smalformed-owner" % [USER_LOCK_PATH, USER_LOCK_OWNER_PREFIX]
+	write_user_text(owner_path, "{not json")
+
+	assert_false(gs.save_game(_base_save({"tick": 97})),
+		"lock: a fresh malformed-owner lock blocks the write")
+	assert_eq(read_user_text(USER_SAVE_PATH), save_before,
+		"lock: the blocked write leaves the save byte-identical")
+	assert_true(_user_lock_exists(),
+		"lock: a malformed-owner lock is not deleted")
+	assert_eq(read_user_text(owner_path), "{not json",
+		"lock: the malformed owner file is left untouched")
+
+	_remove_user_lock()
+
+
+## The lock is lost while it is held: the ownership check cannot confirm
+## it any more, so the nested write refuses instead of writing through a
+## lock somebody else may hold.
+func _lost_lock_token_refuses_a_nested_write(gs: Node) -> void:
+	_remove_user_lock()
+	gs.save_game(_base_save({"tick": 24}))
+	var save_before := read_user_text(USER_SAVE_PATH)
+	assert_true(gs.acquire_save_lock(), "lock fixture: the lock is held")
+	_remove_user_lock()
+
+	assert_false(gs.save_game(_base_save({"tick": 96})),
+		"lock: a write under a lost lock is refused")
+	assert_eq(read_user_text(USER_SAVE_PATH), save_before,
+		"lock: the refused write leaves the save byte-identical")
+	gs.release_save_lock()
+	assert_false(_user_lock_exists(),
+		"lock: releasing a lost lock leaves no lock behind")
+
+
+## A failed write still releases the lock.
+func _failed_write_releases_the_lock(gs: Node) -> void:
+	var previous_hook: Callable = gs._save_game_hook
+	gs._save_game_hook = func(_data: Dictionary, _path: String) -> bool:
+		return false
+	assert_false(gs.save_game(_base_save({"tick": 31})),
+		"lock: a failed write reports the failure")
+	assert_false(_user_lock_exists(),
+		"lock: a failed write releases the lock")
+	gs._save_game_hook = previous_hook
+
+
+## The web build keeps the save in a synchronous localStorage, so it needs
+## no lock at all.
+func _web_branch_needs_no_lock(gs: Node) -> void:
+	var prior_use_local_storage: bool = gs.use_local_storage
+	var prior_writer: Callable = gs._local_storage_writer
+	var written := {"value": false}
+	gs.use_local_storage = true
+	gs._local_storage_writer = func(_key: String, _payload: String) -> bool:
+		written["value"] = true
+		return true
+	assert_true(gs.save_game(_base_save({"tick": 41})),
+		"lock: the web branch writes without a lock")
+	assert_true(written["value"], "lock: the web writer ran")
+	assert_false(_user_lock_exists(),
+		"lock: the web branch creates no lock directory")
+	gs.use_local_storage = prior_use_local_storage
+	gs._local_storage_writer = prior_writer
+
+
+## Remove a backup file this suite created.
+func _remove_suite_backup(path: String) -> void:
+	if path.is_empty() or not FileAccess.file_exists(path):
+		return
+	DirAccess.remove_absolute(ProjectSettings.globalize_path(path))
+
+
+## The owner file names inside the save lock directory: the lock's owner
+## files are named after their own token (issue #608).
+func _lock_owner_file_names() -> Array[String]:
+	var names: Array[String] = []
+	var dir := DirAccess.open(USER_LOCK_PATH)
+	if dir == null:
+		return names
+	dir.list_dir_begin()
+	var entry := dir.get_next()
+	while entry != "":
+		if entry.begins_with(USER_LOCK_OWNER_PREFIX):
+			names.append(entry)
+		entry = dir.get_next()
+	dir.list_dir_end()
+	return names
