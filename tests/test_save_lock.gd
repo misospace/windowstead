@@ -100,9 +100,11 @@ func run_tests() -> void:
 	main.tick_timer.stop()
 
 	await _new_game_cancels_under_a_foreign_lock()
+	await _blocked_new_game_latches_persist_off()
 	await _dock_change_cancels_under_a_foreign_lock()
 	await _bootstrap_refuses_under_a_foreign_lock()
 	await _blocked_bootstrap_keeps_the_undo_slot()
+	await _identity_mismatch_bootstrap_keeps_restore_bookkeeping()
 	await _delete_save_cancels_under_a_foreign_lock()
 	await _restore_backup_cancels_under_a_foreign_lock()
 	await _an_old_timestamp_never_reclaims_a_live_owner()
@@ -154,6 +156,32 @@ func _new_game_cancels_under_a_foreign_lock() -> void:
 		"the blocked New Game takes no backup")
 	assert_true(_user_lock_exists(),
 		"the blocked New Game leaves the foreign lock alone")
+
+
+func _blocked_new_game_latches_persist_off() -> void:
+	print("")
+	print("--- blocked New Game latches persist off (issue #618 review) ---")
+	_reset_session("bottom")
+	if not _write_fixture_save(130):
+		return
+	var save_before := read_user_text(SAVE_PATH)
+	main.state = _previous_colony_save(131)
+	main.game_active = true
+	assert_true(main.has_persistable_colony(),
+		"fixture: the blocked New Game has a colony that could flush")
+	assert_true(write_foreign_save_lock(),
+		"fixture: a foreign lock is on disk")
+
+	main.show_startup_menu()
+	main.select_startup_anchor("bottom")
+	main._on_startup_new_game()
+
+	assert_true(main._reset_gate_blocked,
+		"the lock-blocked New Game latches persist off")
+	_remove_user_lock()
+	main.persist(true)
+	assert_eq(read_user_text(SAVE_PATH), save_before,
+		"the later flush cannot overwrite the other instance's save")
 
 
 ## The cross-family dock change writes the save too, so it cancels under a
@@ -242,6 +270,38 @@ func _blocked_bootstrap_keeps_the_undo_slot() -> void:
 		"the successful bootstrap clears the undo slot")
 
 
+func _identity_mismatch_bootstrap_keeps_restore_bookkeeping() -> void:
+	print("")
+	print("--- identity-mismatched bootstrap keeps restore bookkeeping (issue #618 review) ---")
+	_reset_session("bottom")
+	if not _write_fixture_save(140):
+		return
+	var autoload_state := _autoload_game_state()
+	var expected_identity: String = game_state.live_save_identity()
+	var replacement := _previous_colony_save(141)
+	game_state.save_game(replacement)
+	var replacement_text := read_user_text(SAVE_PATH)
+	write_user_text(USER_UNDO_PATH, replacement_text)
+	write_user_text(USER_UNDO_STAGE_PATH, replacement_text)
+	autoload_state._restore_pending = true
+
+	assert_false(main.bootstrap_state(expected_identity),
+		"the replaced save cancels the bootstrap")
+	assert_eq(read_user_text(SAVE_PATH), replacement_text,
+		"the replaced save stays byte-identical")
+	assert_eq(read_user_text(USER_UNDO_PATH), replacement_text,
+		"the cancelled bootstrap preserves the undo slot")
+	assert_eq(read_user_text(USER_UNDO_STAGE_PATH), replacement_text,
+		"the cancelled bootstrap preserves the staging slot")
+	assert_true(autoload_state.restore_is_pending(),
+		"the cancelled bootstrap preserves the pending flag")
+	assert_true(main._reset_gate_blocked,
+		"the cancelled bootstrap latches persist off")
+
+	autoload_state.clear_restore_pending()
+	game_state.clear_restore_undo()
+
+
 ## The Delete Save confirmation binds to the save it warned about and then
 ## removes it. Under a foreign lock nothing is deleted.
 func _delete_save_cancels_under_a_foreign_lock() -> void:
@@ -278,6 +338,10 @@ func _restore_backup_cancels_under_a_foreign_lock() -> void:
 	if not _write_fixture_save(105):
 		return
 	var save_before := read_user_text(SAVE_PATH)
+	main.state = _previous_colony_save(106)
+	main.game_active = true
+	assert_true(main.has_persistable_colony(),
+		"fixture: the blocked restore has a colony that could flush")
 	assert_true(write_foreign_save_lock(),
 		"fixture: a foreign lock is on disk")
 
@@ -289,6 +353,12 @@ func _restore_backup_cancels_under_a_foreign_lock() -> void:
 		"the blocked restore leaves the save byte-identical")
 	assert_false(_events_mention("Save restored"),
 		"the blocked restore never reports success")
+	assert_true(main._reset_gate_blocked,
+		"the lock-blocked restore latches persist off")
+	_remove_user_lock()
+	main.persist(true)
+	assert_eq(read_user_text(SAVE_PATH), save_before,
+		"the later flush cannot overwrite the other instance's save")
 
 
 ## Issue #618 review (game_state.gd): elapsed time must never reclaim a live
@@ -614,6 +684,7 @@ func _reset_session(anchor: String) -> void:
 	main.state = {}
 	main.game_active = false
 	main._reset_gate_blocked = false
+	_autoload_game_state().clear_restore_pending()
 	_remove_user_lock()
 	game_state.clear_game()
 	_delete_suite_backups()

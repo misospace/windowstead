@@ -373,6 +373,7 @@ func _new_game_backup_gate() -> Dictionary:
 	var identity_before := ""
 	var backup_path := ""
 	if not GameState.acquire_save_lock():
+		_reset_gate_blocked = true
 		notice = "New Game cancelled: another Windowstead instance is writing the save, so nothing was changed. Close the other instance or try again in a moment."
 	else:
 		# An empty backup_save() also means "no prior save". Presence and
@@ -557,6 +558,7 @@ func _confirm_restore_backup() -> void:
 	# another instance writing the same save (issue #608). The lock is
 	# released before the load and the notice that follow.
 	if not GameState.acquire_save_lock():
+		_reset_gate_blocked = true
 		_push_startup_notice("Restore not started: another Windowstead instance is writing the save, so nothing was changed. Close the other instance or try again in a moment.")
 		return
 	var outcome := _restore_backup_under_lock()
@@ -1027,15 +1029,6 @@ func bootstrap_state(expected_identity: String = RESET_BIND_NONE) -> bool:
 			_reset_gate_blocked = true
 			apply_orientation_lock_ui()
 		return false
-	# Under the lock: a fresh colony must not inherit the previous
-	# colony's restore bookkeeping. The pending flag would let a later
-	# rejected load revert the disk onto the old snapshot, and the slot
-	# itself would stay undoable (or be mistaken for fresh staging) over
-	# the new save (issue #525). The clear runs under the lock because it
-	# is a writer of its own: without the lock it would silently no-op
-	# under contention and leave the slot behind.
-	GameState.clear_restore_pending()
-	GameState.clear_restore_undo()
 	var persisted := false
 	if expected_identity != RESET_BIND_NONE \
 			and GameState.live_save_identity() != expected_identity:
@@ -1048,6 +1041,15 @@ func bootstrap_state(expected_identity: String = RESET_BIND_NONE) -> bool:
 		_reset_gate_blocked = true
 		apply_orientation_lock_ui()
 	else:
+		# Under the lock: a fresh colony must not inherit the previous
+		# colony's restore bookkeeping. The pending flag would let a later
+		# rejected load revert the disk onto the old snapshot, and the slot
+		# itself would stay undoable (or be mistaken for fresh staging) over
+		# the new save (issue #525). The clear runs under the lock because it
+		# is a writer of its own: without the lock it would silently no-op
+		# under contention and leave the slot behind.
+		GameState.clear_restore_pending()
+		GameState.clear_restore_undo()
 		persist(true)
 		apply_orientation_lock_ui()
 		persisted = true

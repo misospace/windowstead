@@ -1936,9 +1936,10 @@ func _reapply_failed_restore_capture_locked() -> String:
 	return UNDO_STAGE_PATH
 
 ## Drops the restore undo slot (web key and desktop file) without touching
-## the live save or the backup set. Callers that discard the colony
-## (clear_game, main.gd::bootstrap_state) must call this so a stale
-## pre-restore snapshot can never be applied over the next colony
+## the live save or the backup set. Callers that replace the colony with a
+## fresh one (clear_game, main.gd::bootstrap_state's successful path) must
+## call this so a stale pre-restore snapshot can never be applied over the
+## next colony. A cancelled bootstrap preserves it for the replacement save
 ## (issue #525).
 func clear_restore_undo() -> void:
 	if not _acquire_save_lock_for_write():
