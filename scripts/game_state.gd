@@ -23,11 +23,14 @@ const SAVE_VERSION := 2
 const SAVE_LOCK_PATH := "user://windowstead.save.lock"
 ## Owner files are named after their token (owner-<token>). The token name
 ## is what makes breaking a stale lock safe without a second lock: a stale
-## breaker deletes only the owner files it observed, never the file of a
-## lock a live owner installed in the meantime.
+## breaker deletes only the owner files it observed and never removes the
+## lock directory, so it can never remove a lock a live owner installed in
+## the meantime (issue #618 review).
 const SAVE_LOCK_OWNER_PREFIX := "owner-"
-## A lock whose owner metadata is older than this belonged to a process
-## that died mid-write; the next writer breaks it instead of waiting.
+## How long an owner of unknown liveness may stay unread before the next
+## writer breaks its lock. A readable owner pid decides freshness by
+## liveness, not by age; this window only covers owner files without a
+## readable pid and ownerless lock directories (issue #618 review).
 const SAVE_LOCK_STALE_SECONDS := 30.0
 const SETTINGS_KEY := "windowstead-settings-v1"
 const SETTINGS_PATH := "user://windowstead.settings"
@@ -115,6 +118,12 @@ var _rename_hook: Callable = Callable(self, "_rename_file")
 # the only way to deterministically exercise the equal-timestamp counter
 # boundary that issue #411 cares about.
 var _timestamp_source: Callable = Callable(self, "_system_timestamp")
+
+# Function-pointer hook for the owner-process liveness probe behind the
+# save lock's freshness check (issue #618 review). Defaults to the real
+# probe (_pid_alive_default). Tests inject a stub so lock-freshness
+# assertions do not depend on which pids happen to be running.
+var _pid_alive_hook: Callable = Callable(self, "_pid_alive_default")
 
 # Function-pointer hook for JavaScriptBridge.create_callback used by the
 # web-only unload flush (issue #403). Defaults to
@@ -339,22 +348,25 @@ func _read_json_file(path: String) -> Variant:
 # ── Cross-process save lock (issue #608) ─────────────────────────────────────
 # Every writer of SAVE_PATH takes this lock first, so two instances sharing
 # a user:// directory cannot each read the save and then overwrite the
-# other's colony. Two rules make the lock safe:
+# other's colony. Three rules make the lock safe:
 #
 # - The owner metadata (pid, time, token) lives inside the lock directory,
-#   in a file named after the owner's own token: owner-<token>. A missing,
-#   unreadable, or malformed owner is never "abandoned" on sight: staleness
-#   comes from the owner's own timestamp, or from the owner file's (or the
-#   directory's) mtime when the owner cannot be read, and a lock whose age
-#   cannot be established is kept rather than broken.
+#   in a file named after the owner's own token: owner-<token>. A lock's
+#   owner is fresh exactly while its pid names a live process: elapsed
+#   time never reclaims a live in-flight writer, however long its I/O is
+#   blocked (issue #618 review). An owner without a readable pid ages out
+#   by mtime, and a lock whose age cannot be established is kept rather
+#   than broken.
 # - The token name is what makes breaking a stale lock safe without a
-#   second lock. A stale breaker removes only the owner files it observed,
-#   so it can never remove the owner file of a lock a live owner installed
-#   in the meantime: that file carries a different token. The directory
-#   itself goes only while it is empty, so a fresh owner file inside it
-#   keeps the lock alive. Only the mkdir is exclusive, so at most one
-#   process wins the directory, and a process that wins it but cannot
-#   publish its owner file gives the lock up instead of writing through it.
+#   second lock. A stale breaker never removes the lock directory: it
+#   removes only the owner files it observed, publishes its own owner file
+#   into the directory, and gives the lock up when any other owner file is
+#   present. A replacement directory a new owner won in the meantime is
+#   therefore never destroyed, and two breakers racing on one abandoned
+#   lock resolve to exactly one holder (issue #618 review).
+# - Only the mkdir is exclusive, so at most one process wins a directory,
+#   and a publisher that cannot confirm its owner file is the only one
+#   gives the lock up instead of writing through it.
 
 ## Acquires the save lock. Returns false when another process holds it, in
 ## which case the caller must leave every save file untouched. Reentrant: a
@@ -417,15 +429,8 @@ func _save_lock_is_ours() -> bool:
 ## The token in a lock directory's owner file for this acquisition, or ""
 ## when that file is missing or cannot be read.
 func _lock_owner_token(lock_dir: String, token: String) -> String:
-	var owner_path := lock_dir.path_join(SAVE_LOCK_OWNER_PREFIX + token)
-	if not FileAccess.file_exists(owner_path):
-		return ""
-	var file := FileAccess.open(owner_path, FileAccess.READ)
-	if file == null:
-		return ""
-	var text := file.get_as_text()
-	file.close()
-	return String(_parse_json_object(text).get("token", ""))
+	return String(_read_lock_owner_payload(
+			lock_dir.path_join(SAVE_LOCK_OWNER_PREFIX + token)).get("token", ""))
 
 ## Publishes the lock. The directory is won by the mkdir; the owner file
 ## named after this acquisition's token says who holds it. Returns false
@@ -434,14 +439,11 @@ func _take_save_lock(token: String) -> bool:
 	var lock_path := ProjectSettings.globalize_path(SAVE_LOCK_PATH)
 	for _attempt in 3:
 		if DirAccess.make_dir_absolute(lock_path) == OK:
-			if _write_save_lock_owner(lock_path, token) \
-					and _lock_owner_token(lock_path, token) == token:
+			if _publish_save_lock_owner(lock_path, token):
 				return true
-			# The owner could not be published: drop this acquisition's own
-			# owner file, and the directory while it is still empty. Another
-			# owner's file keeps the directory, and this acquisition gives
-			# the lock up instead of writing through it.
-			_remove_save_lock_owner_file(lock_path, token)
+			# The owner could not be published or confirmed: the directory
+			# is this acquisition's alone, so drop it while it is empty and
+			# give the lock up instead of writing through it.
 			DirAccess.remove_absolute(lock_path)
 			return false
 		if not DirAccess.dir_exists_absolute(lock_path):
@@ -451,18 +453,53 @@ func _take_save_lock(token: String) -> bool:
 		if not bool(inspection.get("stale", false)):
 			# Another process holds the lock.
 			return false
-		# An abandoned lock: break it and retry the mkdir.
-		_break_stale_save_lock(lock_path, inspection)
+		# An abandoned lock: claim the directory it already holds.
+		return _claim_stale_save_lock(lock_path, token, inspection)
 	return false
 
-## Breaks an abandoned lock. Only the owner files the inspection observed
-## are removed — a lock a live owner installed in the meantime carries its
-## own token-named file, which this never touches — and the directory goes
-## only while it is empty.
-func _break_stale_save_lock(lock_path: String, inspection: Dictionary) -> void:
+## Claims an abandoned lock directory: removes the owner files the
+## inspection observed, publishes this acquisition's owner file into the
+## same directory, and keeps the lock only when that file is its only
+## owner. The directory is never removed here, so a stale break can never
+## destroy a replacement directory a new owner won in the meantime (issue
+## #618 review).
+func _claim_stale_save_lock(lock_path: String, token: String,
+		inspection: Dictionary) -> bool:
 	for owner_path: Variant in inspection.get("owner_paths", []):
 		DirAccess.remove_absolute(String(owner_path))
-	DirAccess.remove_absolute(lock_path)
+	return _publish_save_lock_owner(lock_path, token)
+
+## Publishes this acquisition's owner file and confirms it is the lock's
+## only owner: the token reads back, and no other owner file is present. A
+## publisher that finds another owner file removes its own and gives the
+## lock up, so two racers on one directory resolve to exactly one holder
+## and neither writes through it (issue #618 review).
+func _publish_save_lock_owner(lock_path: String, token: String) -> bool:
+	if _write_save_lock_owner(lock_path, token) \
+			and _lock_owner_token(lock_path, token) == token \
+			and not _other_lock_owner_file_exists(lock_path, token):
+		return true
+	_remove_save_lock_owner_file(lock_path, token)
+	return false
+
+## Whether a lock directory holds an owner file other than this
+## acquisition's.
+func _other_lock_owner_file_exists(lock_path: String, token: String) -> bool:
+	var own_name := SAVE_LOCK_OWNER_PREFIX + token
+	var dir := DirAccess.open(lock_path)
+	if dir == null:
+		return false
+	dir.list_dir_begin()
+	var entry := dir.get_next()
+	while entry != "":
+		if entry != "." and entry != ".." \
+				and entry.begins_with(SAVE_LOCK_OWNER_PREFIX) \
+				and entry != own_name:
+			dir.list_dir_end()
+			return true
+		entry = dir.get_next()
+	dir.list_dir_end()
+	return false
 
 ## Inspects a lock directory's owner files. The result says whether the
 ## lock is stale ("stale"), whether a live owner holds it ("fresh"), and
@@ -500,22 +537,60 @@ func _inspect_save_lock_owners(lock_dir: String) -> Dictionary:
 	}
 
 ## Whether an owner file (or an ownerless lock directory) is fresh. A
-## readable owner ages out by its own timestamp; an owner that cannot be
-## read ages out by the file's mtime. An age that cannot be established
-## counts as fresh: a lock of unknown age is kept, not broken.
+## readable owner with a pid is fresh exactly while that process is alive:
+## elapsed time never reclaims a live in-flight writer, however long its
+## I/O is blocked (issue #618 review). An owner without a readable pid
+## ages out by its mtime, an ownerless lock ages out by the directory's own
+## mtime, and an age that cannot be established counts as fresh: a lock of
+## unknown age is kept, not broken.
 func _lock_owner_is_fresh(path: String) -> bool:
-	var stamp := 0.0
-	if FileAccess.file_exists(path):
-		var file := FileAccess.open(path, FileAccess.READ)
-		if file != null:
-			var text := file.get_as_text()
-			file.close()
-			stamp = float(_parse_json_object(text).get("time", 0.0))
+	var payload := _read_lock_owner_payload(path)
+	var pid := int(payload.get("pid", 0))
+	if pid > 0:
+		if pid == OS.get_process_id() and _save_lock_depth == 0:
+			# A live process cannot share this pid, so an owner file bearing
+			# it while this process holds no lock is a crashed acquisition's
+			# leftover or a reused pid of a dead process: reclaimable, and
+			# reclaiming it cannot admit a second live writer (issue #618
+			# review).
+			return false
+		return bool(_pid_alive_hook.call(pid))
+	var stamp := float(payload.get("time", 0.0))
 	if stamp <= 0.0:
 		stamp = float(FileAccess.get_modified_time(path))
 	if stamp <= 0.0:
 		return true
 	return Time.get_unix_time_from_system() - stamp < SAVE_LOCK_STALE_SECONDS
+
+## Whether the owner process is alive. A probe that cannot run reports
+## alive: an elapsed-time reclaim of a possibly live writer is the failure
+## this lock must never make, so unknown liveness keeps the lock instead of
+## breaking it (issue #618 review).
+func _pid_alive_default(pid: int) -> bool:
+	var output: Array = []
+	var exit_code := -1
+	if OS.get_name() == "Windows":
+		# tasklist exits 0 for both outcomes: the CSV row carries the pid
+		# for a live process, the (possibly localized) "No tasks" note for a
+		# dead one — on either stream, so both are captured. Any other exit
+		# code means the probe did not run.
+		exit_code = OS.execute("tasklist", \
+				["/FI", "PID eq %d" % pid, "/NH", "/FO", "CSV"], output, true)
+		if exit_code != 0 or output.is_empty():
+			return true
+		var text := ""
+		for line: Variant in output:
+			text += String(line) + "\n"
+		if text.contains("No tasks"):
+			return false
+		return text.contains("\"%d\"" % pid)
+	# POSIX: kill -0 exits 0 for a live pid and nonzero for a dead one; a
+	# pid reused by another user's process also exits nonzero, which is
+	# correct here — the original owner of that pid is dead. An unreaped
+	# zombie owner still answers kill -0 until it is reaped. A negative exit
+	# code means the probe did not run: report alive.
+	exit_code = OS.execute("kill", ["-0", str(pid)], output)
+	return exit_code < 0 or exit_code == 0
 
 ## Parses JSON text into a Dictionary, or {} when it does not parse into
 ## one. JSON.parse_string() would log a parse error for every owner file
@@ -526,6 +601,18 @@ func _parse_json_object(text: String) -> Dictionary:
 		return {}
 	var data: Variant = json.get_data()
 	return data if data is Dictionary else {}
+
+## The owner metadata in a lock owner file, or {} when the file is missing
+## or cannot be read.
+func _read_lock_owner_payload(path: String) -> Dictionary:
+	if not FileAccess.file_exists(path):
+		return {}
+	var file := FileAccess.open(path, FileAccess.READ)
+	if file == null:
+		return {}
+	var text := file.get_as_text()
+	file.close()
+	return _parse_json_object(text)
 
 ## Writes the owner metadata (pid, time, token) into a lock directory, in
 ## the file named after this acquisition's token.

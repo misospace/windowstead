@@ -43,6 +43,7 @@ func run_tests() -> void:
 	_unreadable_capture_refuses_reset()
 	_discard_drops_the_journal_without_replaying()
 	_absent_capture_removes_a_run_created_lock()
+	_absent_capture_leaves_a_foreign_lock_alone()
 	_captured_lock_is_restored()
 	_lockless_journal_leaves_the_lock_alone()
 	_old_journal_with_an_unknown_slot_is_ignored()
@@ -532,20 +533,53 @@ func _discard_drops_the_journal_without_replaying() -> void:
 
 
 ## The save lock is player data too (issue #608): a lock created after an
-## absent capture is the run's own and must not survive into the next run.
+## absent capture is the run's own only when its owner pid names this
+## process, and only then may the restore remove it (issue #618 review).
 func _absent_capture_removes_a_run_created_lock() -> void:
 	print("")
 	print("--- an absent capture removes a run-created save lock (issue #608) ---")
 	_remove_user_lock()
 	var captured := capture_user_data()
 	assert_false(captured["lock"], "no save lock at capture")
-	assert_true(write_foreign_save_lock(), "fixture: a lock is on disk")
+	# The run's own leftover: its owner pid is this process's.
+	assert_true(write_foreign_save_lock(0.0, OS.get_process_id()),
+		"fixture: a lock owned by this run is on disk")
 	assert_true(_user_lock_exists(), "fixture: the lock is on disk")
 
 	restore_user_data(captured)
 
 	assert_false(_user_lock_exists(),
 		"the lock created after an absent capture is cleaned up")
+
+
+## A lock that appeared after an absent capture is not automatically the
+## run's own: a lock owned by another process may belong to a live
+## acquisition, and removing its owner file would let a second writer in
+## while that acquisition is mid-write (issue #618 review).
+func _absent_capture_leaves_a_foreign_lock_alone() -> void:
+	print("")
+	print("--- an absent capture leaves a foreign save lock alone (issue #618 review) ---")
+	_remove_user_lock()
+	var captured := capture_user_data()
+	assert_false(captured["lock"], "no save lock at capture")
+	# The default fixture pid is another process's, not this run's.
+	assert_true(write_foreign_save_lock(), "fixture: a foreign lock is on disk")
+	var owner_paths := user_lock_owner_paths()
+	if not assert_true(owner_paths.size() == 1,
+			"fixture: the lock holds one owner file"):
+		return
+	var owner_before := read_user_text(owner_paths[0])
+
+	restore_user_data(captured)
+
+	assert_true(_user_lock_exists(),
+		"a lock owned by another process survives the restore")
+	assert_eq(user_lock_owner_paths().size(), 1,
+		"the foreign lock keeps its single owner file")
+	if user_lock_owner_paths().size() == 1:
+		assert_eq(read_user_text(user_lock_owner_paths()[0]), owner_before,
+			"the foreign lock's owner metadata is untouched")
+	_remove_user_lock()
 
 
 ## A lock that was on disk at capture time comes back with its owner
@@ -627,7 +661,10 @@ func _old_journal_with_an_unknown_slot_is_ignored() -> void:
 	var probe_journal := OS.get_temp_dir().path_join(
 			"windowstead-test-user-data-guard-unknown-slot-probe.json")
 	_remove_user_lock()
-	assert_true(write_foreign_save_lock(), "fixture: a lock is on disk")
+	# The fixture lock is owned by this process, so the journal's absent
+	# lock capture applies to it (issue #618 review).
+	assert_true(write_foreign_save_lock(0.0, OS.get_process_id()),
+		"fixture: a lock owned by this run is on disk")
 	var owner_paths := user_lock_owner_paths()
 	if not assert_true(owner_paths.size() == 1,
 			"fixture: the lock holds one owner file"):

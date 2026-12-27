@@ -12,6 +12,10 @@ extends "res://tests/test_case.gd"
 ## the other instance, and the save on disk stays byte-identical. With the
 ## lock gone the same actions proceed normally and leave no lock behind.
 ##
+## Lock freshness follows the owner pid's liveness, not the clock (issue
+## #618 review): the suite pins fixture pids through the liveness hook, so
+## its assertions never depend on which pids happen to be running.
+##
 ## Developer data safety (issue #521 review convention): the suite must never
 ## delete the developer's own user:// backups, the only recovery path for a
 ## real save. Setup MOVES every pre-existing backup into a subdirectory
@@ -32,6 +36,11 @@ const DOCK_OPTION_BOTTOM := 2
 const BOTTOM_TILES := 32 * 5
 ## A tick value no bootstrapped colony can produce.
 const PREVIOUS_TICK := 99
+## Fixture owner pids, offsets from this process's: the default fixture pid
+## is pinned alive for the run, the second is pinned gone (issue #618
+## review). The liveness hook decides, so neither depends on a real pid.
+const FIXTURE_LIVE_PID_OFFSET := 1
+const FIXTURE_DEAD_PID_OFFSET := 2
 
 var game_state: Node
 var main: Node
@@ -59,7 +68,10 @@ func run_tests() -> void:
 	# capture could not put back. Refuse to run instead of touching it.
 	if typeof(previous_user_data.get("lock", false)) != TYPE_BOOL:
 		discard_pending_user_data()
-		print("SETUP FAILED: a save lock is already on disk; refusing to run")
+		print("SETUP FAILED: a save lock is already on disk; refusing to run. " \
+				+ "The restore leaves it in place (it may belong to another " \
+				+ "acquisition); remove it by hand if no other instance is " \
+				+ "writing the save.")
 		quit(1)
 		return
 
@@ -76,6 +88,10 @@ func run_tests() -> void:
 	game_state = load("res://scripts/game_state.gd").new()
 	root.add_child(game_state)
 	await process_frame
+	# Fixture locks name foreign pids and the liveness probe decides
+	# freshness, so pin the fixture pids before any flow runs (issue #618
+	# review): the default fixture pid reads alive, the second reads gone.
+	_pin_fixture_pid_liveness()
 	game_state.save_settings({"dock_anchor": "bottom", "tick_speed": 0})
 	main = load("res://scenes/main.tscn").instantiate()
 	root.add_child(main)
@@ -89,6 +105,11 @@ func run_tests() -> void:
 	await _blocked_bootstrap_keeps_the_undo_slot()
 	await _delete_save_cancels_under_a_foreign_lock()
 	await _restore_backup_cancels_under_a_foreign_lock()
+	await _an_old_timestamp_never_reclaims_a_live_owner()
+	await _a_dead_owner_lock_is_claimed()
+	await _a_second_breaker_never_removes_a_held_lock()
+	await _the_default_liveness_probe_answers_for_real_pids()
+	await _a_self_pid_lock_is_claimed_at_depth_zero()
 	await _new_game_proceeds_once_the_lock_is_gone()
 	await _cancelled_paths_release_the_lock()
 
@@ -268,6 +289,150 @@ func _restore_backup_cancels_under_a_foreign_lock() -> void:
 		"the blocked restore leaves the save byte-identical")
 	assert_false(_events_mention("Save restored"),
 		"the blocked restore never reports success")
+
+
+## Issue #618 review (game_state.gd): elapsed time must never reclaim a live
+## in-flight writer. A lock whose owner pid is alive keeps the save blocked
+## however old its timestamp reads, and the save stays byte-identical.
+func _an_old_timestamp_never_reclaims_a_live_owner() -> void:
+	print("")
+	print("--- an old timestamp never reclaims a live owner (issue #618 review) ---")
+	_reset_session("bottom")
+	if not _write_fixture_save(120):
+		return
+	var save_before := read_user_text(SAVE_PATH)
+	# An hour-old owner timestamp, but the owner pid is alive: the probe says
+	# fresh, so the write is refused and the lock is untouched.
+	assert_true(write_foreign_save_lock(3600.0),
+		"fixture: an old-timestamp foreign lock is on disk")
+	assert_false(game_state.save_game(_previous_colony_save(121)),
+		"the write refuses under a live owner however old the timestamp reads")
+	assert_eq(read_user_text(SAVE_PATH), save_before,
+		"the refused write leaves the save byte-identical")
+	assert_true(_user_lock_exists(),
+		"the live foreign lock is untouched")
+	_remove_user_lock()
+
+
+## A lock whose owner process is gone is claimed by the next writer: the dead
+## owner file goes, the save proceeds, and nothing is left behind.
+func _a_dead_owner_lock_is_claimed() -> void:
+	print("")
+	print("--- a dead owner's lock is claimed (issue #618 review) ---")
+	_reset_session("bottom")
+	if not _write_fixture_save(122):
+		return
+	assert_true(write_foreign_save_lock(120.0, _fixture_dead_pid()),
+		"fixture: an abandoned foreign lock is on disk")
+	assert_true(game_state.save_game(_previous_colony_save(123)),
+		"the write proceeds under a dead owner's lock")
+	assert_eq(int(game_state.load_game().get("tick", -1)), 123,
+		"the write after the claimed lock landed")
+	assert_false(_user_lock_exists(),
+		"the claimed lock leaves nothing behind")
+
+
+## Issue #618 review (the replacement-directory race): a second stale breaker
+## that inspected the same abandoned lock must never remove a replacement
+## directory a new owner won in the meantime. Acting on its earlier
+## inspection, the second breaker claims the directory the first breaker now
+## holds, finds the first breaker's owner file, and gives the lock up — the
+## directory and its owner file are never removed.
+func _a_second_breaker_never_removes_a_held_lock() -> void:
+	print("")
+	print("--- a second breaker never removes a held lock (issue #618 review) ---")
+	_reset_session("bottom")
+	if not _write_fixture_save(124):
+		return
+	assert_true(write_foreign_save_lock(120.0, _fixture_dead_pid()),
+		"fixture: an abandoned foreign lock is on disk")
+	var lock_path := ProjectSettings.globalize_path(USER_LOCK_PATH)
+	# Both breakers inspect the same abandoned lock before either acts.
+	var inspection: Dictionary = game_state._inspect_save_lock_owners(lock_path)
+	if not assert_true(bool(inspection.get("stale", false)),
+			"fixture: the inspected lock reads stale"):
+		return
+	# The first breaker claims the lock through the real acquire path.
+	assert_true(game_state.acquire_save_lock(),
+		"the first breaker takes the abandoned lock")
+	# The second breaker acts on its earlier inspection: it removes the dead
+	# owner file it observed (already gone), publishes its own, finds the
+	# first breaker's owner file, and gives the lock up.
+	assert_false(game_state._claim_stale_save_lock(lock_path,
+			"second-breaker-token", inspection),
+		"the second breaker gives the lock up")
+	assert_true(_user_lock_exists(),
+		"the directory the first breaker holds is never removed")
+	assert_eq(user_lock_owner_paths().size(), 1,
+		"only the first breaker's owner file remains")
+	game_state.release_save_lock()
+	assert_false(_user_lock_exists(),
+		"the released lock leaves nothing behind")
+
+
+## The default liveness probe answers for real pids: this process is alive,
+## and a pid past any plausible range is gone. The fixture pin is restored
+## afterwards so later flows keep deterministic fixtures.
+func _the_default_liveness_probe_answers_for_real_pids() -> void:
+	print("")
+	print("--- the default liveness probe (issue #618 review) ---")
+	var autoload_state := _autoload_game_state()
+	autoload_state._pid_alive_hook = \
+			Callable(autoload_state, "_pid_alive_default")
+	assert_true(autoload_state._pid_alive_default(OS.get_process_id()),
+		"this process is alive to the real probe")
+	assert_false(autoload_state._pid_alive_default(999999999),
+		"a pid past any plausible range is gone to the real probe")
+	_pin_fixture_pid_liveness()
+
+
+## A lock bearing this process's own pid while it holds no lock is a crashed
+## acquisition's leftover or a reused pid of a dead process: the writer claims
+## it even though the real probe calls this process alive (issue #618
+## review). Without the rule, pid reuse after a crash would keep the lock
+## fresh forever and refuse every save.
+func _a_self_pid_lock_is_claimed_at_depth_zero() -> void:
+	print("")
+	print("--- a self-pid lock is claimed at depth zero (issue #618 review) ---")
+	_reset_session("bottom")
+	if not _write_fixture_save(126):
+		return
+	var autoload_state := _autoload_game_state()
+	# The real probe calls this process alive, so only the depth-zero
+	# self-pid rule can make this lock reclaimable.
+	autoload_state._pid_alive_hook = \
+			Callable(autoload_state, "_pid_alive_default")
+	assert_true(write_foreign_save_lock(0.0, OS.get_process_id()),
+		"fixture: a lock bearing this process's pid is on disk")
+	assert_true(autoload_state._pid_alive_default(OS.get_process_id()),
+		"fixture: the real probe calls this process alive")
+	assert_true(autoload_state.save_game(_previous_colony_save(127)),
+		"the write claims the self-pid lock and proceeds")
+	assert_eq(int(autoload_state.load_game().get("tick", -1)), 127,
+		"the write after the claimed self-pid lock landed")
+	assert_false(_user_lock_exists(),
+		"the claimed self-pid lock leaves nothing behind")
+	_pin_fixture_pid_liveness()
+
+
+## The fixture pids: the default fixture owner pid is one past this
+## process's, pinned alive for the run; a second fixture pid is pinned gone.
+func _fixture_live_pid() -> int:
+	return OS.get_process_id() + FIXTURE_LIVE_PID_OFFSET
+
+
+func _fixture_dead_pid() -> int:
+	return OS.get_process_id() + FIXTURE_DEAD_PID_OFFSET
+
+
+## Pin the fixture pids' liveness on every GameState the suite drives: the
+## flows acquire through the autoload, the fixture writes and direct writes
+## go through this suite's own node.
+func _pin_fixture_pid_liveness() -> void:
+	var hook := func(pid: int) -> bool:
+		return pid == _fixture_live_pid()
+	_autoload_game_state()._pid_alive_hook = hook
+	game_state._pid_alive_hook = hook
 
 
 ## With the foreign lock gone the same New Game proceeds, and the run leaves

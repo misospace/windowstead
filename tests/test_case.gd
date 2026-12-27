@@ -237,8 +237,11 @@ func _apply_owned_backups(snapshot: Dictionary, owned_backups: Array) -> void:
 ## step could leave the real save gone); false (absent at capture) authorizes
 ## deleting whatever the run left at the path; null (exists but unreadable)
 ## is never rewritten or deleted (best effort: a mid-run reset may still
-## have removed files). Restoring with the process's first capture also
-## clears the crash-recovery journal.
+## have removed files). The save lock slot is the exception to the false
+## arm: a lock is removed only when its owner pid names this process, so a
+## lock another acquisition took mid-run survives (issue #618 review).
+## Restoring with the process's first capture also clears the crash-recovery
+## journal.
 func restore_user_data(captured: Dictionary) -> void:
 	if captured.is_empty():
 		return
@@ -550,9 +553,10 @@ func read_user_text(path: String) -> String:
 
 
 ## The save lock's tri-state (issue #608): false when no lock exists (the
-## run may not leave one behind), the owner metadata when it is readable,
-## and null when the lock exists but its owner cannot be read — an
-## unreadable or ambiguous lock is never deleted or overwritten.
+## run may remove one it left behind, proven by its owner pid — issue #618
+## review), the owner metadata when it is readable, and null when the lock
+## exists but its owner cannot be read — an unreadable or ambiguous lock is
+## never deleted or overwritten.
 func _capture_user_lock_owner() -> Variant:
 	if _user_lock_path_is_link_or_file(USER_LOCK_PATH):
 		# A symlink or a plain file at the lock path is not a lock this
@@ -616,34 +620,98 @@ func _user_lock_path_exists(lock_path: String) -> bool:
 	return DirAccess.dir_exists_absolute(ProjectSettings.globalize_path(lock_path))
 
 
-## Put the save lock back the way the capture found it (issue #608): a
-## captured owner is recreated under its own token name, an absent path is
-## removed, and an unreadable or ambiguous path is left alone — never
-## deleted, never overwritten.
+## Put the save lock back the way the capture found it (issue #608). Removal
+## is proven only by the owner pid: a lock owned by this process is the run's
+## own leftover and may be removed, while a lock owned by any other pid may
+## belong to a live acquisition — removing its owner file would let a second
+## writer in while that acquisition is mid-write (issue #618 review). A
+## captured owner is recreated under its own token name only while the path
+## is free; an unreadable, ambiguous, or foreign-owned lock is always left
+## exactly as it is.
 func _apply_user_lock(snapshot: Dictionary) -> void:
 	var capture: Variant = snapshot.get("lock", null)
 	if typeof(capture) == TYPE_NIL:
 		# No slot in the snapshot (a journal written before the lock existed)
 		# or an unreadable lock: leave the path alone.
 		return
+	if not _user_lock_path_exists(USER_LOCK_PATH):
+		# The path is free now: recreate a captured owner so the path is as
+		# the capture found it; an absent capture leaves it absent.
+		if capture is String:
+			_restore_captured_user_lock(String(capture))
+		return
 	if typeof(capture) == TYPE_BOOL:
-		# The path was absent at capture, so whatever the run left there is
-		# its own and may be removed.
-		_remove_user_lock_path(USER_LOCK_PATH)
+		# Absent at capture: the path appeared during the run. Only this
+		# process may remove it — a concurrent game could hold the lock
+		# mid-write (issue #618 review).
+		if _user_lock_owner_pid() == OS.get_process_id():
+			_remove_user_lock_path(USER_LOCK_PATH)
+		else:
+			print("restore note: a save lock owned by another process is on disk; leaving it in place")
 		return
 	if not (capture is String):
 		return
-	var token := _lock_owner_token_of(String(capture))
-	if token.is_empty():
+	var captured_token := _lock_owner_token_of(String(capture))
+	if captured_token.is_empty():
 		print("restore note: the captured save lock has no readable owner token; leaving it in place")
 		return
 	if _user_lock_path_is_link_or_file(USER_LOCK_PATH):
 		print("restore note: %s is a link or a file; leaving it in place" % USER_LOCK_PATH)
 		return
-	_remove_user_lock_path(USER_LOCK_PATH)
+	if _user_lock_owner_pid() == OS.get_process_id():
+		# The run left its own lock behind: remove it, then put the captured
+		# owner back.
+		_remove_user_lock_path(USER_LOCK_PATH)
+		_restore_captured_user_lock(String(capture))
+		return
+	if _user_lock_owner_token() == captured_token:
+		# The captured owner is still in place: nothing to do.
+		return
+	print("restore note: a save lock owned by another process is on disk; leaving it in place")
+
+
+## Recreate the lock directory with the captured owner file under its token
+## name (issue #608). A capture without a readable token is left alone, and
+## a link or plain file at the path is never written through (issue #618
+## review).
+func _restore_captured_user_lock(owner_text: String) -> void:
+	if _user_lock_path_is_link_or_file(USER_LOCK_PATH):
+		print("restore note: %s is a link or a file; leaving it in place" % USER_LOCK_PATH)
+		return
+	var token := _lock_owner_token_of(owner_text)
+	if token.is_empty():
+		print("restore note: the captured save lock has no readable owner token; leaving it in place")
+		return
 	DirAccess.make_dir_absolute(ProjectSettings.globalize_path(USER_LOCK_PATH))
 	write_user_text("%s/%s%s" % [USER_LOCK_PATH, USER_LOCK_OWNER_PREFIX, token],
-			String(capture))
+			owner_text)
+
+
+## The pid in the lock's single readable owner file, 0 when there is no
+## owner file, more than one, or none readable (issue #618 review).
+func _user_lock_owner_pid() -> int:
+	var owner_paths := user_lock_owner_paths()
+	if owner_paths.size() != 1:
+		return 0
+	var text := read_user_text(owner_paths[0])
+	if text.is_empty():
+		return 0
+	var json := JSON.new()
+	if json.parse(text) != OK:
+		return 0
+	var parsed: Variant = json.get_data()
+	if not (parsed is Dictionary):
+		return 0
+	return int(parsed.get("pid", 0))
+
+
+## The token in the lock's single readable owner file, "" when there is no
+## owner file, more than one, or none readable (issue #618 review).
+func _user_lock_owner_token() -> String:
+	var owner_paths := user_lock_owner_paths()
+	if owner_paths.size() != 1:
+		return ""
+	return _lock_owner_token_of(read_user_text(owner_paths[0]))
 
 
 ## The token in captured owner metadata, "" when it cannot be read.
@@ -676,25 +744,32 @@ func _remove_user_lock_path(lock_path: String) -> void:
 
 ## Simulate another process holding the save lock (issue #608): create the
 ## lock directory with owner metadata for a foreign process. `age_seconds`
-## decides how the lock reads — 0 is a live lock, an age past the staleness
-## window is an abandoned one. Returns false when the lock could not be
-## created.
-func write_foreign_save_lock(age_seconds := 0.0) -> bool:
-	return write_save_lock_owner("foreign-%d" % Time.get_ticks_usec(), age_seconds)
+## ages the owner's timestamp; `owner_pid` (default: a pid next to this
+## process's) names the owner process. Lock freshness follows the liveness
+## probe for that pid, so a suite that drives a lock-taking writer against
+## this fixture must pin `_pid_alive_hook` (issue #618 review). Returns
+## false when the lock could not be created.
+func write_foreign_save_lock(age_seconds := 0.0, owner_pid := -1) -> bool:
+	return write_save_lock_owner("foreign-%d" % Time.get_ticks_usec(),
+			age_seconds, owner_pid)
 
 
 ## Write one owner file into the save lock directory, named after its own
-## token (issue #608). `age_seconds` decides how the owner reads — 0 is a
-## live owner, an age past the staleness window is an abandoned one.
-## Returns false when the owner file could not be written.
-func write_save_lock_owner(token: String, age_seconds := 0.0) -> bool:
+## token (issue #608). `age_seconds` ages the owner's timestamp;
+## `owner_pid` names the owner process (-1 defaults to a pid next to this
+## process's). A suite that drives a lock-taking writer against the fixture
+## must pin `_pid_alive_hook`, because freshness follows the probe for that
+## pid, not the timestamp (issue #618 review). Returns false when the owner
+## file could not be written.
+func write_save_lock_owner(token: String, age_seconds := 0.0, owner_pid := -1) -> bool:
 	if _user_lock_path_is_link_or_file(USER_LOCK_PATH):
 		return false
 	var made := DirAccess.make_dir_absolute(ProjectSettings.globalize_path(USER_LOCK_PATH))
 	if made != OK and not _user_lock_exists():
 		return false
+	var pid := owner_pid if owner_pid >= 0 else OS.get_process_id() + 1
 	var owner := {
-		"pid": OS.get_process_id() + 1,
+		"pid": pid,
 		"time": Time.get_unix_time_from_system() - age_seconds,
 		"token": token,
 	}

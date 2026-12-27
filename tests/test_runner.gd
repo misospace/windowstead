@@ -1115,15 +1115,24 @@ func test_delivery_clamping(gs: Node) -> void:
 # ── Cross-process save lock (issue #608) ─────────────────────────────────────
 # Two instances sharing one user:// directory must not destroy each other's
 # saves: every writer takes a lock first, and a live foreign lock blocks the
-# write instead of racing it.
+# write instead of racing it. Lock freshness follows the owner pid's
+# liveness, not the clock (issue #618 review), so these tests pin fixture
+# pids through the liveness hook.
 
 ## The lock exists while the write runs and is gone once it returns.
 func test_save_lock(gs: Node) -> void:
 	print("")
 	print("--- save lock (issue #608) ---")
+	# Fixture locks name a foreign pid; the liveness probe decides
+	# freshness, so pin the default fixture pid (one past this process's)
+	# as alive and a second fixture pid as gone for the run (issue #618
+	# review).
+	gs._pid_alive_hook = func(pid: int) -> bool:
+		return pid == OS.get_process_id() + 1
 	_lock_is_held_during_the_write(gs)
 	_lock_is_reentrant(gs)
 	_live_foreign_lock_blocks_every_writer(gs)
+	_an_old_timestamp_never_reclaims_a_live_owner(gs)
 	_stale_foreign_lock_is_broken(gs)
 	_stale_readable_owner_lock_is_broken(gs)
 	_a_fresh_owner_keeps_a_stale_lock_alive(gs)
@@ -1244,9 +1253,34 @@ func _live_foreign_lock_blocks_every_writer(gs: Node) -> void:
 	_remove_suite_backup(backup_path)
 
 
+## Issue #618 review: elapsed time never reclaims a live in-flight writer. A
+## lock whose owner pid is alive keeps the write blocked however old the
+## owner's timestamp reads.
+func _an_old_timestamp_never_reclaims_a_live_owner(gs: Node) -> void:
+	_remove_user_lock()
+	gs.save_game(_base_save({"tick": 61}))
+	if not assert_true(FileAccess.file_exists(USER_SAVE_PATH),
+			"lock fixture: the colony save is on disk"):
+		return
+	var save_before := read_user_text(USER_SAVE_PATH)
+	# An hour-old owner timestamp, but the owner pid is alive: the probe says
+	# fresh, so the write is refused and the lock stays where it is.
+	assert_true(write_foreign_save_lock(3600.0),
+		"lock fixture: an old-timestamp live-owner lock is on disk")
+	assert_false(gs.save_game(_base_save({"tick": 99})),
+		"lock: the write refuses under a live owner however old the timestamp reads")
+	assert_eq(read_user_text(USER_SAVE_PATH), save_before,
+		"lock: the refused write leaves the save byte-identical")
+	assert_true(_user_lock_exists(),
+		"lock: the live foreign lock is untouched")
+	_remove_user_lock()
+
+
 ## A lock whose owner died is broken, so the write proceeds.
 func _stale_foreign_lock_is_broken(gs: Node) -> void:
-	assert_true(write_foreign_save_lock(120.0),
+	# The fixture pid is pinned gone by the suite's liveness hook, so the
+	# lock reads abandoned whatever its timestamp says (issue #618 review).
+	assert_true(write_foreign_save_lock(120.0, OS.get_process_id() + 2),
 		"lock fixture: an abandoned lock is on disk")
 	assert_true(gs.save_game(_base_save({"tick": 21})),
 		"lock: an abandoned foreign lock is broken and the write proceeds")
@@ -1262,7 +1296,7 @@ func _stale_foreign_lock_is_broken(gs: Node) -> void:
 func _stale_readable_owner_lock_is_broken(gs: Node) -> void:
 	_remove_user_lock()
 	gs.save_game(_base_save({"tick": 51}))
-	assert_true(write_save_lock_owner("stale-owner", 120.0),
+	assert_true(write_save_lock_owner("stale-owner", 120.0, OS.get_process_id() + 2),
 		"lock fixture: a lock with a stale owner is on disk")
 	var observed := {"owners": []}
 	var previous_hook: Callable = gs._save_game_hook
@@ -1291,7 +1325,9 @@ func _a_fresh_owner_keeps_a_stale_lock_alive(gs: Node) -> void:
 	_remove_user_lock()
 	gs.save_game(_base_save({"tick": 53}))
 	var save_before := read_user_text(USER_SAVE_PATH)
-	assert_true(write_save_lock_owner("stale-owner", 120.0),
+	# The stale owner's pid is pinned gone and the fresh owner's pinned
+	# alive by the suite's liveness hook (issue #618 review).
+	assert_true(write_save_lock_owner("stale-owner", 120.0, OS.get_process_id() + 2),
 		"lock fixture: a stale owner is on disk")
 	assert_true(write_save_lock_owner("fresh-owner"),
 		"lock fixture: a fresh owner is on disk")
