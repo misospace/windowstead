@@ -54,6 +54,7 @@ func run_tests() -> void:
 	flow_restore_write_failure_returns_empty()
 	flow_backup_pruning_avoids_quota_blocked_rotation()
 	flow_backup_save_preserves_existing_when_trimmed_payload_fails()
+	flow_stale_web_instance_cannot_overwrite_newer_save()
 	teardown()
 	restore_user_data(previous_user_data)
 
@@ -84,6 +85,12 @@ func setup() -> void:
 	_gs._local_storage_remover = func(key: String) -> void:
 		_ls.erase(key)
 
+func _reset_web_slot() -> void:
+	_ls.clear()
+	_gs._save_identity_bound = false
+	_gs._save_identity = ""
+	_gs._clear_pending_load()
+
 func teardown() -> void:
 	if _gs and is_instance_valid(_gs):
 		_gs.use_local_storage = _prior_use
@@ -97,7 +104,7 @@ func teardown() -> void:
 
 # 1) backup_save() persists the live save into the aggregated web-backup key.
 func flow_backup_creates_web_backup() -> void:
-	_ls.clear()
+	_reset_web_slot()
 	_gs.save_game(_valid_state(1))
 	var key: String = _gs.backup_save()
 	assert_true(not key.is_empty(), "web backup_save returns a non-empty key")
@@ -110,7 +117,7 @@ func flow_backup_creates_web_backup() -> void:
 
 # 2) list_backups() exposes web backups newest-first.
 func flow_list_backups_newest_first_web() -> void:
-	_ls.clear()
+	_reset_web_slot()
 	_gs._backup_counter = 0
 	_gs.save_game(_valid_state(1))
 	_gs.backup_save()
@@ -129,7 +136,7 @@ func flow_list_backups_newest_first_web() -> void:
 
 # 3) restore_backup() rewrites the live web save from the latest backup.
 func flow_restore_backup_web() -> void:
-	_ls.clear()
+	_reset_web_slot()
 	_gs._backup_counter = 0
 	_gs.save_game(_valid_state(10))
 	_gs.backup_save()
@@ -144,7 +151,7 @@ func flow_restore_backup_web() -> void:
 # must stay out of BACKUP_STORAGE_KEY/list_backups so it cannot evict or
 # displace the backup the restore reads.
 func flow_restore_snapshots_undo_web() -> void:
-	_ls.clear()
+	_reset_web_slot()
 	_gs._backup_counter = 0
 	_gs.save_game(_valid_state(10))
 	_gs.backup_save()
@@ -169,7 +176,7 @@ func flow_restore_snapshots_undo_web() -> void:
 
 # 3c) undo_restore_backup() is a no-op with empty result when no snapshot exists.
 func flow_undo_without_snapshot_returns_empty_web() -> void:
-	_ls.clear()
+	_reset_web_slot()
 	assert_false(_gs.has_restore_undo(), "no undo snapshot on a clear store")
 	assert_eq(_gs.undo_restore_backup(), "", "undo_restore_backup without a snapshot returns empty")
 
@@ -177,7 +184,7 @@ func flow_undo_without_snapshot_returns_empty_web() -> void:
 # snapshotting, leaving the live save and the backup set untouched
 # (issues #525, #595).
 func flow_restore_aborts_when_undo_snapshot_fails_web() -> void:
-	_ls.clear()
+	_reset_web_slot()
 	_gs._backup_counter = 0
 	_gs.save_game(_valid_state(8))
 	_gs.backup_save()
@@ -195,7 +202,7 @@ func flow_restore_aborts_when_undo_snapshot_fails_web() -> void:
 # 3e) restore_backup(key) restores a chosen backup; the pre-restore snapshot
 # does not displace the newest entry of list_backups (issue #525).
 func flow_restore_named_key_web() -> void:
-	_ls.clear()
+	_reset_web_slot()
 	_gs._backup_counter = 0
 	_gs.save_game(_valid_state(1))
 	var older: String = _gs.backup_save()
@@ -215,7 +222,7 @@ func flow_restore_named_key_web() -> void:
 # undo_restore_backup(). A swap-in reader that hands back an Array must
 # make the restore proceed unarmed, not crash (issue #525 review).
 func flow_restore_non_dictionary_live_read_web() -> void:
-	_ls.clear()
+	_reset_web_slot()
 	_gs._backup_counter = 0
 	_gs.save_game(_valid_state(10))
 	_gs.backup_save()
@@ -237,30 +244,34 @@ func flow_restore_non_dictionary_live_read_web() -> void:
 	assert_false(_gs.has_restore_undo(), "a non-Dictionary live read writes no snapshot")
 
 # 3g) a landed restore that arms nothing (no live save) must drop a
-# pre-existing undo slot so a stale snapshot cannot survive into a later
-# undo (issue #525 review).
+# pre-existing undo slot and its metadata. Foreign staging remains recoverable
+# but cannot overwrite the fresh restore without matching identity metadata.
 func flow_unarmed_restore_drops_stale_undo_web() -> void:
-	_ls.clear()
+	_reset_web_slot()
 	_gs._backup_counter = 0
 	_gs.save_game(_valid_state(10))
 	_gs.backup_save()
 	_gs.save_game(_valid_state(50))
 	assert_true(not _gs.snapshot_for_restore().is_empty(), "web undo slot seeded for the stale-slot flow")
+	_ls[GameState.UNDO_STAGE_KEY] = _ls[GameState.UNDO_SAVE_KEY]
+	assert_true(_ls.has(GameState.UNDO_STAGE_KEY), "fixture: a stale web staging slot is also present")
 	assert_true(_gs.has_restore_undo(), "web slot staged before the live save is removed")
 	_ls.erase(GameState.SAVE_KEY)
 	assert_true(_gs.has_restore_undo(), "the web slot survives removing only the live save")
 	var restored: String = _gs.restore_backup()
 	assert_true(not restored.is_empty(), "web restore lands with no live save but a stale slot")
 	assert_false(_gs.restore_is_pending(), "the stale-slot web restore arms nothing")
-	assert_false(_gs.has_restore_undo(), "a landed unarmed web restore drops the stale slot")
-	assert_eq(_gs.undo_restore_backup(), "", "no stale web snapshot is left to apply")
+	assert_true(_gs.has_restore_undo(), "a landed unarmed web restore preserves foreign staging")
+	assert_eq(_gs.undo_restore_backup(), "", "stale web staging cannot replace the fresh restore")
+	assert_true(_gs.has_restore_undo(), "the refused web staging remains recoverable")
+	_gs.clear_restore_undo()
 	assert_eq(int(_gs.load_game().get("tick", -1)), 10, "the restored backup survives the stale-slot cleanup")
 
 # 3h) a restore whose live-save write FAILS keeps the previous undo slot:
 # the new capture goes to the staging key and is only promoted after the
 # live write lands (issue #595).
 func flow_failed_restore_preserves_undo_slot_web() -> void:
-	_ls.clear()
+	_reset_web_slot()
 	_gs._backup_counter = 0
 	_gs.save_game(_valid_state(5))
 	var backup: String = _gs.backup_save()
@@ -295,7 +306,7 @@ func flow_failed_restore_preserves_undo_slot_web() -> void:
 # the restore replaced — and still arms the revert flag, so the load
 # gates can revert through it and undo_restore_backup() falls back to it.
 func flow_restore_landed_but_promotion_fails_web() -> void:
-	_ls.clear()
+	_reset_web_slot()
 	_gs._backup_counter = 0
 	_gs.save_game(_valid_state(5))
 	var backup: String = _gs.backup_save()
@@ -329,7 +340,7 @@ func flow_restore_landed_but_promotion_fails_web() -> void:
 # never drops a staging slot it did not write: a kept promotion-failure
 # capture survives it (issue #595 review).
 func flow_failed_restore_keeps_foreign_staging_capture_web() -> void:
-	_ls.clear()
+	_reset_web_slot()
 	_gs._backup_counter = 0
 	_gs.save_game(_valid_state(5))
 	var backup: String = _gs.backup_save()
@@ -364,7 +375,7 @@ func flow_failed_restore_keeps_foreign_staging_capture_web() -> void:
 # of the newest colony — so the kept capture moves to the undo key instead
 # (the promotion failure cleared it), and the undo snapshot is never displaced.
 func flow_failed_restore_moves_kept_capture_web() -> void:
-	_ls.clear()
+	_reset_web_slot()
 	_gs._backup_counter = 0
 	_gs.save_game(_valid_state(5))
 	var backup: String = _gs.backup_save()
@@ -404,7 +415,7 @@ func flow_failed_restore_moves_kept_capture_web() -> void:
 
 # 4) backup_save() prunes the oldest web backups beyond MAX_BACKUPS.
 func flow_backup_pruning_web() -> void:
-	_ls.clear()
+	_reset_web_slot()
 	# Zero-padding-free counters are only unique-per-second; resetting keeps
 	# created names strictly increasing within this flow so lexicographic
 	# newest-first ordering is deterministic without wall-clock delays.
@@ -420,7 +431,7 @@ func flow_backup_pruning_web() -> void:
 
 # 5) clear_game() removes the live save but leaves web backups restorable.
 func flow_clear_game_keeps_web_backups() -> void:
-	_ls.clear()
+	_reset_web_slot()
 	_gs._backup_counter = 0
 	_gs.save_game(_valid_state(7))
 	assert_true(not _gs.backup_save().is_empty(), "web backup created before clear_game")
@@ -444,7 +455,7 @@ func flow_clear_game_keeps_web_backups() -> void:
 # clear_game() it removes the live save and the undo slot and leaves web
 # backups restorable, but it must NOT touch SETTINGS_KEY.
 func flow_delete_live_save_keeps_web_backups() -> void:
-	_ls.clear()
+	_reset_web_slot()
 	_gs._backup_counter = 0
 	_ls[GameState.SETTINGS_KEY] = JSON.stringify({"dock_anchor": "bottom"})
 	_gs.save_game(_valid_state(7))
@@ -471,7 +482,7 @@ func flow_delete_live_save_keeps_web_backups() -> void:
 # failure and keeps every key — including the undo staging for the save
 # that is still live (issue #601).
 func flow_delete_live_save_removal_failure_keeps_everything() -> void:
-	_ls.clear()
+	_reset_web_slot()
 	_gs._backup_counter = 0
 	_gs.save_game(_valid_state(9))
 	assert_false(_gs.snapshot_for_restore().is_empty(), "web undo slot seeded before failed delete")
@@ -488,7 +499,7 @@ func flow_delete_live_save_removal_failure_keeps_everything() -> void:
 # snapshot it, and Delete Save is what clears it — a startup reset must
 # block instead of overwriting data that may still be recoverable.
 func flow_corrupt_payload_counts_as_live_save_web() -> void:
-	_ls.clear()
+	_reset_web_slot()
 	assert_false(_gs.has_live_save(), "an absent web slot is not a live save")
 	assert_eq(_gs.live_save_fingerprint(), "", "an absent web slot has no fingerprint")
 	_gs.save_game(_valid_state(1))
@@ -516,7 +527,7 @@ func flow_corrupt_payload_counts_as_live_save_web() -> void:
 # the potentially recoverable slot is never overwritten without an undo copy,
 # and Undo Restore re-applies the raw text verbatim.
 func flow_restore_stages_unparseable_live_payload_web() -> void:
-	_ls.clear()
+	_reset_web_slot()
 	_gs._backup_counter = 0
 	_gs.save_game(_valid_state(10))
 	var backup: String = _gs.backup_save()
@@ -540,7 +551,7 @@ func flow_restore_stages_unparseable_live_payload_web() -> void:
 # capture in the staging key, and reapply_failed_restore_capture() puts the
 # raw payload back verbatim (PR #599 review).
 func flow_failed_restore_reapplies_unparseable_capture_web() -> void:
-	_ls.clear()
+	_reset_web_slot()
 	_gs._backup_counter = 0
 	_gs.save_game(_valid_state(10))
 	var backup: String = _gs.backup_save()
@@ -562,13 +573,13 @@ func flow_failed_restore_reapplies_unparseable_capture_web() -> void:
 
 # 6) backup_save() is a no-op when there is no live save to back up.
 func flow_backup_skips_when_no_live_save() -> void:
-	_ls.clear()
+	_reset_web_slot()
 	assert_eq(_gs.backup_save(), "", "web backup_save with no live save returns empty")
 	assert_false(_ls.has(GameState.BACKUP_STORAGE_KEY), "web backup_save writes no storage key without a live save")
 
 # 7) backup_save() reports empty when the aggregated write fails.
 func flow_backup_write_failure_returns_empty() -> void:
-	_ls.clear()
+	_reset_web_slot()
 	_gs.save_game(_valid_state(4))
 	_fail_write_keys[GameState.BACKUP_STORAGE_KEY] = true
 	assert_eq(_gs.backup_save(), "", "web backup_save returns empty when the write fails")
@@ -576,7 +587,7 @@ func flow_backup_write_failure_returns_empty() -> void:
 
 # 8) restore_backup() reports empty when rewriting the live save fails.
 func flow_restore_write_failure_returns_empty() -> void:
-	_ls.clear()
+	_reset_web_slot()
 	_gs._backup_counter = 0
 	_gs.save_game(_valid_state(8))
 	_gs.backup_save()
@@ -592,7 +603,7 @@ func flow_restore_write_failure_returns_empty() -> void:
 # This is the deterministic regression for the write-before-prune order
 # fixed in issue #421.
 func flow_backup_pruning_avoids_quota_blocked_rotation() -> void:
-	_ls.clear()
+	_reset_web_slot()
 	_gs._backup_counter = 0
 	# Seed five snapshots with the original (always-succeed) writer.
 	for i in 5:
@@ -641,7 +652,7 @@ func flow_backup_pruning_avoids_quota_blocked_rotation() -> void:
 # previously stored backups must remain unchanged — no "delete some
 # entries first to make space" fallback (issue #421).
 func flow_backup_save_preserves_existing_when_trimmed_payload_fails() -> void:
-	_ls.clear()
+	_reset_web_slot()
 	_gs._backup_counter = 0
 	for i in 5:
 		_gs.save_game(_valid_state(i + 1))
@@ -674,6 +685,35 @@ func flow_backup_save_preserves_existing_when_trimmed_payload_fails() -> void:
 	# state, not any backup.
 	var loaded: Dictionary = _gs.load_game()
 	assert_eq(int(loaded.get("tick", -1)), 123, "SAVE_KEY still holds the post-failure live save")
+
+func flow_stale_web_instance_cannot_overwrite_newer_save() -> void:
+	_reset_web_slot()
+	var first = GameState.new()
+	var second = GameState.new()
+	for instance in [first, second]:
+		root.add_child(instance)
+		instance.use_local_storage = true
+		instance._local_storage_reader = _gs._local_storage_reader
+		instance._local_storage_writer = _gs._local_storage_writer
+		instance._local_storage_remover = _gs._local_storage_remover
+	assert_true(first.save_game(_valid_state(300)),
+		"fixture: the first web instance writes the initial save")
+	assert_false(first.load_game().is_empty(),
+		"fixture: the first web instance loads the initial save")
+	assert_false(second.load_game().is_empty(),
+		"fixture: the second web instance loads the same save")
+	assert_true(second.save_game(_valid_state(301)),
+		"the second web instance saves its newer colony")
+	var newer_payload := String(_ls[GameState.SAVE_KEY])
+	assert_false(first.save_game(_valid_state(302)),
+		"the stale web instance cannot overwrite the newer save")
+	assert_eq(String(_ls[GameState.SAVE_KEY]), newer_payload,
+		"the refused web write leaves the newer payload intact")
+	assert_true(second.save_game(_valid_state(303)),
+		"the web writer can save again after its own successful write")
+	first.free()
+	second.free()
+
 
 # ── Helpers ──────────────────────────────────────────────────────────────────
 

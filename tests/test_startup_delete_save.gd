@@ -248,7 +248,11 @@ func _deleted_save_unblocks_new_game_when_backup_fails() -> void:
 	game_state.save_game(_previous_colony_save())
 	var autoload_state := _autoload_game_state()
 	var previous_hook: Callable = autoload_state._copy_write_hook
-	autoload_state._copy_write_hook = func(_tmp_path: String, _content: String) -> bool: return false
+	var save_tmp := String(autoload_state._copy_tmp_path(String(autoload_state.SAVE_PATH))) + ".write"
+	autoload_state._copy_write_hook = func(tmp_path: String, content: String) -> bool:
+		if tmp_path == save_tmp:
+			return autoload_state._copy_write_impl(tmp_path, content)
+		return false
 
 	main.select_startup_anchor("bottom")
 	main._on_startup_new_game()

@@ -107,8 +107,24 @@ func run_tests() -> void:
 	await _identity_mismatch_bootstrap_keeps_restore_bookkeeping()
 	await _delete_save_cancels_under_a_foreign_lock()
 	await _restore_backup_cancels_under_a_foreign_lock()
+	await _stale_restore_confirmation_cannot_replace_newer_save()
 	await _an_old_timestamp_never_reclaims_a_live_owner()
 	await _a_dead_owner_lock_is_claimed()
+	await _stale_loaded_colony_cannot_overwrite_a_newer_save()
+	await _unbound_writer_cannot_overwrite_a_readable_save()
+	await _explicit_live_path_cannot_overwrite_a_newer_save()
+	await _empty_identity_never_authorizes_a_write()
+	await _blocked_persist_keeps_the_colony_open()
+	await _bootstrap_reports_refused_persist_without_overwrite()
+	await _rejected_load_keeps_running_colony_identity()
+	await _stale_loaded_colony_cannot_recreate_a_deleted_save()
+	await _undo_refuses_a_newer_cross_process_save()
+	await _manual_snapshot_undo_refuses_a_newer_cross_process_save()
+	await _restart_undo_refuses_a_newer_cross_process_save()
+	await _restart_undo_allows_matching_persistent_identity()
+	await _legacy_undo_slot_uses_capture_identity()
+	await _external_delete_after_restore_does_not_resurrect_undo()
+	await _remaining_staging_slot_does_not_inherit_consumed_identity()
 	await _a_second_breaker_never_removes_a_held_lock()
 	await _the_default_liveness_probe_answers_for_real_pids()
 	await _a_self_pid_lock_is_claimed_at_depth_zero()
@@ -364,6 +380,36 @@ func _restore_backup_cancels_under_a_foreign_lock() -> void:
 ## Issue #618 review (game_state.gd): elapsed time must never reclaim a live
 ## in-flight writer. A lock whose owner pid is alive keeps the save blocked
 ## however old its timestamp reads, and the save stays byte-identical.
+
+
+func _stale_restore_confirmation_cannot_replace_newer_save() -> void:
+	print("")
+	print("--- a stale restore confirmation cannot replace a newer save ---")
+	_reset_session("bottom")
+	if not _write_fixture_save(210):
+		return
+	var autoload_state := _autoload_game_state()
+	assert_true(not autoload_state.backup_save().is_empty(),
+		"fixture: a restore backup exists")
+	main._on_restore_backup_pressed()
+	assert_true(main.restore_confirm_panel.visible,
+		"fixture: the restore confirmation opened")
+	var other = load("res://scripts/game_state.gd").new()
+	assert_false(other.load_game().is_empty(),
+		"fixture: the other instance loads the warned save")
+	assert_true(other.save_game(_previous_colony_save(211)),
+		"fixture: the other instance writes a newer save")
+	var newer_text := read_user_text(SAVE_PATH)
+	main._confirm_restore_backup()
+	assert_eq(read_user_text(SAVE_PATH), newer_text,
+		"the stale confirmation leaves the newer save byte-identical")
+	assert_true(_events_mention("save changed while the confirmation was open"),
+		"the stale confirmation explains why nothing was restored")
+	assert_true(main._reset_gate_blocked,
+		"the stale confirmation latches persist off")
+	other.free()
+
+
 func _an_old_timestamp_never_reclaims_a_live_owner() -> void:
 	print("")
 	print("--- an old timestamp never reclaims a live owner (issue #618 review) ---")
@@ -402,12 +448,416 @@ func _a_dead_owner_lock_is_claimed() -> void:
 		"the claimed lock leaves nothing behind")
 
 
+func _stale_loaded_colony_cannot_overwrite_a_newer_save() -> void:
+	print("")
+	print("--- a stale loaded colony cannot overwrite a newer save (issue #608 review) ---")
+	_reset_session("bottom")
+	var seed = load("res://scripts/game_state.gd").new()
+	assert_true(seed.save_game(_previous_colony_save(150)),
+		"fixture: a separate instance writes the initial save")
+	seed.free()
+	var first = load("res://scripts/game_state.gd").new()
+	var second = load("res://scripts/game_state.gd").new()
+	assert_false(first.load_game().is_empty(),
+		"fixture: the first instance loads the initial save")
+	assert_false(second.load_game().is_empty(),
+		"fixture: the second instance loads the same save")
+	assert_true(second.save_game(_previous_colony_save(151)),
+		"the second instance saves its newer colony")
+	var newer_text := read_user_text(SAVE_PATH)
+
+	assert_false(first.save_game(_previous_colony_save(152)),
+		"the stale instance cannot overwrite the newer save")
+	assert_eq(read_user_text(SAVE_PATH), newer_text,
+		"the refused stale write leaves the newer save byte-identical")
+	assert_true(second.save_game(_previous_colony_save(153)),
+		"the writer can save again after its own successful write")
+	first.free()
+	second.free()
+
+
+func _unbound_writer_cannot_overwrite_a_readable_save() -> void:
+	print("")
+	print("--- an unbound writer cannot replace a readable live save ---")
+	_reset_session("bottom")
+	var seed = load("res://scripts/game_state.gd").new()
+	assert_true(seed.save_game(_previous_colony_save(147)),
+		"fixture: the seed writes the live save")
+	seed.free()
+	var before := read_user_text(SAVE_PATH)
+	var fresh = load("res://scripts/game_state.gd").new()
+	assert_false(fresh.save_game(_previous_colony_save(148)),
+		"a fresh unbound writer is refused")
+	assert_eq(read_user_text(SAVE_PATH), before,
+		"the refused unbound write leaves the live save intact")
+	fresh.free()
+
+
+func _explicit_live_path_cannot_overwrite_a_newer_save() -> void:
+	print("")
+	print("--- an explicit live path cannot overwrite a newer save ---")
+	_reset_session("bottom")
+	var seed = load("res://scripts/game_state.gd").new()
+	assert_true(seed.save_game(_previous_colony_save(154), SAVE_PATH),
+		"fixture: the seed writes through the explicit live path")
+	seed.free()
+	var first = load("res://scripts/game_state.gd").new()
+	var second = load("res://scripts/game_state.gd").new()
+	var alias_path := ProjectSettings.globalize_path(SAVE_PATH)
+	assert_false(first.load_game(alias_path).is_empty(),
+		"fixture: the first instance loads the absolute live-path alias")
+	assert_false(second.load_game(SAVE_PATH).is_empty(),
+		"fixture: the second instance loads the explicit live path")
+	assert_true(second.save_game(_previous_colony_save(155), SAVE_PATH),
+		"the second explicit-path writer saves")
+	var newer_text := read_user_text(SAVE_PATH)
+	assert_false(first.save_game(_previous_colony_save(156), alias_path),
+		"the stale absolute-path writer is refused")
+	assert_eq(read_user_text(SAVE_PATH), newer_text,
+		"the refused explicit-path write leaves the newer save intact")
+	first.free()
+	second.free()
+
+
+func _empty_identity_never_authorizes_a_write() -> void:
+	print("")
+	print("--- an unverifiable live identity fails closed ---")
+	var probe_script := GDScript.new()
+	probe_script.source_code = """
+extends "res://scripts/game_state.gd"
+var writes := 0
+var live_present := true
+func has_live_save() -> bool:
+	return live_present
+func live_save_identity() -> String:
+	return ""
+func has_restore_undo() -> bool:
+	return true
+func _write_text_file(_path: String, _payload: String) -> bool:
+	writes += 1
+	return true
+"""
+	assert_eq(probe_script.reload(), OK, "fixture: the unverifiable-state probe compiles")
+	var probe = probe_script.new()
+	probe.use_local_storage = false
+	assert_false(probe._save_game_impl(_previous_colony_save(157), SAVE_PATH),
+		"an unreadable live identity refuses a save")
+	assert_eq(probe.writes, 0, "the refused save never reaches the writer")
+	assert_false(probe.bind_reset_identity(""),
+		"an empty expected identity cannot bind over a live save")
+	probe._pending_load_identity = ""
+	probe._pending_load_identity_valid = true
+	assert_false(probe.confirm_loaded_save(),
+		"an unreadable current save rejects an empty pending identity")
+	probe.live_present = false
+	probe._pending_load_identity = ""
+	probe._pending_load_identity_valid = true
+	assert_false(probe.confirm_loaded_save(),
+		"an absent live save rejects an empty pending identity")
+	assert_true(probe._restore_identity_changed("user://windowstead-undo.save"),
+		"restore refuses when the live identity cannot be read")
+	probe.free()
+
+
+func _blocked_persist_keeps_the_colony_open() -> void:
+	print("")
+	print("--- a refused persist keeps the colony open ---")
+	_reset_session("bottom")
+	var probe = load("res://tests/startup_exit_probe.gd").new()
+	probe.state = _previous_colony_save(158)
+	probe.game_active = true
+	probe._reset_gate_blocked = true
+	probe._settings_save_pending = false
+	probe.exit_game()
+	assert_false(probe.quit_requested,
+		"a refused persist keeps the Exit path from quitting")
+	probe.free()
+
+
+func _bootstrap_reports_refused_persist_without_overwrite() -> void:
+	print("")
+	print("--- bootstrap reports a refused persist without overwriting ---")
+	_reset_session("bottom")
+	if not _write_fixture_save(170):
+		return
+	var autoload_state := _autoload_game_state()
+	var replacement := _previous_colony_save(171)
+	assert_true(game_state.save_game(replacement),
+		"fixture: another instance writes a replacement")
+	var replacement_text := read_user_text(SAVE_PATH)
+	write_user_text(USER_UNDO_PATH, replacement_text)
+	autoload_state._restore_pending = true
+	assert_false(main.bootstrap_state(),
+		"bootstrap returns false when the identity guard refuses its write")
+	assert_eq(read_user_text(SAVE_PATH), replacement_text,
+		"the refused bootstrap leaves the replacement byte-identical")
+	assert_true(main._reset_gate_blocked,
+		"the refused bootstrap latches persist off")
+	assert_true(autoload_state.restore_is_pending(),
+		"the refused bootstrap preserves restore bookkeeping")
+	assert_eq(read_user_text(USER_UNDO_PATH), replacement_text,
+		"the refused bootstrap preserves the undo slot")
+
+
+func _rejected_load_keeps_running_colony_identity() -> void:
+	print("")
+	print("--- a compatibility-rejected load keeps the running colony identity ---")
+	_reset_session("bottom")
+	if not _write_fixture_save(160):
+		return
+	assert_true(main.load_saved_game(), "fixture: the running colony loads")
+	var incompatible := _previous_colony_save(161)
+	incompatible["tiles"] = _tiles(100)
+	var validation: Dictionary = game_state.validate_save_schema(incompatible)
+	assert_true(bool(validation.get("valid", false)),
+		"fixture: the replacement is schema-valid")
+	assert_false(main.is_save_compatible(incompatible),
+		"fixture: the replacement fails the layout compatibility gate")
+	assert_true(game_state.save_game(incompatible),
+		"fixture: another instance writes the incompatible save")
+	var rejected_text := read_user_text(SAVE_PATH)
+	assert_false(main.load_saved_game(),
+		"the incompatible load is rejected")
+	assert_eq(read_user_text(SAVE_PATH), rejected_text,
+		"the rejected load leaves the replacement intact")
+	var autoload_state := _autoload_game_state()
+	assert_false(autoload_state.save_game(_previous_colony_save(160)),
+		"the old running colony cannot overwrite the rejected save")
+	assert_eq(read_user_text(SAVE_PATH), rejected_text,
+		"the refused post-rejection save leaves the replacement intact")
+	autoload_state._save_identity_bound = false
+	autoload_state._save_identity = ""
+	assert_false(main.load_saved_game(),
+		"an unbound rejection is also refused")
+	assert_false(autoload_state.save_game(_previous_colony_save(160)),
+		"an unbound rejected colony cannot claim the replacement identity")
+	assert_eq(read_user_text(SAVE_PATH), rejected_text,
+		"the unbound rejection leaves the replacement intact")
+
+
+func _stale_loaded_colony_cannot_recreate_a_deleted_save() -> void:
+	print("")
+	print("--- a stale loaded colony cannot recreate a deleted save ---")
+	_reset_session("bottom")
+	var seed = load("res://scripts/game_state.gd").new()
+	assert_true(seed.save_game(_previous_colony_save(175)),
+		"fixture: a separate instance writes the initial save")
+	seed.free()
+	var first = load("res://scripts/game_state.gd").new()
+	var second = load("res://scripts/game_state.gd").new()
+	assert_false(first.load_game().is_empty(),
+		"fixture: the first instance loads the initial save")
+	assert_false(second.load_game().is_empty(),
+		"fixture: the second instance loads the initial save")
+	assert_true(second.delete_live_save(second.live_save_identity()),
+		"the second instance deletes the live save")
+	assert_false(FileAccess.file_exists(SAVE_PATH),
+		"fixture: the live save is absent after deletion")
+	assert_false(first.save_game(_previous_colony_save(176)),
+		"the stale instance cannot recreate an externally deleted save")
+	assert_false(FileAccess.file_exists(SAVE_PATH),
+		"the refused stale write leaves the live save absent")
+	first.free()
+	second.free()
+
+
+func _undo_refuses_a_newer_cross_process_save() -> void:
+	print("")
+	print("--- undo refuses a newer cross-process save ---")
+	_reset_session("bottom")
+	if not _write_fixture_save(180):
+		return
+	var autoload_state := _autoload_game_state()
+	assert_true(not autoload_state.backup_save().is_empty(),
+		"fixture: a backup exists for restore")
+	assert_true(autoload_state.save_game(_previous_colony_save(181)),
+		"fixture: the live colony advances before restore")
+	assert_true(not autoload_state.restore_backup().is_empty(),
+		"fixture: restore lands and arms undo")
+	var other = load("res://scripts/game_state.gd").new()
+	assert_false(other.load_game().is_empty(),
+		"fixture: the other instance loads the restored save")
+	assert_true(other.save_game(_previous_colony_save(182)),
+		"fixture: another instance writes after restore")
+	var newer_text := read_user_text(SAVE_PATH)
+	assert_eq(autoload_state.undo_restore_backup(), "",
+		"undo refuses to replace the newer save")
+	assert_eq(read_user_text(SAVE_PATH), newer_text,
+		"the refused undo leaves the newer save byte-identical")
+	assert_true(autoload_state.has_restore_undo(),
+		"the refused undo preserves its recovery slot")
+	other.free()
+
+
+func _manual_snapshot_undo_refuses_a_newer_cross_process_save() -> void:
+	print("")
+	print("--- a manual snapshot undo refuses a newer cross-process save ---")
+	_reset_session("bottom")
+	if not _write_fixture_save(190):
+		return
+	var autoload_state := _autoload_game_state()
+	assert_true(not autoload_state.snapshot_for_restore().is_empty(),
+		"fixture: a manual undo snapshot exists")
+	var other = load("res://scripts/game_state.gd").new()
+	assert_false(other.load_game().is_empty(),
+		"fixture: the other instance loads the snapshot save")
+	assert_true(other.save_game(_previous_colony_save(191)),
+		"fixture: another instance writes after the snapshot")
+	var newer_text := read_user_text(SAVE_PATH)
+	assert_eq(autoload_state.undo_restore_backup(), "",
+		"manual snapshot undo refuses a newer live save")
+	assert_eq(read_user_text(SAVE_PATH), newer_text,
+		"the refused manual undo leaves the newer save byte-identical")
+	assert_true(autoload_state.has_restore_undo(),
+		"the refused manual undo preserves its recovery slot")
+	other.free()
+
+
+func _restart_undo_refuses_a_newer_cross_process_save() -> void:
+	print("")
+	print("--- a fresh instance undo refuses a newer cross-process save ---")
+	_reset_session("bottom")
+	if not _write_fixture_save(200):
+		return
+	var autoload_state := _autoload_game_state()
+	assert_true(not autoload_state.snapshot_for_restore().is_empty(),
+		"fixture: a persistent undo snapshot exists")
+	var fresh = load("res://scripts/game_state.gd").new()
+	assert_false(fresh.load_game().is_empty(),
+		"fixture: a fresh instance loads the current save")
+	var other = load("res://scripts/game_state.gd").new()
+	assert_false(other.load_game().is_empty(),
+		"fixture: the other instance loads before writing")
+	assert_true(other.save_game(_previous_colony_save(201)),
+		"fixture: another instance writes after the snapshot")
+	var newer_text := read_user_text(SAVE_PATH)
+	assert_eq(fresh.undo_restore_backup(), "",
+		"persistent metadata refuses undo over the newer save")
+	assert_eq(read_user_text(SAVE_PATH), newer_text,
+		"the refused restart undo leaves the newer save byte-identical")
+	assert_true(fresh.has_restore_undo(),
+		"the refused restart undo preserves its recovery slot")
+	fresh.free()
+	other.free()
+
+
+func _restart_undo_allows_matching_persistent_identity() -> void:
+	print("")
+	print("--- a fresh instance undo allows a matching persistent identity ---")
+	_reset_session("bottom")
+	if not _write_fixture_save(202):
+		return
+	var autoload_state := _autoload_game_state()
+	assert_true(not autoload_state.snapshot_for_restore().is_empty(),
+		"fixture: a persistent undo snapshot exists")
+	var fresh = load("res://scripts/game_state.gd").new()
+	assert_false(fresh.load_game().is_empty(),
+		"fixture: a fresh instance loads the matching save")
+	assert_eq(fresh.undo_restore_backup(), GameStateScript.UNDO_SAVE_PATH,
+		"matching persistent metadata allows recovery")
+	assert_eq(int(fresh.load_game().get("tick", -1)), 202,
+		"the recovered save is loadable")
+	assert_false(FileAccess.file_exists(GameStateScript.UNDO_IDENTITY_PATH),
+		"consuming the recovery slot removes its metadata")
+	fresh.free()
+
+
 ## Issue #618 review (the replacement-directory race): a second stale breaker
 ## that inspected the same abandoned lock must never remove a replacement
 ## directory a new owner won in the meantime. Acting on its earlier
 ## inspection, the second breaker claims the directory the first breaker now
 ## holds, finds the first breaker's owner file, and gives the lock up — the
 ## directory and its owner file are never removed.
+
+
+func _legacy_undo_slot_uses_capture_identity() -> void:
+	print("")
+	print("--- a legacy undo slot uses its capture identity ---")
+	_reset_session("bottom")
+	if not _write_fixture_save(202):
+		return
+	var autoload_state := _autoload_game_state()
+	assert_true(not autoload_state.snapshot_for_restore().is_empty(),
+		"fixture: a legacy undo slot is created")
+	assert_eq(DirAccess.remove_absolute(ProjectSettings.globalize_path(
+			GameStateScript.UNDO_IDENTITY_PATH)), OK,
+		"fixture: the sidecar is removed to simulate a legacy slot")
+	assert_eq(autoload_state.undo_restore_backup(), GameStateScript.UNDO_SAVE_PATH,
+		"legacy undo proceeds when the capture matches the live save")
+	assert_eq(int(autoload_state.load_game().get("tick", -1)), 202,
+		"legacy undo restores the captured colony")
+
+
+func _external_delete_after_restore_does_not_resurrect_undo() -> void:
+	print("")
+	print("--- external deletion after restore does not resurrect undo ---")
+	_reset_session("bottom")
+	if not _write_fixture_save(203):
+		return
+	var autoload_state := _autoload_game_state()
+	var backup: String = autoload_state.backup_save()
+	assert_true(not backup.is_empty(), "fixture: a restore backup exists")
+	assert_true(autoload_state.save_game(_previous_colony_save(204)),
+		"fixture: the live colony advances after backup")
+	assert_true(not autoload_state.restore_backup(backup).is_empty(),
+		"fixture: the restore lands and arms undo")
+	assert_eq(DirAccess.remove_absolute(ProjectSettings.globalize_path(SAVE_PATH)), OK,
+		"fixture: another actor removes the live save outside Delete Save")
+	assert_false(FileAccess.file_exists(SAVE_PATH),
+		"fixture: the live save is absent before undo")
+	assert_eq(autoload_state.undo_restore_backup(), "",
+		"undo refuses to resurrect an externally deleted post-restore save")
+	assert_false(FileAccess.file_exists(SAVE_PATH),
+		"the refused undo leaves the live save absent")
+	assert_true(autoload_state.has_restore_undo(),
+		"the refused undo preserves its recovery slot")
+	autoload_state.clear_restore_undo()
+
+
+func _remaining_staging_slot_does_not_inherit_consumed_identity() -> void:
+	print("")
+	print("--- a remaining staging slot does not inherit consumed identity ---")
+	_reset_session("bottom")
+	if not _write_fixture_save(220):
+		return
+	var autoload_state := _autoload_game_state()
+	var backup: String = autoload_state.backup_save()
+	assert_true(not backup.is_empty(), "fixture: the fresh restore backup exists")
+	write_user_text(String(autoload_state.UNDO_STAGE_PATH),
+		JSON.stringify(_previous_colony_save(222)))
+	assert_eq(DirAccess.remove_absolute(ProjectSettings.globalize_path(SAVE_PATH)), OK,
+		"fixture: the live save is absent for an unarmed restore")
+	assert_true(not autoload_state.restore_backup().is_empty(),
+		"fixture: the unarmed restore lands")
+	assert_true(FileAccess.file_exists(String(autoload_state.UNDO_STAGE_PATH)),
+		"fixture: foreign staging survives the unarmed restore")
+	assert_true(not autoload_state.snapshot_for_restore().is_empty(),
+		"fixture: a fresh undo slot is created")
+	autoload_state._restore_metadata_remove_hook = func() -> bool: return false
+	assert_eq(autoload_state.undo_restore_backup(), "",
+		"failed metadata cleanup consumes no recovery slot")
+	assert_true(FileAccess.file_exists(String(autoload_state.UNDO_SAVE_PATH)),
+		"the fresh undo slot survives the failed cleanup")
+	assert_true(autoload_state._restore_metadata_invalid,
+		"failed metadata removal latches the current identity guard off")
+	var fresh := GameStateScript.new()
+	fresh.use_local_storage = false
+	assert_false(fresh.load_game().is_empty(), "a fresh instance loads the unchanged live save")
+	assert_eq(fresh.undo_restore_backup(), GameStateScript.UNDO_SAVE_PATH,
+		"a fresh instance can safely retry the first undo")
+	assert_eq(fresh.undo_restore_backup(), "",
+		"a fresh instance cannot reuse stale metadata for the second undo")
+	assert_eq(int(fresh.load_game().get("tick", -1)), 220,
+		"the stale second undo leaves the fresh restore intact")
+	assert_true(FileAccess.file_exists(String(fresh.UNDO_STAGE_PATH)),
+		"the refused second undo preserves foreign staging")
+	fresh.clear_restore_undo()
+	fresh.free()
+	autoload_state._restore_metadata_remove_hook = Callable(autoload_state,
+		"_remove_restore_identity_metadata_impl")
+	autoload_state.clear_restore_undo()
+
+
 func _a_second_breaker_never_removes_a_held_lock() -> void:
 	print("")
 	print("--- a second breaker never removes a held lock (issue #618 review) ---")
@@ -669,9 +1119,14 @@ func _autoload_game_state() -> Node:
 ## Write the colony save a flow starts from and prove it landed: a blocked
 ## fixture write would make the flow's byte comparisons vacuous.
 func _write_fixture_save(tick_value: int) -> bool:
-	game_state.save_game(_previous_colony_save(tick_value))
-	return assert_true(FileAccess.file_exists(SAVE_PATH),
+	var saved := assert_true(game_state.save_game(_previous_colony_save(tick_value)),
+		"fixture: the colony save was written")
+	var exists := assert_true(FileAccess.file_exists(SAVE_PATH),
 		"fixture: the colony save is on disk")
+	var loaded: Dictionary = _autoload_game_state().load_game()
+	var bound := assert_false(loaded.is_empty(),
+		"fixture: the autoload loads the colony save")
+	return saved and exists and bound
 
 
 ## A fresh bottom-docked session with nothing on disk. The foreign lock is
@@ -687,6 +1142,7 @@ func _reset_session(anchor: String) -> void:
 	_autoload_game_state().clear_restore_pending()
 	_remove_user_lock()
 	game_state.clear_game()
+	_autoload_game_state().clear_game()
 	_delete_suite_backups()
 
 

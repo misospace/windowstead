@@ -133,6 +133,9 @@ const USER_UNDO_PATH := "user://windowstead-undo.save"
 ## Mirrors GameState.UNDO_STAGE_PATH (scripts/game_state.gd): the transient
 ## pre-restore staging slot (issue #595).
 const USER_UNDO_STAGE_PATH := "user://windowstead-undo-stage.save"
+## Mirrors GameState.UNDO_IDENTITY_PATH (scripts/game_state.gd): persistent
+## identity guard metadata for the restore recovery slots.
+const USER_UNDO_IDENTITY_PATH := "user://windowstead-undo-identity.json"
 ## Mirrors GameState.SAVE_LOCK_PATH (scripts/game_state.gd): the cross-process
 ## save lock directory (issue #608).
 const USER_LOCK_PATH := "user://windowstead.save.lock"
@@ -163,6 +166,7 @@ func capture_user_data(backups_stashed := false) -> Dictionary:
 		"settings": _capture_user_file_text(USER_SETTINGS_PATH),
 		"undo": _capture_user_file_text(USER_UNDO_PATH),
 		"undo_stage": _capture_user_file_text(USER_UNDO_STAGE_PATH),
+		"undo_identity": _capture_user_file_text(USER_UNDO_IDENTITY_PATH),
 		"lock": _capture_user_lock_owner(),
 		"backups": backups,
 	}
@@ -250,7 +254,7 @@ func restore_user_data(captured: Dictionary) -> void:
 		_remove_pending_snapshot()
 
 
-## Restore the four tri-state player files and the save lock,
+## Restore the five tri-state player files and the save lock,
 ## and leave backups exactly as they are on disk — no rewrite of captured
 ## ones, no deletion of root ones. Suites
 ## that stash backups for the run own their byte-exact return and must not let
@@ -267,12 +271,12 @@ func restore_non_backup_user_data(captured: Dictionary) -> void:
 ## True when every captured slot could be put back by restore_user_data():
 ## a null slot (exists but unreadable) can never be written back, so a suite
 ## that resets user:// must refuse to run rather than delete such a file for
-## good (PR #599 review). Checks the four file slots and every captured
+## good (PR #599 review). Checks the five file slots and every captured
 ## backup. The save lock (issue #608) is not part of this
 ## check: an unreadable lock is left in place by the restore, so nothing is
 ## lost and the run can continue.
 func capture_is_restorable(captured: Dictionary) -> bool:
-	for key in ["save", "settings", "undo", "undo_stage"]:
+	for key in ["save", "settings", "undo", "undo_stage", "undo_identity"]:
 		if typeof(captured.get(key, null)) == TYPE_NIL:
 			return false
 	var backups: Dictionary = captured.get("backups", {})
@@ -319,7 +323,7 @@ func _apply_user_data_snapshot(snapshot: Dictionary) -> void:
 ## from the snapshot's tri-state values; backups are left to the caller
 ## that owns them.
 func _apply_non_backup_user_data(snapshot: Dictionary) -> void:
-	for key in ["save", "settings", "undo", "undo_stage"]:
+	for key in ["save", "settings", "undo", "undo_stage", "undo_identity"]:
 		# A journal written before the undo slot existed has no "undo" key;
 		# null means "leave the path alone" so recovery never deletes it.
 		var capture: Variant = snapshot.get(key, null)
@@ -330,6 +334,8 @@ func _apply_non_backup_user_data(snapshot: Dictionary) -> void:
 			path = USER_UNDO_PATH
 		elif key == "undo_stage":
 			path = USER_UNDO_STAGE_PATH
+		elif key == "undo_identity":
+			path = USER_UNDO_IDENTITY_PATH
 		if typeof(capture) == TYPE_STRING:
 			if _restore_path_is_link_or_dir(path):
 				print("restore note: %s is a link or a directory; leaving it in place" % path)
@@ -451,7 +457,9 @@ func _recover_pending_user_data(path := "") -> void:
 	# still pass the guard.
 	if (journal.has("undo") and not _is_journal_capture_value(journal["undo"])) \
 			or (journal.has("undo_stage")
-					and not _is_journal_capture_value(journal["undo_stage"])):
+					and not _is_journal_capture_value(journal["undo_stage"])) \
+			or (journal.has("undo_identity")
+					and not _is_journal_capture_value(journal["undo_identity"])):
 		print("warning: pending user-data journal is malformed; ignoring it")
 		return
 	# The save lock slot (issue #608) follows the same rule: a journal

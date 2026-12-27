@@ -1425,7 +1425,10 @@ func _failed_write_releases_the_lock(gs: Node) -> void:
 func _web_branch_needs_no_lock(gs: Node) -> void:
 	var prior_use_local_storage: bool = gs.use_local_storage
 	var prior_writer: Callable = gs._local_storage_writer
+	var prior_identity_bound: bool = gs._save_identity_bound
+	var prior_identity: String = gs._save_identity
 	var written := {"value": false}
+	gs._save_identity_bound = false
 	gs.use_local_storage = true
 	gs._local_storage_writer = func(_key: String, _payload: String) -> bool:
 		written["value"] = true
@@ -1437,6 +1440,8 @@ func _web_branch_needs_no_lock(gs: Node) -> void:
 		"lock: the web branch creates no lock directory")
 	gs.use_local_storage = prior_use_local_storage
 	gs._local_storage_writer = prior_writer
+	gs._save_identity_bound = prior_identity_bound
+	gs._save_identity = prior_identity
 
 
 ## Remove a backup file this suite created.

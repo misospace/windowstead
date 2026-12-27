@@ -12,6 +12,8 @@ const BACKUP_STORAGE_KEY := "windowstead-save-v2-backups"
 const BACKUP_PREFIX := "windowstead-backup-"
 const SAVE_PATH := "user://windowstead.save"
 const SAVE_VERSION := 2
+## Sentinel for a failed load that did not establish a save owner.
+const UNBOUND_SAVE_IDENTITY := "__windowstead_unbound_save__"
 
 # Cross-process save lock (issue #608). Desktop Godot exposes no
 # compare-and-swap and no advisory file lock, so two instances sharing one
@@ -42,6 +44,8 @@ const MAX_BACKUPS := 5
 # never evict the backup that same restore is about to read.
 const UNDO_SAVE_KEY := "windowstead-save-v2-undo"
 const UNDO_SAVE_PATH := "user://windowstead-undo.save"
+const UNDO_IDENTITY_KEY := "windowstead-save-v2-undo-identity"
+const UNDO_IDENTITY_PATH := "user://windowstead-undo-identity.json"
 
 # Staging slot for the pre-restore snapshot (issue #595). restore_backup()
 # writes the live save here FIRST and only promotes it into UNDO_SAVE_*
@@ -160,11 +164,19 @@ var _backup_counter := 0
 # (undo_restore_backup). While set, main.gd's load gates treat a rejection as
 # "the restore failed" and revert the disk from the undo snapshot (issue #525).
 var _restore_pending := false
+var _restore_metadata_invalid := false
+var _save_identity := ""
+var _save_identity_bound := false
+var _pending_load_identity := ""
+var _pending_load_identity_valid := false
+var _save_write_receipts: Array[Dictionary] = []
 var _delete_staging_counter := 0
 
 # Test seam for the final unlink in _remove_verified_save(); forces an unlink
 # failure no portable filesystem trick can reproduce (PR #599 review).
 var _delete_remove_hook: Callable = Callable(self, "_delete_remove_impl")
+
+var _restore_metadata_remove_hook: Callable = Callable(self, "_remove_restore_identity_metadata_impl")
 
 # Staging path left holding the verified save when an unlink failed with the
 # live path vacated and no safe rollback; "" otherwise (PR #599 review).
@@ -326,12 +338,21 @@ func _local_storage_remove(key: String) -> void:
 func _write_text_file(path: String, payload: String) -> bool:
 	if path.is_empty():
 		return false
-	var file := FileAccess.open(path, FileAccess.WRITE)
-	if file == null:
-		# Disk full, permission denied, unwritable path, sandbox, etc.
+	var tmp_path := _copy_tmp_path(path) + ".write"
+	var written := bool(_copy_write_hook.call(tmp_path, payload))
+	var verified := false
+	if written and FileAccess.file_exists(tmp_path):
+		var verify := FileAccess.open(tmp_path, FileAccess.READ)
+		if verify:
+			verified = verify.get_as_text() == payload
+			verify.close()
+	if not verified:
+		_remove_if_exists(tmp_path)
 		return false
-	file.store_string(payload)
-	return true
+	if _replace_text_file(tmp_path, path):
+		return true
+	_remove_if_exists(tmp_path)
+	return false
 
 ## Returns the parsed JSON from a file, or null when missing/empty/unreadable.
 func _read_json_file(path: String) -> Variant:
@@ -661,7 +682,15 @@ func _new_save_lock_token() -> String:
 func save_game(data: Dictionary, path: String = "") -> bool:
 	if not _acquire_save_lock_for_write():
 		return false
+	var receipt := {"identity": "", "valid": false}
+	_save_write_receipts.append(receipt)
 	var written := _save_game_locked(data, path)
+	_save_write_receipts.pop_back()
+	if written and _is_live_save_path(path):
+		if bool(receipt.get("valid", false)):
+			_bind_save_identity(String(receipt.get("identity", "")))
+		else:
+			_bind_current_save_identity()
 	release_save_lock()
 	return written
 
@@ -669,27 +698,179 @@ func _save_game_locked(data: Dictionary, path: String = "") -> bool:
 	return _save_game_hook.call(data, path)
 
 func _save_game_impl(data: Dictionary, path: String = "") -> bool:
+	if _is_live_save_path(path):
+		var current_identity := live_save_identity()
+		if has_live_save() and (current_identity.is_empty() or not _save_identity_bound \
+				or current_identity != _save_identity):
+			return false
+		if _save_identity_bound and current_identity != _save_identity:
+			return false
 	var target_path := path if not path.is_empty() else SAVE_PATH
 	var payload := JSON.stringify(data)
+	var written := false
 	if use_local_storage:
-		return bool(_local_storage_writer.call(local_storage_key_for_path(path), payload))
-	return _write_text_file(target_path, payload)
+		written = bool(_local_storage_writer.call(local_storage_key_for_path(path), payload))
+	else:
+		written = _write_text_file(target_path, payload)
+	if written and _is_live_save_path(path):
+		var identity := _identity_for_payload(payload, target_path)
+		if identity.is_empty():
+			return false
+		if _save_write_receipts.is_empty():
+			_bind_save_identity(identity)
+		else:
+			var receipt: Dictionary = _save_write_receipts.back()
+			receipt["identity"] = identity
+			receipt["valid"] = not identity.is_empty()
+	return written
 
-func load_game(path: String = "") -> Dictionary:
-	# Desktop + web share this loader, but the web (localStorage) branch
-	# previously skipped validate_save_schema() and migrate_save(). Issue
-	# #313 brings it in line with the desktop lifecycle so corrupt, hand-
-	# edited, or pre-migration web saves are rejected or upgraded instead
-	# of loaded raw.
+func load_game(path: String = "", bind_identity: bool = true) -> Dictionary:
+	_clear_pending_load()
 	var target_path := path if not path.is_empty() else SAVE_PATH
+	var lock_held := false
+	if not use_local_storage and _is_live_save_path(path):
+		if not _acquire_save_lock_for_write():
+			return {}
+		lock_held = true
+	var loaded: Dictionary = {}
+	var identity := ""
 	if use_local_storage:
-		# A non-Dictionary hook read degrades to a fresh start through the shared pipeline (#557).
 		var stored: Variant = _local_storage_reader.call(local_storage_key_for_path(path))
-		return _validate_and_apply_save(stored)
-	var parsed: Variant = _read_json_file(target_path)
-	if not parsed is Dictionary:
+		if path.is_empty():
+			identity = _web_identity_from_payload(stored)
+		loaded = _validate_and_apply_save(stored)
+	else:
+		var parsed: Variant = null
+		if _is_live_save_path(path):
+			var read := _read_json_file_with_identity(target_path)
+			parsed = read.get("data")
+			identity = String(read.get("identity", ""))
+		else:
+			parsed = _read_json_file(target_path)
+		if parsed is Dictionary:
+			loaded = _validate_and_apply_save(parsed)
+	if lock_held:
+		release_save_lock()
+	if not loaded.is_empty() and _is_live_save_path(path):
+		if identity.is_empty() and not use_local_storage:
+			identity = _save_identity_at(target_path)
+		if bind_identity:
+			_bind_save_identity(identity)
+		else:
+			_pending_load_identity = identity
+			_pending_load_identity_valid = true
+	return loaded
+
+func _read_json_file_with_identity(path: String) -> Dictionary:
+	if not FileAccess.file_exists(path):
+		return {"data": null, "identity": ""}
+	var file := FileAccess.open(path, FileAccess.READ)
+	if not file:
+		return {"data": null, "identity": _save_identity_at(path)}
+	var text := file.get_as_text()
+	if text.strip_edges().is_empty():
+		return {"data": null, "identity": _save_identity_at(path)}
+	var parsed: Variant = JSON.parse_string(text)
+	return {"data": parsed, "identity": _save_identity_at(path)}
+
+func _is_live_save_path(path: String) -> bool:
+	if path.is_empty():
+		return true
+	if use_local_storage:
+		return false
+	return ProjectSettings.globalize_path(path).simplify_path() \
+		== ProjectSettings.globalize_path(SAVE_PATH).simplify_path()
+
+func _identity_for_payload(payload: String, target_path: String) -> String:
+	if not use_local_storage:
+		return _save_identity_at(target_path)
+	var json := JSON.new()
+	if json.parse(payload) == OK and json.get_data() is Dictionary:
+		return JSON.stringify(json.get_data())
+	return payload
+
+func _web_identity_from_payload(payload: Variant) -> String:
+	if _web_save_payload_absent(payload):
+		return ""
+	return payload if payload is String else JSON.stringify(payload)
+
+func _bind_save_identity(identity: String) -> void:
+	_save_identity = identity
+	_save_identity_bound = true
+
+func _bind_current_save_identity() -> void:
+	_bind_save_identity(live_save_identity())
+
+func bind_reset_identity(expected_identity: String) -> bool:
+	var current_identity := live_save_identity()
+	if has_live_save() and (current_identity.is_empty() or expected_identity.is_empty()):
+		return false
+	if current_identity != expected_identity:
+		return false
+	_bind_save_identity(expected_identity)
+	return true
+
+func _clear_pending_load() -> void:
+	_pending_load_identity = ""
+	_pending_load_identity_valid = false
+
+func confirm_loaded_save() -> bool:
+	if not _pending_load_identity_valid:
+		return false
+	var current_identity := live_save_identity()
+	if _pending_load_identity.is_empty() \
+			or (has_live_save() and current_identity.is_empty()) \
+			or current_identity != _pending_load_identity:
+		_clear_pending_load()
+		if not _save_identity_bound:
+			_bind_save_identity(UNBOUND_SAVE_IDENTITY)
+		return false
+	_bind_save_identity(_pending_load_identity)
+	_clear_pending_load()
+	return true
+
+func reject_loaded_save() -> void:
+	_clear_pending_load()
+	if not _save_identity_bound:
+		_bind_save_identity(UNBOUND_SAVE_IDENTITY)
+
+func _read_restore_identity_metadata() -> Dictionary:
+	var payload: Variant = null
+	if use_local_storage:
+		payload = _read_storage_payload(UNDO_IDENTITY_KEY)
+	else:
+		payload = _read_json_file(UNDO_IDENTITY_PATH)
+	if not payload is Dictionary or not payload.has("identity") \
+			or not (payload["identity"] is String):
 		return {}
-	return _validate_and_apply_save(parsed)
+	return payload
+
+func _remove_restore_identity_metadata() -> bool:
+	return bool(_restore_metadata_remove_hook.call())
+
+func _remove_restore_identity_metadata_impl() -> bool:
+	if use_local_storage:
+		_local_storage_remover.call(UNDO_IDENTITY_KEY)
+		return not _restore_metadata_present()
+	if FileAccess.file_exists(UNDO_IDENTITY_PATH):
+		return DirAccess.remove_absolute(ProjectSettings.globalize_path(UNDO_IDENTITY_PATH)) == OK \
+			and not FileAccess.file_exists(UNDO_IDENTITY_PATH)
+	return true
+
+func _set_restore_identity(identity: String) -> void:
+	if not has_restore_undo():
+		_restore_metadata_invalid = not _remove_restore_identity_metadata()
+		return
+	var payload := JSON.stringify({"identity": identity})
+	var written := false
+	if use_local_storage:
+		written = bool(_local_storage_writer.call(UNDO_IDENTITY_KEY, payload))
+	else:
+		written = _write_text_file(UNDO_IDENTITY_PATH, payload)
+	_restore_metadata_invalid = not written
+	if not written:
+		_remove_restore_identity_metadata()
+
 
 # Shared post-load pipeline used by both the desktop and web load paths
 # (issue #313). Returns {} when the save fails schema validation so the
@@ -1185,6 +1366,7 @@ func clear_game() -> void:
 	if not _acquire_save_lock_for_write():
 		return
 	_clear_game_locked()
+	_bind_save_identity("")
 	release_save_lock()
 
 func _clear_game_locked() -> void:
@@ -1219,6 +1401,8 @@ func delete_live_save(expected_identity: String) -> bool:
 	if not _acquire_save_lock_for_write():
 		return false
 	var deleted := _delete_live_save_locked(expected_identity)
+	if deleted:
+		_bind_current_save_identity()
 	release_save_lock()
 	return deleted
 
@@ -1342,10 +1526,26 @@ func _copy_file(src_path: String, dst_path: String) -> bool:
 	# here, so no failure path can leave a ".tmp_" sibling behind. The
 	# ".old" staged sibling is different: it persists until a later copy
 	# targets this destination again, which only an explicit backup or
-	# restore action does — saves and autosaves write their destination
-	# directly via _write_text_file() (issue #534 review).
+	# restore action does — direct text writes use their own temp/rename path
+	# and preserve staged recovery siblings (issue #534 review).
 	_remove_if_exists(tmp_path)
 	return false
+
+func _replace_text_file(tmp_path: String, dst_path: String) -> bool:
+	var staged_path := _copy_stale_path(dst_path)
+	if not _os_has_feature_hook.call("windows") or not FileAccess.file_exists(dst_path):
+		return _rename_hook.call(tmp_path, dst_path) == OK
+	var recovery_path := staged_path
+	if FileAccess.file_exists(recovery_path):
+		_delete_staging_counter += 1
+		recovery_path = "%s.write-%d-%d" % [staged_path, Time.get_ticks_msec(), _delete_staging_counter]
+	if _rename_hook.call(dst_path, recovery_path) != OK:
+		return false
+	if _rename_hook.call(tmp_path, dst_path) != OK:
+		_rename_hook.call(recovery_path, dst_path)
+		return false
+	_remove_if_exists(recovery_path)
+	return true
 
 # Replaces `dst_path` with the verified temp file at `tmp_path`.
 # On POSIX one rename(2) replaces an existing destination atomically, so
@@ -1364,8 +1564,7 @@ func _copy_file(src_path: String, dst_path: String) -> bool:
 # manually until a later copy supersedes them. Only the explicit
 # backup/restore actions reach this code — Restore, New Game, and a
 # dock-orientation change — and each replaces the destination's bytes
-# on purpose; desktop saves and autosaves go through _write_text_file()
-# and never close that recovery window (issue #534 review).
+# on purpose; direct text writes use a separate recovery-preserving replace path.
 func _replace_file(tmp_path: String, dst_path: String) -> bool:
 	var staged_path := _copy_stale_path(dst_path)
 	if not _os_has_feature_hook.call("windows") or not FileAccess.file_exists(dst_path):
@@ -1398,17 +1597,20 @@ func _replace_file(tmp_path: String, dst_path: String) -> bool:
 # (issue #526). flush() before close is belt-and-braces: close flushes too,
 # but flush surfaces the intent of "bytes are on the OS before rename".
 func _copy_write_impl(tmp_path: String, content: String) -> bool:
+	var remove_result := DirAccess.remove_absolute(ProjectSettings.globalize_path(tmp_path))
+	if remove_result != OK and FileAccess.file_exists(tmp_path):
+		return false
 	var dst := FileAccess.open(tmp_path, FileAccess.WRITE)
 	if not dst:
 		return false
-	dst.store_string(content)
+	var stored := dst.store_string(content)
 	dst.flush()
 	# flush() is void in Godot 4; get_error() is how a disk-full write
 	# actually surfaces. Checked before close so the error state from the
 	# flush is captured.
 	var err := dst.get_error()
 	dst.close()
-	return err == OK
+	return stored and err == OK
 
 # The temp file lives next to the destination (same filesystem, so the
 # rename never crosses devices) and is named ".tmp_<dst name>", so a
@@ -1698,6 +1900,10 @@ func restore_backup(path: String = "") -> String:
 	if not _acquire_save_lock_for_write():
 		return ""
 	var restored := _restore_backup_locked(path)
+	if not restored.is_empty():
+		_bind_current_save_identity()
+		if restore_is_pending():
+			_set_restore_identity(_save_identity)
 	release_save_lock()
 	return restored
 
@@ -1741,10 +1947,12 @@ func _restore_backup_locked(path: String = "") -> String:
 			staged = bool(_local_storage_writer.call(UNDO_STAGE_KEY, staged_json))
 			if not staged:
 				return ""
+			_set_restore_identity(live_save_identity())
 	elif FileAccess.file_exists(SAVE_PATH):
 		staged = _copy_file(SAVE_PATH, UNDO_STAGE_PATH)
 		if not staged:
 			return ""
+		_set_restore_identity(live_save_identity())
 	var restored := ""
 	if use_local_storage:
 		var payloads := _load_web_backups()
@@ -1773,6 +1981,7 @@ func _restore_backup_locked(path: String = "") -> String:
 		if staged and not kept_stage.is_empty() and _undo_slot_empty():
 			_write_undo_payload(kept_stage)
 		_restore_pending = false
+		_set_restore_identity(live_save_identity())
 		return ""
 	# Only a restore that landed AND published the pre-restore capture can
 	# be reverted; a no-live-save restore arms nothing. A landed restore
@@ -1812,6 +2021,8 @@ func snapshot_for_restore() -> String:
 	if not _acquire_save_lock_for_write():
 		return ""
 	var snapshot := _snapshot_for_restore_locked()
+	if not snapshot.is_empty():
+		_set_restore_identity(live_save_identity())
 	release_save_lock()
 	return snapshot
 
@@ -1863,10 +2074,80 @@ func has_restore_undo() -> bool:
 ## This only rewrites the disk/storage side. A session with a running
 ## in-memory colony must reload the save afterwards (or exit), or its next
 ## persist overwrites the undo (issue #525).
+func _restore_slot_present(slot: String) -> bool:
+	if use_local_storage:
+		return not _web_save_payload_absent(_local_storage_reader.call(slot))
+	return FileAccess.file_exists(slot)
+
+func _restore_undo_slot(for_reapply: bool = false) -> String:
+	var undo_slot := UNDO_SAVE_KEY if use_local_storage else UNDO_SAVE_PATH
+	var stage_slot := UNDO_STAGE_KEY if use_local_storage else UNDO_STAGE_PATH
+	if for_reapply:
+		return stage_slot if _restore_slot_present(stage_slot) else ""
+	if _restore_slot_present(undo_slot):
+		return undo_slot
+	if _restore_slot_present(stage_slot):
+		return stage_slot
+	return ""
+
+func _restore_capture_identity(slot: String) -> String:
+	if slot.is_empty():
+		return ""
+	if use_local_storage:
+		var payload: Variant = _local_storage_reader.call(slot)
+		if _web_save_payload_absent(payload):
+			return ""
+		if payload is Dictionary and payload.size() == 1 \
+				and payload.has(UNDO_RAW_PAYLOAD_KEY) \
+				and payload[UNDO_RAW_PAYLOAD_KEY] is String:
+			return String(payload[UNDO_RAW_PAYLOAD_KEY])
+		return payload if payload is String else JSON.stringify(payload)
+	return _save_identity_at(slot)
+
+func _restore_metadata_present() -> bool:
+	if use_local_storage:
+		return not _web_save_payload_absent(_local_storage_reader.call(UNDO_IDENTITY_KEY))
+	return FileAccess.file_exists(UNDO_IDENTITY_PATH)
+
+func _restore_identity_changed(source: String = "", allow_missing_live: bool = false) -> bool:
+	if source.is_empty() or not has_restore_undo():
+		return false
+	var metadata := _read_restore_identity_metadata()
+	var metadata_present := _restore_metadata_present()
+	if metadata_present and _restore_metadata_invalid:
+		return true
+	var expected_live := ""
+	if metadata_present:
+		if metadata.is_empty() or not metadata.has("identity") \
+				or not (metadata["identity"] is String):
+			return true
+		expected_live = String(metadata["identity"])
+	else:
+		expected_live = _restore_capture_identity(source)
+		if expected_live.is_empty():
+			return true
+	if not has_live_save():
+		return not (allow_missing_live and expected_live.is_empty())
+	var current_identity := live_save_identity()
+	if current_identity.is_empty():
+		return true
+	return current_identity != expected_live
+
 func undo_restore_backup() -> String:
 	if not _acquire_save_lock_for_write():
 		return ""
+	var source := _restore_undo_slot()
+	var stage_slot := UNDO_STAGE_KEY if use_local_storage else UNDO_STAGE_PATH
+	if _restore_identity_changed(source, source == stage_slot):
+		release_save_lock()
+		return ""
+	_restore_metadata_invalid = not _remove_restore_identity_metadata()
+	if _restore_metadata_invalid:
+		release_save_lock()
+		return ""
 	var slot := _undo_restore_backup_locked()
+	if not slot.is_empty():
+		_bind_current_save_identity()
 	release_save_lock()
 	return slot
 
@@ -1915,7 +2196,16 @@ func clear_restore_pending() -> void:
 func reapply_failed_restore_capture() -> String:
 	if not _acquire_save_lock_for_write():
 		return ""
+	if _restore_identity_changed(_restore_undo_slot(true), true):
+		release_save_lock()
+		return ""
+	_restore_metadata_invalid = not _remove_restore_identity_metadata()
+	if _restore_metadata_invalid:
+		release_save_lock()
+		return ""
 	var slot := _reapply_failed_restore_capture_locked()
+	if not slot.is_empty():
+		_bind_current_save_identity()
 	release_save_lock()
 	return slot
 
@@ -1950,12 +2240,14 @@ func clear_restore_undo() -> void:
 func _clear_restore_undo_locked() -> void:
 	_clear_undo_slot()
 	_discard_undo_staging()
+	_restore_metadata_invalid = not _remove_restore_identity_metadata()
 
 func _clear_undo_slot() -> void:
 	if use_local_storage:
 		_local_storage_remover.call(UNDO_SAVE_KEY)
 	if FileAccess.file_exists(UNDO_SAVE_PATH):
 		DirAccess.remove_absolute(ProjectSettings.globalize_path(UNDO_SAVE_PATH))
+	_remove_restore_identity_metadata()
 
 ## Drops the pre-restore staging slot (issue #595) without touching the
 ## undo slot or the live save. restore_backup() calls it only once a
@@ -1968,6 +2260,7 @@ func _discard_undo_staging() -> void:
 		_local_storage_remover.call(UNDO_STAGE_KEY)
 	if FileAccess.file_exists(UNDO_STAGE_PATH):
 		DirAccess.remove_absolute(ProjectSettings.globalize_path(UNDO_STAGE_PATH))
+	_remove_restore_identity_metadata()
 
 ## Reads the capture currently sitting in the staging slot, or {} when there
 ## is none. restore_backup() reads this BEFORE overwriting the slot, so a

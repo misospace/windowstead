@@ -63,9 +63,11 @@ func run_tests() -> void:
 	flow_write_text_file_returns_false_for_unwritable_path(gs)
 	flow_save_game_returns_false_when_write_fails(gs)
 	flow_save_game_returns_true_on_successful_write(gs)
+	flow_atomic_save_preserves_destination(gs)
 	flow_second_save_click_retries_after_failure()
 	flow_startup_exit_never_touches_save()
 	await flow_initialized_colony_flushes_on_exit()
+	await flow_settings_failure_keeps_exit_open()
 	flow_both_guards_reject_non_dictionary_resources()
 	await flow_cold_load_failure_notice_reaches_drawer()
 	await flow_cold_restore_rejection_notices_reach_drawer()
@@ -146,6 +148,27 @@ func flow_save_game_returns_true_on_successful_write(gs: Node) -> void:
 # dirty flag only clears on a successful write, so a forced save always
 # re-invokes GameState.save_game.
 # ---------------------------------------------------------------------------
+
+func flow_atomic_save_preserves_destination(gs: Node) -> void:
+	print("\n=== Flow 5b: a partial save write preserves the destination ===")
+	gs.use_local_storage = false
+	gs.clear_game()
+	assert_true(gs.save_game({"tick": 1}), "fixture: the original save lands")
+	var before := read_user_text(String(gs.SAVE_PATH))
+	var previous_hook: Callable = gs._copy_write_hook
+	gs._copy_write_hook = func(tmp_path: String, content: String) -> bool:
+		var file := FileAccess.open(tmp_path, FileAccess.WRITE)
+		if file == null:
+			return false
+		file.store_string(content.substr(0, 3))
+		file.close()
+		return true
+	var saved: bool = gs.save_game({"tick": 2})
+	gs._copy_write_hook = previous_hook
+	assert_false(saved, "the partial save is reported as failed")
+	assert_eq(read_user_text(String(gs.SAVE_PATH)), before,
+		"the partial save leaves the original bytes intact")
+
 
 func flow_second_save_click_retries_after_failure() -> void:
 	print("\n=== Flow 6: second forced Save re-attempts after a failed write ===")
@@ -301,6 +324,7 @@ func flow_initialized_colony_flushes_on_exit() -> void:
 		return true
 
 	var main: Node = load("res://scenes/main.tscn").instantiate()
+	main.set_script(_startup_exit_probe_script())
 	root.add_child(main)
 	await process_frame
 	# The colony tick timer would interleave debounced writes with the
@@ -412,6 +436,52 @@ func flow_initialized_colony_flushes_on_exit() -> void:
 # then silently skip its exit flush. Both guards reject every non-Dictionary
 # shape, including a missing key and an explicit null.
 # ---------------------------------------------------------------------------
+
+func flow_settings_failure_keeps_exit_open() -> void:
+	print("\n=== Flow 8b: settings-only failure keeps Exit open ===")
+	var gs = root.get_node("GameState")
+	var previous_local: bool = gs.use_local_storage
+	var previous_writer: Callable = gs._local_storage_writer
+	var previous_reader: Callable = gs._local_storage_reader
+	var previous_save_hook: Callable = gs._save_game_hook
+	var previous_identity_bound: bool = gs._save_identity_bound
+	var previous_identity: String = gs._save_identity
+	var writes := {}
+	var save_calls := {}
+	gs._save_identity_bound = false
+	gs._save_identity = ""
+	gs.use_local_storage = true
+	gs._local_storage_reader = func(_key: String) -> Variant:
+		return {}
+	gs._local_storage_writer = func(key: String, _payload: String) -> bool:
+		writes[key] = true
+		return key != gs.SETTINGS_KEY
+	gs._save_game_hook = func(data: Dictionary, path: String) -> bool:
+		save_calls["called"] = true
+		return gs._save_game_impl(data, path)
+	var main: Node = load("res://scenes/main.tscn").instantiate()
+	main.set_script(_startup_exit_probe_script())
+	root.add_child(main)
+	await process_frame
+	main.tick_timer.stop()
+	main.state = {"tick": 0, "resources": {}, "events": []}
+	main.game_active = true
+	main._settings_save_pending = true
+	assert_true(main.has_persistable_colony(), "fixture: the settings-only colony is persistable")
+	assert_false(main._reset_gate_blocked, "fixture: the settings-only reset gate is clear")
+	main.exit_game()
+	assert_true(writes.has(gs.SETTINGS_KEY), "the settings write was attempted")
+	assert_true(save_calls.has("called"), "fixture: persist reached GameState")
+	assert_true(writes.has(gs.SAVE_KEY), "the colony write still succeeded")
+	assert_false(main.quit_requested, "a settings-only failure prevents quit")
+	main.free()
+	gs.use_local_storage = previous_local
+	gs._local_storage_writer = previous_writer
+	gs._local_storage_reader = previous_reader
+	gs._save_game_hook = previous_save_hook
+	gs._save_identity_bound = previous_identity_bound
+	gs._save_identity = previous_identity
+
 
 func flow_both_guards_reject_non_dictionary_resources() -> void:
 	print("\n=== Flow 9: load gate and persist guard both reject non-Dictionary resources ===")

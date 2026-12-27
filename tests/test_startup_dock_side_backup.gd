@@ -328,6 +328,7 @@ func _orientation_change_backs_up_existing_save() -> void:
 	print("--- startup orientation change backs up the existing save (issue #515) ---")
 	_reset_session("bottom")
 	game_state.save_game(_previous_colony_save())
+	_autoload_game_state().load_game()
 	if not assert_true(FileAccess.file_exists(SAVE_PATH), "fixture: save on disk"):
 		return
 	assert_eq(game_state.list_backups().size(), 0, "fixture: no backups yet")
@@ -374,6 +375,7 @@ func _bootstrapped_colony_locks_further_orientation_changes() -> void:
 	print("--- bootstrapped colony locks further orientation changes (issue #515) ---")
 	_reset_session("bottom")
 	game_state.save_game(_previous_colony_save())
+	_autoload_game_state().load_game()
 
 	if not assert_true(_isolate_foreign_backups(),
 			"foreign backups are quarantined before the backup-creating action"):
@@ -434,6 +436,7 @@ func _same_family_change_leaves_save_alone() -> void:
 	print("--- same-family startup change leaves the save alone (issue #515) ---")
 	_reset_session("left")
 	game_state.save_game(_previous_colony_save())
+	_autoload_game_state().load_game()
 	var save_before := read_user_text(SAVE_PATH)
 
 	_select_dock_option(DOCK_OPTION_RIGHT)
@@ -455,6 +458,7 @@ func _new_game_backs_up_and_surfaces_notice() -> void:
 	print("--- new game backs up and surfaces the notice (issue #515) ---")
 	_reset_session("bottom")
 	game_state.save_game(_previous_colony_save())
+	_autoload_game_state().load_game()
 
 	main.select_startup_anchor("bottom")
 	if not assert_true(_isolate_foreign_backups(),
@@ -803,6 +807,7 @@ func _bootstrap_refuses_a_save_replaced_during_the_build() -> void:
 	replacement["tick"] = PREVIOUS_TICK + 11
 	game_state.save_game(replacement)
 	var replacement_text := read_user_text(SAVE_PATH)
+	_autoload_game_state().load_game()
 
 	assert_false(main.bootstrap_state(bound_identity),
 		"a save replaced during the build cancels the force-persist")
@@ -2588,6 +2593,7 @@ func _reset_session(anchor: String) -> void:
 	main.game_active = false
 	main._reset_gate_blocked = false
 	game_state.clear_game()
+	_autoload_game_state().clear_game()
 	_delete_suite_backups()
 
 
