@@ -933,9 +933,7 @@ func apply_loaded_dock_anchor(loaded: Dictionary) -> void:
 	apply_dock_position()
 	build_world()
 
-const RESET_BIND_NONE := "reset-bind-none-sentinel"
-
-func bootstrap_state(expected_identity: String = RESET_BIND_NONE) -> bool:
+func bootstrap_state(expected_identity: Variant = null) -> bool:
 	# A reset that proceeds ends any #594 block: the fresh colony is the save.
 	_reset_gate_blocked = false
 	# A fresh colony must not inherit the previous colony's restore
@@ -984,8 +982,10 @@ func bootstrap_state(expected_identity: String = RESET_BIND_NONE) -> bool:
 	# and keep persist() latched instead of overwriting an un-backupped save.
 	# On web this check and the persist below are one synchronous sequence no
 	# other tab can split; the desktop cross-process window would need an OS
-	# lock (issue #608).
-	if expected_identity != RESET_BIND_NONE \
+	# lock (issue #608). Null means no identity was passed;
+	# live_save_identity() always returns a String, so no real identity can
+	# equal null (PR #625 review).
+	if expected_identity != null \
 			and GameState.live_save_identity() != expected_identity:
 		state = {}
 		_reset_gate_blocked = true
