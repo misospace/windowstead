@@ -103,6 +103,8 @@ func run_tests() -> void:
 	await _blocked_new_game_latches_persist_off()
 	await _dock_change_cancels_under_a_foreign_lock()
 	await _dock_change_cancels_and_reverts_when_bootstrap_fails()
+	await _dock_change_recovers_a_stranded_save()
+	await _dock_change_blocks_when_stranded_save_recovery_fails()
 	await _bootstrap_refuses_under_a_foreign_lock()
 	await _blocked_bootstrap_keeps_the_undo_slot()
 	await _identity_mismatch_bootstrap_keeps_restore_bookkeeping()
@@ -288,6 +290,85 @@ func _dock_change_cancels_and_reverts_when_bootstrap_fails() -> void:
 		"the cancelled dock change reverts the layout")
 	assert_eq(read_user_text(SAVE_PATH), save_before,
 		"the cancelled dock change leaves the save byte-identical")
+
+
+## Issue #618 review: a cross-family dock change must retry the startup
+## sweep under its own lock. A writer that crashed after moving the live
+## save aside strands the colony in a staging sibling; the gate adopts it,
+## backs it up, and bootstraps the new orientation instead of creating a
+## colony over an un-backable stranded save.
+func _dock_change_recovers_a_stranded_save() -> void:
+	print("")
+	print("--- dock change recovers a save stranded by a crashed writer (issue #618 review) ---")
+	_reset_session("bottom")
+	var autoload_state := _autoload_game_state()
+	var stray := String(autoload_state._copy_stale_path(SAVE_PATH))
+	var previous_save := JSON.stringify(_previous_colony_save(301))
+	var stray_file := FileAccess.open(stray, FileAccess.WRITE)
+	if not assert_not_null(stray_file, "fixture: the stranded staging sibling can be written"):
+		return
+	stray_file.store_string(previous_save)
+	stray_file.close()
+	assert_false(FileAccess.file_exists(SAVE_PATH),
+		"fixture: the live save is absent while the sibling holds the colony")
+
+	_select_dock_option(DOCK_OPTION_RIGHT)
+	await process_frame
+
+	assert_true(FileAccess.file_exists(SAVE_PATH),
+		"the dock change leaves the fresh colony on disk")
+	var persisted: Dictionary = {}
+	var parsed: Variant = JSON.parse_string(read_user_text(SAVE_PATH))
+	if parsed is Dictionary:
+		persisted = parsed
+	assert_eq(int(persisted.get("tick", -1)), 0,
+		"the fresh colony, not the stranded one, is persisted after the change")
+	var backups: Array[String] = autoload_state.list_backups()
+	assert_eq(backups.size(), 1, "the dock change leaves exactly one backup of the stranded save")
+	if backups.size() == 1:
+		assert_eq(read_user_text(backups[0]), previous_save,
+			"the backup holds the stranded colony, not the fresh one")
+	assert_false(FileAccess.file_exists(stray),
+		"the adoption consumed the staging sibling")
+
+
+## Issue #618 review: when the dock gate's retry cannot move the stranded
+## save onto the absent path, the change must block like a failed backup
+## instead of bootstrapping a new colony over the stranded sibling.
+func _dock_change_blocks_when_stranded_save_recovery_fails() -> void:
+	print("")
+	print("--- dock change blocks when the stranded save cannot be recovered (issue #618 review) ---")
+	_reset_session("bottom")
+	var autoload_state := _autoload_game_state()
+	var stray := String(autoload_state._copy_stale_path(SAVE_PATH))
+	var previous_save := JSON.stringify(_previous_colony_save(302))
+	var stray_file := FileAccess.open(stray, FileAccess.WRITE)
+	if not assert_not_null(stray_file, "fixture: the stranded staging sibling can be written"):
+		return
+	stray_file.store_string(previous_save)
+	stray_file.close()
+	var previous_rename: Callable = autoload_state._rename_hook
+	autoload_state._rename_hook = func(from_path: String, to_path: String) -> int:
+		if from_path == stray and to_path == SAVE_PATH:
+			return ERR_FILE_CANT_WRITE
+		return autoload_state._rename_file(from_path, to_path)
+
+	_select_dock_option(DOCK_OPTION_RIGHT)
+	await process_frame
+	autoload_state._rename_hook = previous_rename
+
+	assert_true(_events_mention("could not be recovered"),
+		"the blocked dock change names the recovery failure")
+	assert_eq(main.dock_side_option.selected, DOCK_OPTION_BOTTOM,
+		"the blocked dock change reverts the dropdown")
+	assert_eq(String(main.settings.get("dock_anchor", "")), "bottom",
+		"the blocked dock change persists no new dock anchor")
+	assert_false(FileAccess.file_exists(SAVE_PATH),
+		"the blocked dock change writes no fresh colony over the absent save")
+	assert_true(FileAccess.file_exists(stray),
+		"the stranded sibling is left in place, not overwritten")
+	assert_eq(autoload_state.list_backups().size(), 0,
+		"the blocked dock change takes no backup of a save it could not recover")
 
 
 ## bootstrap_state() verifies the save identity and then persists the fresh

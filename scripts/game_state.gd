@@ -1713,6 +1713,21 @@ func recover_stranded_staging_files() -> Array[String]:
 	release_save_lock()
 	return adopted
 
+## True when a stranded sibling for `destination` is still on disk while the
+## destination itself is absent: the sweep recognized the sibling but could
+## not move it (or never ran), so the destination's bytes exist nowhere else.
+## A caller that would reset the destination must block on this instead of
+## treating the absent destination as a first run (issue #618 review).
+func has_unrecovered_stray(destination: String) -> bool:
+	if use_local_storage:
+		return false
+	if FileAccess.file_exists(destination):
+		return false
+	for stray_path: String in _list_recovery_strays():
+		if _recovery_stray_destination(stray_path) == destination:
+			return true
+	return false
+
 ## Lists the dot-prefixed staging siblings in user:// root that hold a
 ## previous destination's bytes: ".tmp_<name>.old" and its
 ## ".old.write-<ticks>-<counter>" variant. The ".tmp_<name>.write-<pid>-<serial>"
