@@ -105,6 +105,7 @@ func run_tests() -> void:
 	await _bootstrap_refuses_under_a_foreign_lock()
 	await _blocked_bootstrap_keeps_the_undo_slot()
 	await _identity_mismatch_bootstrap_keeps_restore_bookkeeping()
+	await _failed_bootstrap_preserves_the_in_memory_colony()
 	await _delete_save_cancels_under_a_foreign_lock()
 	await _restore_backup_cancels_under_a_foreign_lock()
 	await _stale_restore_confirmation_cannot_replace_newer_save()
@@ -329,6 +330,36 @@ func _identity_mismatch_bootstrap_keeps_restore_bookkeeping() -> void:
 
 	autoload_state.clear_restore_pending()
 	game_state.clear_restore_undo()
+
+
+## A bootstrap that fails must preserve the colony already in memory, so a
+## cancelled reset never destroys unsaved progress (PR #618 review).
+func _failed_bootstrap_preserves_the_in_memory_colony() -> void:
+	print("")
+	print("--- a failed bootstrap preserves the in-memory colony (PR #618 review) ---")
+	_reset_session("bottom")
+	if not _write_fixture_save(142):
+		return
+	var in_memory_colony := {
+		"tick": 100,
+		"resources": {"wood": 50, "stone": 30, "food": 20},
+		"workers": [],
+		"tiles": [],
+	}
+	main.state = in_memory_colony
+	var foreign_lock_created := write_foreign_save_lock()
+	if not assert_true(foreign_lock_created,
+			"fixture: a foreign lock is on disk"):
+		return
+
+	assert_false(main.bootstrap_state(game_state.live_save_identity()),
+		"the blocked bootstrap fails")
+	assert_eq(main.state, in_memory_colony,
+		"the failed bootstrap preserves the in-memory colony")
+	assert_true(main.has_persistable_colony(),
+		"the failed bootstrap leaves a persistable colony in memory")
+
+	_remove_user_lock()
 
 
 ## The Delete Save confirmation binds to the save it warned about and then

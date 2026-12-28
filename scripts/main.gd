@@ -1054,12 +1054,14 @@ func bootstrap_state(expected_identity: String = RESET_BIND_NONE) -> bool:
 	# (issue #608). The verify-then-persist pair below is the part that
 	# must be atomic, and it takes the lock for itself.
 	_bootstrap_recovery_path = ""
+	var previous_state := state
+	var previous_dirty := sim.dirty
 	_bootstrap_state_build()
 	if not GameState._acquire_save_lock_for_write():
 		# The lock could not be taken, so another instance may be writing
 		# the same save: the fresh colony is discarded rather than
 		# persisted over it.
-		state = {}
+		_restore_bootstrapped_session(previous_state, previous_dirty)
 		if expected_identity != RESET_BIND_NONE:
 			# Same shape as the identity-mismatch path below: the reset is
 			# blocked, so persist() stays latched off.
@@ -1076,7 +1078,7 @@ func bootstrap_state(expected_identity: String = RESET_BIND_NONE) -> bool:
 		# un-backupped save. On web this check and the persist below are one
 		# synchronous sequence no other tab can split; on desktop the save
 		# lock keeps them atomic (issue #608).
-		state = {}
+		_restore_bootstrapped_session(previous_state, previous_dirty)
 		_reset_gate_blocked = true
 		apply_orientation_lock_ui()
 	else:
@@ -1089,11 +1091,18 @@ func bootstrap_state(expected_identity: String = RESET_BIND_NONE) -> bool:
 			GameState.clear_restore_undo()
 		else:
 			_bootstrap_recovery_path = GameState.text_recovery_path(GameState.SAVE_PATH)
-			state = {}
+			_restore_bootstrapped_session(previous_state, previous_dirty)
 			_reset_gate_blocked = true
 		apply_orientation_lock_ui()
 	GameState.release_save_lock()
 	return persisted
+
+## A bootstrap that could not land must leave the session as it found it, so a
+## cancelled reset never destroys unsaved progress (PR #618 review).
+func _restore_bootstrapped_session(previous_state: Dictionary, previous_dirty: bool) -> void:
+	state = previous_state
+	sim.dirty = previous_dirty
+	apply_priority_order()
 
 ## The fresh colony a bootstrap seeds. Runs without the save lock: only the
 ## identity check and the persist that follows it are a critical section.

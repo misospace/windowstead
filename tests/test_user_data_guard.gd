@@ -502,12 +502,12 @@ func _unreadable_capture_refuses_reset() -> void:
 	print("--- a null capture is not restorable (PR #599 review) ---")
 	var restorable := {
 		"save": "SAVE", "settings": "", "undo": false, "undo_stage": "STAGE",
-		"undo_identity": "IDENTITY",
+		"undo_identity": "IDENTITY", "undo_txn": false,
 		"backups": {"user://windowstead-backup-x.save": "B"},
 	}
 	assert_true(capture_is_restorable(restorable),
 		"absent, zero-byte, and readable captures are restorable")
-	for slot in ["save", "settings", "undo", "undo_stage", "undo_identity"]:
+	for slot in ["save", "settings", "undo", "undo_stage", "undo_identity", "undo_txn"]:
 		var snapshot: Dictionary = restorable.duplicate(true)
 		snapshot[slot] = null
 		assert_false(capture_is_restorable(snapshot),
