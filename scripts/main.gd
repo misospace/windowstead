@@ -391,6 +391,11 @@ func _new_game_backup_gate() -> Dictionary:
 		_reset_gate_blocked = true
 		notice = "New Game cancelled: another Windowstead instance is writing the save, so nothing was changed. Close the other instance or try again in a moment."
 	else:
+		# A crashed writer can strand the live save in a staging sibling while
+		# this instance skipped the startup sweep because the writer held the
+		# lock; retry recovery under the lock so the gate never sees a false
+		# "no save" and resets over a stranded colony (issue #618 review).
+		GameState.recover_stranded_staging_files()
 		# An empty backup_save() also means "no prior save". Presence and
 		# identity are separate observations and a writer can land between
 		# them, so either one seeing a save makes an empty backup a failed
