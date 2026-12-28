@@ -75,6 +75,7 @@ func run_tests() -> void:
 	flow_text_double_failure_surfaces_recovery_path(gs)
 	flow_save_failure_notice_names_stranded_recovery()
 	flow_new_game_double_failure_notice_names_stranded_recovery()
+	flow_preserving_text_write_arms(gs)
 	restore_user_data(previous_user_data)
 
 
@@ -1059,3 +1060,67 @@ func _events_contain(events: Array, needle: String) -> bool:
 		if String(entry.get("text", "")).contains(needle):
 			return true
 	return false
+
+# ---------------------------------------------------------------------------
+# Flow 16: the preserving text write arms (issue #618 review)
+# ---------------------------------------------------------------------------
+# _write_text_file_preserving_previous() restores the previous bytes when a
+# Windows double-rename failure vacates the path, leaves the path absent when
+# there was no previous file, and lands the new payload when the renames
+# work.
+
+func flow_preserving_text_write_arms(gs: Node) -> void:
+	print("\n=== Flow 16: the preserving text write arms (issue #618 review) ===")
+	var previous_use_local_storage: bool = gs.use_local_storage
+	gs.use_local_storage = false
+	var probe_path := "user://_windowstead_test_preserving_write.json"
+	var stale_path := String(gs._copy_stale_path(probe_path))
+	GameStateScript._remove_if_exists(probe_path)
+	GameStateScript._remove_if_exists(stale_path)
+	var previous_os_hook: Callable = gs._os_has_feature_hook
+	var previous_rename: Callable = gs._rename_hook
+	gs._os_has_feature_hook = func(feature: String) -> bool: return feature == "windows"
+	gs._rename_hook = func(from_path: String, to_path: String) -> int:
+		if to_path == probe_path and from_path != probe_path:
+			return ERR_FILE_CANT_WRITE
+		return gs._rename_file(from_path, to_path)
+
+	# No previous file: the double failure leaves the path absent, and the
+	# plain branch never stages anything, so no sibling is stranded.
+	assert_false(gs._write_text_file_preserving_previous(probe_path, "NEW-COLONY"),
+		"with no previous file the failed write reports failure")
+	assert_false(FileAccess.file_exists(probe_path),
+		"with no previous file the path stays absent")
+	assert_false(FileAccess.file_exists(stale_path),
+		"a failure with no previous file strands no sibling")
+
+	# A previous file: the double failure vacates the path, and the helper
+	# puts the previous bytes back before reporting the failure.
+	gs._os_has_feature_hook = previous_os_hook
+	gs._rename_hook = previous_rename
+	assert_true(gs._write_text_file(probe_path, "OLD-COLONY"),
+		"fixture: the previous file lands")
+	gs._os_has_feature_hook = func(feature: String) -> bool: return feature == "windows"
+	gs._rename_hook = func(from_path: String, to_path: String) -> int:
+		if to_path == probe_path and from_path != probe_path:
+			return ERR_FILE_CANT_WRITE
+		return gs._rename_file(from_path, to_path)
+	assert_false(gs._write_text_file_preserving_previous(probe_path, "NEW-COLONY"),
+		"the vacating double failure reports failure")
+	assert_eq(read_user_text(probe_path), "OLD-COLONY",
+		"the vacated path holds the previous bytes again")
+	assert_true(FileAccess.file_exists(stale_path),
+		"the stranded sibling still holds a tracked copy")
+
+	# A working rename: the new payload lands and the stranded sibling is
+	# superseded by the successful replace.
+	gs._os_has_feature_hook = previous_os_hook
+	gs._rename_hook = previous_rename
+	assert_true(gs._write_text_file_preserving_previous(probe_path, "NEWER-COLONY"),
+		"the preserving write succeeds when the renames work")
+	assert_eq(read_user_text(probe_path), "NEWER-COLONY",
+		"the successful write lands the new payload")
+
+	GameStateScript._remove_if_exists(probe_path)
+	GameStateScript._remove_if_exists(stale_path)
+	gs.use_local_storage = previous_use_local_storage

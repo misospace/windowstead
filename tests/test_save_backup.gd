@@ -50,6 +50,7 @@ func run_tests() -> void:
 	flow_failed_restore_keeps_occupied_undo_slot(gs)
 	flow_restore_aborts_when_the_stage_designation_fails(gs)
 	flow_failed_redesignation_keeps_the_capture_recoverable(gs)
+	flow_redesignation_double_rename_failure_keeps_the_prior_sidecar(gs)
 
 	flow_copy_failure_preserves_destination(gs)
 	flow_rename_failure_preserves_destination(gs)
@@ -321,6 +322,19 @@ func _clear_undo(gs: Node) -> void:
 	for slot in [String(gs.UNDO_SAVE_PATH), String(gs.UNDO_STAGE_PATH)]:
 		if FileAccess.file_exists(slot):
 			DirAccess.remove_absolute(ProjectSettings.globalize_path(slot))
+
+## Removes every dot-prefixed stray sibling a double-rename failure stranded
+## for one destination, so a flow leaves no litter behind.
+func _remove_text_strays(gs: Node, dst_path: String) -> void:
+	var prefix := String(gs._copy_tmp_path(dst_path)).trim_prefix("user://")
+	var dir := DirAccess.open("user://")
+	if dir != null:
+		var file_name := dir.get_next()
+		while file_name != "":
+			if file_name.begins_with(prefix):
+				dir.remove(file_name)
+			file_name = dir.get_next()
+		dir.list_dir_end()
 
 func flow_restore_snapshot_is_undoable(gs: Node) -> void:
 	print("\n=== Flow 3e: restore snapshots the live save so restoring is undoable ===")
@@ -726,6 +740,80 @@ func flow_failed_redesignation_keeps_the_capture_recoverable(gs: Node) -> void:
 	assert_eq(int(fresh.load_game().get("tick", -1)), 100,
 		"the fresh instance recovers the pre-restore colony")
 	fresh.free()
+	_clear_backups(gs)
+	_clear_undo(gs)
+
+# ---------------------------------------------------------------------------
+# Flow 3g10: a Windows double-rename failure on the undo re-designation
+# restores the prior sidecar instead of vacating it (issue #618 review)
+# ---------------------------------------------------------------------------
+# _replace_text_file()'s Windows double failure vacates the destination and
+# strands the previous bytes at a dot-prefixed sibling no reader consults
+# again. For the sidecar that would strand the tie a fresh instance needs to
+# apply the promoted capture, so the preserving write restores the prior
+# bytes before reporting the failure.
+
+func flow_redesignation_double_rename_failure_keeps_the_prior_sidecar(gs: Node) -> void:
+	print("\n=== Flow 3g10: a double-rename failure on the undo re-designation keeps the prior sidecar (issue #618 review) ===")
+	gs.clear_game()
+	_clear_backups(gs)
+	_clear_undo(gs)
+	var sidecar_path := String(gs.UNDO_IDENTITY_PATH)
+	if FileAccess.file_exists(sidecar_path):
+		DirAccess.remove_absolute(ProjectSettings.globalize_path(sidecar_path))
+	gs._backup_counter = 0
+
+	gs.save_game({"tick": 5, "resources": {"wood": 1}, "harvested": {}, "workers": [], "tiles": [], "builds": [], "events": [], "save_version": 2})
+	var backup: String = gs.backup_save()
+	if not assert_true(not backup.is_empty(), "backup exists for the double-rename-failure flow"):
+		return
+	gs.save_game({"tick": 100, "resources": {"wood": 1}, "harvested": {}, "workers": [], "tiles": [], "builds": [], "events": [], "save_version": 2})
+
+	# Fail every rename into the sidecar after its first placement: the stage
+	# designation lands, then the promotion's "undo" re-designation and the
+	# post-restore re-confirmation both hit the Windows double failure.
+	var previous_os_hook: Callable = gs._os_has_feature_hook
+	var previous_rename: Callable = gs._rename_hook
+	var sidecar_placements := {"count": 0}
+	gs._os_has_feature_hook = func(feature: String) -> bool: return feature == "windows"
+	gs._rename_hook = func(from_path: String, to_path: String) -> int:
+		if to_path == sidecar_path and from_path != sidecar_path:
+			sidecar_placements["count"] += 1
+			if int(sidecar_placements["count"]) > 1:
+				return ERR_FILE_CANT_WRITE
+		return gs._rename_file(from_path, to_path)
+	assert_eq(gs.restore_backup(backup), backup,
+		"the restore lands even when the re-designation double rename fails")
+	gs._os_has_feature_hook = previous_os_hook
+	gs._rename_hook = previous_rename
+
+	assert_eq(int(gs.load_game().get("tick", -1)), 5,
+		"the landed restore applied the backup")
+	assert_eq(int(gs.load_game(String(gs.UNDO_SAVE_PATH)).get("tick", -1)), 100,
+		"the promotion landed the capture in the undo slot")
+	assert_eq(int(gs.load_game(String(gs.UNDO_STAGE_PATH)).get("tick", -1)), 100,
+		"the failed re-designation keeps the staging capture")
+	assert_true(FileAccess.file_exists(sidecar_path),
+		"the double failure restores the prior sidecar instead of vacating it")
+	var sidecar: Dictionary = gs._read_restore_identity_metadata()
+	assert_eq(String(sidecar.get("capture", "")), "stage",
+		"the restored prior designation still names the staging slot")
+	assert_eq(String(sidecar.get("identity", "")), gs.live_save_identity(),
+		"the restored prior designation still names the restored live save")
+
+	# A fresh instance recovers through the restored designation instead of
+	# refusing the capture over a live save it cannot tie to.
+	var fresh = gs.get_script().new()
+	fresh.use_local_storage = false
+	assert_false(fresh.load_game().is_empty(),
+		"fixture: a fresh instance loads the restored save")
+	assert_eq(fresh.undo_restore_backup(), String(fresh.UNDO_STAGE_PATH),
+		"a fresh instance applies the restored designation's staging capture")
+	assert_eq(int(fresh.load_game().get("tick", -1)), 100,
+		"the fresh instance recovers the pre-restore colony")
+	fresh.free()
+	_remove_text_strays(gs, sidecar_path)
+	DirAccess.remove_absolute(ProjectSettings.globalize_path(sidecar_path))
 	_clear_backups(gs)
 	_clear_undo(gs)
 

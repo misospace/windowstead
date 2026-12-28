@@ -371,6 +371,32 @@ func _write_text_file(path: String, payload: String) -> bool:
 	_remove_if_exists(tmp_path)
 	return false
 
+## Writes `payload` over `path` and keeps the previous file when the write
+## fails but vacated it: on Windows a double rename failure in
+## _replace_text_file() strands the previous bytes at a dot-prefixed sibling
+## no reader consults again, so internal recovery metadata would silently
+## lose its prior state (issue #618 review). The restore write is direct —
+## the vacated path holds nothing to protect, and the stranded sibling still
+## holds a tracked copy — and the return value reports only the new
+## payload's landing. User-visible files (save, settings) keep the
+## vacate-and-surface behavior instead: main.gd names their stranded path
+## in the failure notice (issue #534 review).
+func _write_text_file_preserving_previous(path: String, payload: String) -> bool:
+	var previous_existed := FileAccess.file_exists(path)
+	var previous_text := ""
+	if previous_existed:
+		var previous_file := FileAccess.open(path, FileAccess.READ)
+		if previous_file:
+			previous_text = previous_file.get_as_text()
+			previous_file.close()
+	var written := _write_text_file(path, payload)
+	if written:
+		return true
+	if previous_existed and not FileAccess.file_exists(path) \
+			and not previous_text.is_empty():
+		_copy_write_impl(path, previous_text)
+	return false
+
 ## Returns a process-private temp sibling for a text write.
 func _text_tmp_path(dst_path: String) -> String:
 	_text_write_serial += 1
@@ -884,8 +910,10 @@ func _remove_restore_identity_metadata_impl() -> bool:
 ## capture ("undo"/"stage"), or "" for a sidecar without a designation; a
 ## sidecar without a readable capture falls back to the legacy slot
 ## preference. Returns whether the intended state is durable; a failed write
-## keeps the previous sidecar in place, so a caller that must not proceed
-## without the new metadata aborts instead (issue #618 review).
+## keeps the previous sidecar in place — a Windows double-rename failure
+## restores the bytes its vacated path would otherwise strand — so a caller
+## that must not proceed without the new metadata aborts instead (issue
+## #618 review).
 func _set_restore_identity(identity: String, capture: String = "") -> bool:
 	if not has_restore_undo():
 		_restore_metadata_invalid = not _remove_restore_identity_metadata()
@@ -898,7 +926,7 @@ func _set_restore_identity(identity: String, capture: String = "") -> bool:
 	if use_local_storage:
 		written = bool(_local_storage_writer.call(UNDO_IDENTITY_KEY, payload))
 	else:
-		written = _write_text_file(UNDO_IDENTITY_PATH, payload)
+		written = _write_text_file_preserving_previous(UNDO_IDENTITY_PATH, payload)
 	_restore_metadata_invalid = not written
 	# A failed write keeps the previous sidecar: it may still be the
 	# accurate tie, and removing it would strand a recoverable capture.
@@ -2417,7 +2445,9 @@ func _copy_capture_over_live_save(source: String) -> String:
 	return source
 
 ## Writes the undo copy-back transaction marker: the live identity the
-## interrupted undo expected and the capture slot it selected.
+## interrupted undo expected and the capture slot it selected. A failed
+## rewrite keeps a prior marker: the desktop branch restores the bytes a
+## Windows double-rename failure would otherwise strand (issue #618 review).
 func _write_undo_txn_marker(expected_identity: String, capture_slot: String) -> bool:
 	var payload := JSON.stringify({
 		"expected_identity": expected_identity,
@@ -2425,7 +2455,7 @@ func _write_undo_txn_marker(expected_identity: String, capture_slot: String) -> 
 	})
 	if use_local_storage:
 		return bool(_local_storage_writer.call(UNDO_TXN_KEY, payload))
-	return _write_text_file(UNDO_TXN_PATH, payload)
+	return _write_text_file_preserving_previous(UNDO_TXN_PATH, payload)
 
 func _read_undo_txn_marker() -> Dictionary:
 	if use_local_storage:

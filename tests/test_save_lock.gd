@@ -140,6 +140,7 @@ func run_tests() -> void:
 	await _designated_stage_capture_over_an_occupied_undo_slot_aborts()
 	await _interrupted_restore_after_replacement_prefers_the_staged_capture()
 	await _interrupted_undo_after_the_sidecar_drop_completes_from_the_marker()
+	await _a_double_rename_failure_on_the_marker_rewrite_keeps_the_prior_marker()
 	await _interrupted_undo_after_the_copy_landed_completes_idempotently()
 	await _a_stale_undo_marker_never_allows_a_newer_save()
 	await _text_write_temps_are_private_and_unique()
@@ -1481,6 +1482,86 @@ func _interrupted_undo_after_the_sidecar_drop_completes_from_the_marker() -> voi
 		"the completed undo removes the transaction marker")
 	fresh.free()
 	autoload_state.clear_restore_undo()
+
+
+## Issue #618 review: a retry of an interrupted undo rewrites its marker. A
+## Windows double rename failure vacates the marker path and strands the
+## prior marker at a sibling no reader consults again, so the preserving
+## write restores the prior bytes before reporting failure: the interrupted
+## undo keeps its authorization for a fresh instance instead of losing it.
+func _a_double_rename_failure_on_the_marker_rewrite_keeps_the_prior_marker() -> void:
+	print("")
+	print("--- a double rename failure on the marker rewrite keeps the prior marker (issue #618 review) ---")
+	_reset_session("bottom")
+	if not _write_fixture_save(340):
+		return
+	var autoload_state := _autoload_game_state()
+	var backup: String = autoload_state.backup_save()
+	assert_true(not backup.is_empty(),
+		"fixture: a restore backup exists")
+	assert_true(autoload_state.save_game(_previous_colony_save(341)),
+		"fixture: the live colony advances before the restore")
+	assert_true(not autoload_state.restore_backup(backup).is_empty(),
+		"fixture: the restore lands and arms undo")
+	assert_true(autoload_state._write_undo_txn_marker(
+			autoload_state.live_save_identity(), "undo"),
+		"fixture: the interrupted undo's transaction marker exists")
+	assert_eq(DirAccess.remove_absolute(ProjectSettings.globalize_path(
+			GameStateScript.UNDO_IDENTITY_PATH)), OK,
+		"fixture: the sidecar is gone, as the interrupted undo left it")
+	var marker_path := String(GameStateScript.UNDO_TXN_PATH)
+	var marker_before := read_user_text(marker_path)
+
+	# The retry's marker rewrite hits the Windows double failure: the
+	# replacement rename and the rollback rename both fail, so the write
+	# restores the prior marker bytes instead of vacating the path.
+	var previous_os_hook: Callable = autoload_state._os_has_feature_hook
+	var previous_rename: Callable = autoload_state._rename_hook
+	autoload_state._os_has_feature_hook = func(feature: String) -> bool: return feature == "windows"
+	autoload_state._rename_hook = func(from_path: String, to_path: String) -> int:
+		if to_path == marker_path and from_path != marker_path:
+			return ERR_FILE_CANT_WRITE
+		return autoload_state._rename_file(from_path, to_path)
+	assert_eq(autoload_state.undo_restore_backup(), "",
+		"the retry aborts while its marker rewrite fails")
+	autoload_state._os_has_feature_hook = previous_os_hook
+	autoload_state._rename_hook = previous_rename
+
+	assert_eq(read_user_text(marker_path), marker_before,
+		"the double failure restores the prior marker bytes")
+	assert_eq(int(autoload_state.load_game().get("tick", -1)), 340,
+		"the aborted retry leaves the live save untouched")
+	assert_true(FileAccess.file_exists(String(autoload_state.UNDO_SAVE_PATH)),
+		"the aborted retry consumes no capture slot")
+
+	# A fresh instance completes the interrupted undo from the kept marker.
+	var fresh = GameStateScript.new()
+	fresh.use_local_storage = false
+	assert_false(fresh.load_game().is_empty(),
+		"fixture: a fresh instance loads the restored save")
+	assert_eq(fresh.undo_restore_backup(), GameStateScript.UNDO_SAVE_PATH,
+		"a fresh instance completes the interrupted undo from the kept marker")
+	assert_eq(int(fresh.load_game().get("tick", -1)), 341,
+		"the completed undo recovers the pre-restore colony")
+	assert_false(FileAccess.file_exists(GameStateScript.UNDO_TXN_PATH),
+		"the completed undo removes the transaction marker")
+	fresh.free()
+	_remove_text_strays(autoload_state, marker_path)
+	autoload_state.clear_restore_undo()
+
+
+## Removes every dot-prefixed stray sibling a double-rename failure stranded
+## for one destination, so a flow leaves no litter behind.
+func _remove_text_strays(gs: Node, dst_path: String) -> void:
+	var prefix := String(gs._copy_tmp_path(dst_path)).trim_prefix("user://")
+	var dir := DirAccess.open("user://")
+	if dir != null:
+		var file_name := dir.get_next()
+		while file_name != "":
+			if file_name.begins_with(prefix):
+				dir.remove(file_name)
+			file_name = dir.get_next()
+		dir.list_dir_end()
 
 
 ## The same interrupted undo after its copy already landed: the live save
