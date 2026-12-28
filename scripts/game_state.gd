@@ -883,9 +883,9 @@ func _remove_restore_identity_metadata_impl() -> bool:
 ## Writes the identity sidecar. `capture` names the slot holding the newest
 ## capture ("undo"/"stage"), or "" for a sidecar without a designation; a
 ## sidecar without a readable capture falls back to the legacy slot
-## preference. Returns whether the sidecar is durably in its intended state;
-## false means recovery metadata could not be established, so a caller that
-## must not proceed without it aborts instead (issue #618 review).
+## preference. Returns whether the intended state is durable; a failed write
+## keeps the previous sidecar in place, so a caller that must not proceed
+## without the new metadata aborts instead (issue #618 review).
 func _set_restore_identity(identity: String, capture: String = "") -> bool:
 	if not has_restore_undo():
 		_restore_metadata_invalid = not _remove_restore_identity_metadata()
@@ -900,8 +900,8 @@ func _set_restore_identity(identity: String, capture: String = "") -> bool:
 	else:
 		written = _write_text_file(UNDO_IDENTITY_PATH, payload)
 	_restore_metadata_invalid = not written
-	if not written:
-		_remove_restore_identity_metadata()
+	# A failed write keeps the previous sidecar: it may still be the
+	# accurate tie, and removing it would strand a recoverable capture.
 	return written
 
 ## The capture slot the sidecar designates, or "" when the sidecar is
@@ -2110,8 +2110,10 @@ func _restore_backup_locked(path: String = "") -> String:
 		# The undo slot now holds the capture: re-designate the sidecar
 		# before the staging slot goes, so an interruption between the two
 		# still names a slot that holds the capture (issue #618 review).
-		_set_restore_identity(replacement_identity, "undo")
-		_discard_undo_staging()
+		if _set_restore_identity(replacement_identity, "undo"):
+			_discard_undo_staging()
+		# else: keep the staging capture and the prior "stage" designation
+		# so the promoted capture stays recoverable across a restart.
 	if not armed:
 		# A failed promotion keeps the staged capture: after the landed
 		# restore it is the only copy of the replaced save, and

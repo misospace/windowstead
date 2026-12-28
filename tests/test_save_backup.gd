@@ -49,6 +49,7 @@ func run_tests() -> void:
 	flow_double_failure_keeps_staging_capture(gs)
 	flow_failed_restore_keeps_occupied_undo_slot(gs)
 	flow_restore_aborts_when_the_stage_designation_fails(gs)
+	flow_failed_redesignation_keeps_the_capture_recoverable(gs)
 
 	flow_copy_failure_preserves_destination(gs)
 	flow_rename_failure_preserves_destination(gs)
@@ -661,6 +662,70 @@ func flow_restore_aborts_when_the_stage_designation_fails(gs: Node) -> void:
 		"the retried restore lands once the sidecar write succeeds")
 	assert_eq(int(gs.load_game().get("tick", -1)), 5,
 		"the retried restore applies the backup")
+	_clear_backups(gs)
+	_clear_undo(gs)
+
+# ---------------------------------------------------------------------------
+# Flow 3g9: a failed undo re-designation keeps the capture recoverable
+# (issue #618 review)
+# ---------------------------------------------------------------------------
+# The promotion's "undo" re-designation is the last metadata write of a
+# landed restore. If it fails, the sidecar keeps its prior "stage"
+# designation and the staging capture stays put, so a fresh instance can
+# still apply the promoted capture instead of refusing it over a live save
+# it cannot tie the capture to.
+
+func flow_failed_redesignation_keeps_the_capture_recoverable(gs: Node) -> void:
+	print("\n=== Flow 3g9: a failed undo re-designation keeps the capture recoverable (issue #618 review) ===")
+	gs.clear_game()
+	_clear_backups(gs)
+	_clear_undo(gs)
+	gs._backup_counter = 0
+
+	gs.save_game({"tick": 5, "resources": {"wood": 1}, "harvested": {}, "workers": [], "tiles": [], "builds": [], "events": [], "save_version": 2})
+	var backup: String = gs.backup_save()
+	if not assert_true(not backup.is_empty(), "backup exists for the re-designation-failure flow"):
+		return
+	gs.save_game({"tick": 100, "resources": {"wood": 1}, "harvested": {}, "workers": [], "tiles": [], "builds": [], "events": [], "save_version": 2})
+
+	# Fail every sidecar write after the stage designation: the promotion's
+	# "undo" re-designation and the post-restore re-confirmation. A landed
+	# restore whose metadata updates all fail must still keep a recoverable
+	# designation and capture (issue #618 review).
+	var sidecar_tmp_prefix := String(gs._copy_tmp_path(String(gs.UNDO_IDENTITY_PATH)))
+	var sidecar_writes := {"count": 0}
+	var previous_hook: Callable = gs._copy_write_hook
+	gs._copy_write_hook = func(tmp_path: String, content: String) -> bool:
+		if tmp_path.begins_with(sidecar_tmp_prefix):
+			sidecar_writes["count"] += 1
+			if sidecar_writes["count"] >= 2:
+				return false
+		return gs._copy_write_impl(tmp_path, content)
+	assert_eq(gs.restore_backup(backup), backup,
+		"the restore lands even when the undo re-designation write fails")
+	gs._copy_write_hook = previous_hook
+
+	assert_eq(int(gs.load_game().get("tick", -1)), 5,
+		"the landed restore applied the backup")
+	assert_eq(int(gs.load_game(String(gs.UNDO_SAVE_PATH)).get("tick", -1)), 100,
+		"the promotion landed the capture in the undo slot")
+	assert_eq(int(gs.load_game(String(gs.UNDO_STAGE_PATH)).get("tick", -1)), 100,
+		"the failed re-designation keeps the staging capture")
+	var sidecar: Dictionary = gs._read_restore_identity_metadata()
+	assert_eq(String(sidecar.get("capture", "")), "stage",
+		"the failed re-designation keeps a recoverable designation")
+
+	# A fresh instance recovers the pre-restore save through the kept
+	# designation instead of refusing the capture over an untied live save.
+	var fresh = gs.get_script().new()
+	fresh.use_local_storage = false
+	assert_false(fresh.load_game().is_empty(),
+		"fixture: a fresh instance loads the restored save")
+	assert_eq(fresh.undo_restore_backup(), String(fresh.UNDO_STAGE_PATH),
+		"a fresh instance applies the kept designation's staging capture")
+	assert_eq(int(fresh.load_game().get("tick", -1)), 100,
+		"the fresh instance recovers the pre-restore colony")
+	fresh.free()
 	_clear_backups(gs)
 	_clear_undo(gs)
 
