@@ -180,6 +180,11 @@ var event_drawer_visible := false
 func _ready() -> void:
 	get_tree().set_auto_accept_quit(false)
 	sim.rng.randomize()
+	# A Windows double-rename failure can strand the previous save (or a
+	# recovery slot's capture) in a dot-prefixed sibling when the process dies
+	# mid-replace; adopt it back before anything reads the save, or the
+	# startup menu treats the colony as lost (issue #618 review).
+	GameState.recover_stranded_staging_files()
 	load_settings()
 	configure_window()
 	title_label.visible = false

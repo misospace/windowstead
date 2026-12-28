@@ -54,6 +54,10 @@ func run_tests() -> void:
 
 	flow_copy_failure_preserves_destination(gs)
 	flow_rename_failure_preserves_destination(gs)
+	flow_stranded_staging_files_adopted_at_startup(gs)
+	flow_stranded_recovery_lock_branches(gs)
+	flow_stranded_variant_sibling_adopted(gs)
+	flow_deliberate_removal_consumes_strays(gs)
 	flow_validation_rejects_invalid(gs)
 	flow_validation_accepts_valid(gs)
 	flow_grid_sizing_consistency(gs)
@@ -329,6 +333,8 @@ func _remove_text_strays(gs: Node, dst_path: String) -> void:
 	var prefix := String(gs._copy_tmp_path(dst_path)).trim_prefix("user://")
 	var dir := DirAccess.open("user://")
 	if dir != null:
+		dir.include_hidden = true
+		dir.list_dir_begin()
 		var file_name := dir.get_next()
 		while file_name != "":
 			if file_name.begins_with(prefix):
@@ -1377,6 +1383,281 @@ func flow_rename_failure_preserves_destination(gs: Node) -> void:
 	_remove_if_exists_path(probe_dst)
 	gs.clear_game()
 	_clear_backups(gs)
+
+# ---------------------------------------------------------------------------
+# Flow 3j: a crash between the stage-aside rename and the move-in strands the
+# previous bytes in a sibling the fresh instance adopts at startup
+# ---------------------------------------------------------------------------
+# The Windows replace window (issue #618 review): DirAccessWindows::rename
+# removes an existing destination before moving, so a replace stages the
+# destination aside first. A process that dies between the two renames leaves
+# the destination absent with its previous bytes only in the dot-prefixed
+# sibling, and the in-memory recovery map dies with the process.
+# recover_stranded_staging_files() adopts those siblings back onto absent
+# destinations at startup, so a fresh instance finds the colony instead of
+# treating it as lost.
+
+func flow_stranded_staging_files_adopted_at_startup(gs: Node) -> void:
+	print("\n=== Flow 3j: a crash between stage-aside and move-in strands bytes the fresh instance adopts (issue #618 review) ===")
+	gs.clear_game()
+	_clear_backups(gs)
+	_clear_undo(gs)
+	gs._backup_counter = 0
+
+	gs.save_game(_save_state_a())
+	var backup_path: String = gs.backup_save()
+	if not assert_true(not backup_path.is_empty(), "backup exists for the stranded-staging flow"):
+		return
+	gs.save_game(_save_state_b())
+
+	# The crash window on the live save: the stage-aside rename lands, then
+	# both the move-in and the in-process restore fail, so the process "dies"
+	# with the live path absent and the previous bytes only in the sibling.
+	var save_stray := String(gs._copy_stale_path(String(gs.SAVE_PATH)))
+	var previous_os_hook: Callable = gs._os_has_feature_hook
+	var previous_rename: Callable = gs._rename_hook
+	gs._os_has_feature_hook = func(feature: String) -> bool: return feature == "windows"
+	gs._rename_hook = func(from_path: String, to_path: String) -> int:
+		if to_path == String(gs.SAVE_PATH) and from_path != String(gs.SAVE_PATH):
+			return ERR_FILE_CANT_WRITE
+		return gs._rename_file(from_path, to_path)
+	assert_false(gs.save_game(_save_state_a()),
+		"the stranded live-save write reports failure")
+	gs._os_has_feature_hook = previous_os_hook
+	gs._rename_hook = previous_rename
+
+	assert_false(FileAccess.file_exists(String(gs.SAVE_PATH)),
+		"the live save is absent while the sibling holds the previous bytes")
+	assert_true(FileAccess.file_exists(save_stray),
+		"the previous save is stranded in the staging sibling")
+	var stray_payload: Variant = JSON.parse_string(FileAccess.get_file_as_string(save_stray))
+	assert_true(stray_payload is Dictionary, "the sibling holds parseable save JSON")
+	assert_eq(int((stray_payload as Dictionary).get("tick", -1)), 99,
+		"the sibling holds the destination's previous content")
+
+	# Strays for the recovery slots too: the undo staging slot and the
+	# identity sidecar strand the same way through their own replaces.
+	var stage_stray := String(gs._copy_stale_path(String(gs.UNDO_STAGE_PATH)))
+	var sidecar_stray := String(gs._copy_stale_path(String(gs.UNDO_IDENTITY_PATH)))
+	_write_stray(gs, stage_stray, "stage-capture")
+	_write_stray(gs, sidecar_stray, "{\"identity\":\"x\"}")
+
+	# A fresh instance — the in-memory recovery map is gone — adopts every
+	# stranded sibling whose destination is absent.
+	var fresh = gs.get_script().new()
+	fresh.use_local_storage = false
+	var adopted: Array[String] = fresh.recover_stranded_staging_files()
+	assert_eq(adopted, [String(fresh.SAVE_PATH), String(fresh.UNDO_STAGE_PATH),
+			String(fresh.UNDO_IDENTITY_PATH)],
+		"the fresh instance adopts every absent destination's sibling")
+	assert_eq(int(fresh.load_game().get("tick", -1)), 99,
+		"the fresh instance recovers the previous colony, not the interrupted write")
+	assert_false(FileAccess.file_exists(save_stray), "the adopted save sibling is consumed")
+	assert_false(FileAccess.file_exists(stage_stray), "the adopted stage sibling is consumed")
+	assert_false(FileAccess.file_exists(sidecar_stray), "the adopted sidecar sibling is consumed")
+	assert_eq(FileAccess.get_file_as_string(String(fresh.UNDO_STAGE_PATH)), "stage-capture",
+		"the adopted staging slot holds the sibling's bytes")
+
+	# A destination that exists wins: its sibling is stale and stays.
+	fresh.save_game(_save_state_b())
+	_write_stray(gs, save_stray, "stale-sibling")
+	var adopted_again: Array[String] = fresh.recover_stranded_staging_files()
+	assert_true(adopted_again.is_empty(), "an existing destination is never adopted over")
+	assert_true(FileAccess.file_exists(save_stray), "the stale sibling stays for the next replace")
+	assert_eq(int(fresh.load_game().get("tick", -1)), 99,
+		"the existing save keeps its content")
+
+	fresh.free()
+	_remove_if_exists_path(save_stray)
+	_remove_if_exists_path(stage_stray)
+	_remove_if_exists_path(sidecar_stray)
+	gs.clear_game()
+	_remove_recovery_metadata(gs)
+	_clear_backups(gs)
+	_clear_undo(gs)
+
+# ---------------------------------------------------------------------------
+# Flow 3j3: the ".old.write-" variant sibling and the non-stray names the
+# sweep must ignore (issue #618 review)
+# ---------------------------------------------------------------------------
+
+func flow_stranded_variant_sibling_adopted(gs: Node) -> void:
+	print("\n=== Flow 3j3: a .old.write- variant sibling is adopted like the plain one (issue #618 review) ===")
+	gs.clear_game()
+	_clear_backups(gs)
+	_clear_undo(gs)
+	assert_eq(gs._recovery_stray_destination("user://.tmp_windowstead.save.old.write-123-1"),
+		String(gs.SAVE_PATH), "the variant sibling names the plain destination")
+	assert_eq(gs._recovery_stray_destination("user://.tmp_windowstead.save.write-7-1"),
+		"", "a new-payload temp is not a recovery stray")
+	assert_eq(gs._recovery_stray_destination("user://windowstead.save.deleting-1-1"),
+		"", "a deliberate-removal sibling is not a recovery stray")
+	var variant_stray := String(gs._copy_stale_path(String(gs.SAVE_PATH))) + ".write-123-1"
+	_write_stray(gs, variant_stray, JSON.stringify(_save_state_b()))
+	# A stray whose derived destination is not a recovery destination is never
+	# adopted, even with its destination absent: backups are unique per name.
+	var backup_stray := String(gs._copy_stale_path("user://%sdemo.save" % gs.BACKUP_PREFIX))
+	_write_stray(gs, backup_stray, "backup-stray")
+	var fresh = gs.get_script().new()
+	fresh.use_local_storage = false
+	var adopted: Array[String] = fresh.recover_stranded_staging_files()
+	assert_eq(adopted, [String(fresh.SAVE_PATH)],
+		"the variant sibling is adopted onto the absent destination")
+	assert_eq(int(fresh.load_game().get("tick", -1)), 99,
+		"the adopted variant holds the previous bytes")
+	assert_true(FileAccess.file_exists(backup_stray),
+		"an out-of-list destination's sibling is never adopted")
+	# The newest of a plain and a variant sibling wins: the variant is written
+	# after the plain one, so its bytes are the more recent previous content.
+	DirAccess.remove_absolute(ProjectSettings.globalize_path(String(fresh.SAVE_PATH)))
+	var plain_stray := String(gs._copy_stale_path(String(gs.SAVE_PATH)))
+	_write_stray(gs, plain_stray, JSON.stringify(_save_state_a()))
+	OS.delay_msec(1100)
+	_write_stray(gs, variant_stray, JSON.stringify(_save_state_b()))
+	var newest: Array[String] = fresh.recover_stranded_staging_files()
+	assert_eq(newest, [String(fresh.SAVE_PATH)],
+		"one sibling is adopted when both a plain and a variant exist")
+	assert_eq(int(fresh.load_game().get("tick", -1)), 99,
+		"the newest sibling's bytes win the adoption")
+	# The web build never sweeps: there are no file siblings to adopt.
+	var web_fresh = gs.get_script().new()
+	web_fresh.use_local_storage = true
+	assert_true(web_fresh.recover_stranded_staging_files().is_empty(),
+		"the web build never sweeps")
+	web_fresh.free()
+	fresh.free()
+	_remove_if_exists_path(plain_stray)
+	_remove_if_exists_path(variant_stray)
+	_remove_if_exists_path(backup_stray)
+	gs.clear_game()
+	_remove_recovery_metadata(gs)
+	_clear_backups(gs)
+	_clear_undo(gs)
+
+# ---------------------------------------------------------------------------
+# Flow 3j4: a deliberate removal consumes the destination's stranded siblings
+# (issue #618 review)
+# ---------------------------------------------------------------------------
+
+func flow_deliberate_removal_consumes_strays(gs: Node) -> void:
+	print("\n=== Flow 3j4: a deliberate removal consumes the destination's strays (issue #618 review) ===")
+	gs.clear_game()
+	_clear_backups(gs)
+	_clear_undo(gs)
+	var save_stray := String(gs._copy_stale_path(String(gs.SAVE_PATH)))
+	var sidecar_stray := String(gs._copy_stale_path(String(gs.UNDO_IDENTITY_PATH)))
+	var settings_stray := String(gs._copy_stale_path(String(gs.SETTINGS_PATH)))
+	_write_stray(gs, save_stray, JSON.stringify(_save_state_a()))
+	_write_stray(gs, sidecar_stray, "{\"identity\":\"x\"}")
+	_write_stray(gs, settings_stray, "settings-stray")
+	gs.clear_game()
+	assert_false(FileAccess.file_exists(save_stray),
+		"clear_game consumes the save's stranded sibling")
+	assert_false(FileAccess.file_exists(sidecar_stray),
+		"clear_game consumes the sidecar's stranded sibling")
+	assert_false(FileAccess.file_exists(settings_stray),
+		"clear_game consumes the settings' stranded sibling")
+	var fresh = gs.get_script().new()
+	fresh.use_local_storage = false
+	assert_true(fresh.recover_stranded_staging_files().is_empty(),
+		"no stray remains to adopt after the removal")
+	fresh.free()
+	# The delete path consumes the save's strays the same way, and a refused
+	# delete keeps them: the removal is what marks the bytes superseded.
+	gs.save_game(_save_state_a())
+	var identity: String = gs.live_save_identity()
+	_write_stray(gs, save_stray, JSON.stringify(_save_state_b()))
+	assert_false(gs.delete_live_save("not-the-identity"),
+		"the wrong-identity delete is refused")
+	assert_true(FileAccess.file_exists(save_stray),
+		"a refused delete keeps the stray")
+	assert_true(gs.delete_live_save(identity),
+		"the save deletes while a stray sits at its sibling")
+	assert_false(FileAccess.file_exists(save_stray),
+		"the delete consumes the save's stranded sibling")
+	_remove_recovery_metadata(gs)
+	_clear_backups(gs)
+	_clear_undo(gs)
+
+# ---------------------------------------------------------------------------
+# Flow 3j2: the startup sweep skips a live lock holder and reclaims a stale
+# one (issue #618 review)
+# ---------------------------------------------------------------------------
+
+func flow_stranded_recovery_lock_branches(gs: Node) -> void:
+	print("\n=== Flow 3j2: the startup sweep skips a live lock holder and reclaims a stale one (issue #618 review) ===")
+	gs.clear_game()
+	_clear_backups(gs)
+	_clear_undo(gs)
+	var save_stray := String(gs._copy_stale_path(String(gs.SAVE_PATH)))
+	var lock_dir := ProjectSettings.globalize_path(String(gs.SAVE_LOCK_PATH))
+	var owner_path := lock_dir.path_join(String(gs.SAVE_LOCK_OWNER_PREFIX) + "424242")
+	_write_stray(gs, save_stray, JSON.stringify(_save_state_a()))
+
+	# A live foreign holder: the sweep must not disturb a writer mid-replace.
+	DirAccess.make_dir_absolute(lock_dir)
+	_write_lock_owner(owner_path, 424242)
+	var fresh = gs.get_script().new()
+	fresh.use_local_storage = false
+	fresh._pid_alive_hook = func(_pid: int) -> bool: return true
+	var skipped: Array[String] = fresh.recover_stranded_staging_files()
+	assert_true(skipped.is_empty(), "a live lock holder makes the sweep skip")
+	assert_false(FileAccess.file_exists(String(gs.SAVE_PATH)),
+		"the sweep does not adopt while another writer holds the lock")
+	assert_true(FileAccess.file_exists(save_stray), "the sibling survives the skip")
+	fresh.free()
+	_remove_if_exists_path(owner_path)
+	DirAccess.remove_absolute(lock_dir)
+
+	# A stale holder (a crashed writer): the lock is reclaimable and the
+	# sweep still adopts, then releases the lock it claimed. The directory is
+	# recreated so the owner file lands — without it the sweep would win a
+	# fresh lock instead of reclaiming the stale one.
+	DirAccess.make_dir_absolute(lock_dir)
+	_write_lock_owner(owner_path, 424242)
+	assert_true(FileAccess.file_exists(owner_path),
+		"the stale holder's owner file is in place")
+	fresh = gs.get_script().new()
+	fresh.use_local_storage = false
+	fresh._pid_alive_hook = func(_pid: int) -> bool: return false
+	var adopted: Array[String] = fresh.recover_stranded_staging_files()
+	assert_eq(adopted, [String(fresh.SAVE_PATH)],
+		"a stale lock is reclaimed and the sweep adopts")
+	assert_eq(int(fresh.load_game().get("tick", -1)), 42,
+		"the reclaimed-lock sweep recovers the stranded colony")
+	assert_false(DirAccess.dir_exists_absolute(lock_dir),
+		"the sweep releases the lock it claimed")
+	fresh.free()
+	gs.clear_game()
+	_remove_recovery_metadata(gs)
+	_clear_backups(gs)
+	_clear_undo(gs)
+
+## Writes stray content at a staging-sibling path, standing in for the bytes
+## a crashed replace left behind.
+func _write_stray(gs: Node, path: String, content: String) -> void:
+	var file := FileAccess.open(path, FileAccess.WRITE)
+	if file != null:
+		file.store_string(content)
+		file.close()
+
+## Writes a lock owner file for a foreign pid, standing in for a live or
+## crashed writer's acquisition.
+func _write_lock_owner(path: String, pid: int) -> void:
+	var file := FileAccess.open(path, FileAccess.WRITE)
+	if file != null:
+		file.store_string(JSON.stringify({
+			"pid": pid,
+			"time": Time.get_unix_time_from_system(),
+			"token": "424242",
+		}))
+		file.close()
+
+## Removes the restore sidecar and transaction marker a flow may have left.
+func _remove_recovery_metadata(gs: Node) -> void:
+	for path in [String(gs.UNDO_IDENTITY_PATH), String(gs.UNDO_TXN_PATH)]:
+		if FileAccess.file_exists(path):
+			DirAccess.remove_absolute(ProjectSettings.globalize_path(path))
 
 func _copy_probe_text(gs: Node) -> String:
 	# Exercises the default (verified atomic) hook over an existing
