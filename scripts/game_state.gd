@@ -379,11 +379,13 @@ func _write_text_file(path: String, payload: String) -> bool:
 ## to the vacated path through the same _copy_write_hook seam the temp write
 ## uses — nothing at the vacated path needs protecting, and the stranded
 ## sibling still holds a tracked copy — and the return value reports only
-## the new payload's landing. When the restore write also fails, the
-## previous bytes stay queryable at the stranded sibling via
-## metadata_recovery_path() (issue #621). User-visible files (save, settings)
-## keep the vacate-and-surface behavior instead: main.gd names their stranded
-## path in the failure notice (issue #534 review).
+## the new payload's landing. A restore write that stops short of the full
+## payload leaves an empty or partial file at the vacated path; that is not
+## a landed restore, so the partial is dropped and the previous bytes stay
+## queryable at the stranded sibling via metadata_recovery_path() instead of
+## the partial suppressing the notice (issue #621). User-visible files (save,
+## settings) keep the vacate-and-surface behavior instead: main.gd names
+## their stranded path in the failure notice (issue #534 review).
 func _write_text_file_preserving_previous(path: String, payload: String) -> bool:
 	var previous_existed := FileAccess.file_exists(path)
 	var previous_text := ""
@@ -398,6 +400,14 @@ func _write_text_file_preserving_previous(path: String, payload: String) -> bool
 	if previous_existed and not FileAccess.file_exists(path) \
 			and not previous_text.is_empty():
 		_copy_write_hook.call(path, previous_text)
+		var restored := false
+		if FileAccess.file_exists(path):
+			var verify := FileAccess.open(path, FileAccess.READ)
+			if verify:
+				restored = verify.get_as_text() == previous_text
+				verify.close()
+		if not restored:
+			_remove_if_exists(path)
 	return false
 
 ## Returns a process-private temp sibling for a text write.
@@ -1638,14 +1648,20 @@ func _replace_text_file(tmp_path: String, dst_path: String) -> bool:
 	_track_text_recovery(dst_path, recovery_path)
 	return false
 
-## Records and warns about a stranded previous destination.
+## Records and warns about a stranded previous destination. The newest
+## stranding supersedes an earlier tracked sibling for the same destination:
+## the failure notice must name the bytes of the most recent failed write,
+## not an obsolete earlier one, so the superseded sibling is dropped (issue
+## #621).
 func _track_text_recovery(dst_path: String, recovery_path: String) -> void:
 	if not FileAccess.file_exists(recovery_path):
 		return
 	var key := _text_recovery_key(dst_path)
 	var tracked := String(_text_recovery_paths.get(key, ""))
-	if tracked.is_empty() or not FileAccess.file_exists(tracked):
-		_text_recovery_paths[key] = recovery_path
+	if not tracked.is_empty() and tracked != recovery_path \
+			and FileAccess.file_exists(tracked):
+		_remove_if_exists(tracked)
+	_text_recovery_paths[key] = recovery_path
 	push_warning("Text write failed; the previous %s bytes are stranded at %s" % [dst_path, recovery_path])
 
 ## Returns the stranded recovery sibling for path, if it still exists.
