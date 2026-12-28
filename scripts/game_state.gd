@@ -375,12 +375,15 @@ func _write_text_file(path: String, payload: String) -> bool:
 ## fails but vacated it: on Windows a double rename failure in
 ## _replace_text_file() strands the previous bytes at a dot-prefixed sibling
 ## no reader consults again, so internal recovery metadata would silently
-## lose its prior state (issue #618 review). The restore write is direct —
-## the vacated path holds nothing to protect, and the stranded sibling still
-## holds a tracked copy — and the return value reports only the new
-## payload's landing. User-visible files (save, settings) keep the
-## vacate-and-surface behavior instead: main.gd names their stranded path
-## in the failure notice (issue #534 review).
+## lose its prior state (issue #618 review). The restore write goes straight
+## to the vacated path through the same _copy_write_hook seam the temp write
+## uses — nothing at the vacated path needs protecting, and the stranded
+## sibling still holds a tracked copy — and the return value reports only
+## the new payload's landing. When the restore write also fails, the
+## previous bytes stay queryable at the stranded sibling via
+## metadata_recovery_path() (issue #621). User-visible files (save, settings)
+## keep the vacate-and-surface behavior instead: main.gd names their stranded
+## path in the failure notice (issue #534 review).
 func _write_text_file_preserving_previous(path: String, payload: String) -> bool:
 	var previous_existed := FileAccess.file_exists(path)
 	var previous_text := ""
@@ -394,7 +397,7 @@ func _write_text_file_preserving_previous(path: String, payload: String) -> bool
 		return true
 	if previous_existed and not FileAccess.file_exists(path) \
 			and not previous_text.is_empty():
-		_copy_write_impl(path, previous_text)
+		_copy_write_hook.call(path, previous_text)
 	return false
 
 ## Returns a process-private temp sibling for a text write.
@@ -1655,6 +1658,18 @@ func text_recovery_path(path: String) -> String:
 		_text_recovery_paths.erase(key)
 		return ""
 	return tracked
+
+## Returns the stranded recovery sibling for a metadata save destination
+## (UNDO_IDENTITY_PATH / UNDO_TXN_PATH) only while the destination itself
+## is vacated, else "" (issue #621). A preserving write that failed and
+## could not restore its previous bytes leaves them only at the tracked
+## sibling; once the destination holds bytes again — the restore landed,
+## or a later write succeeded — the sibling is a superseded duplicate and
+## a failure notice must not send the player to recover it.
+func metadata_recovery_path(path: String) -> String:
+	if FileAccess.file_exists(path):
+		return ""
+	return text_recovery_path(path)
 
 static func _text_recovery_key(path: String) -> String:
 	return ProjectSettings.globalize_path(path).simplify_path()

@@ -607,7 +607,7 @@ func _confirm_restore_backup() -> void:
 		if bool(outcome.get("recovered", false)):
 			_push_startup_notice("Restore failed: the live save was recovered from the pre-restore snapshot.")
 		else:
-			_push_startup_notice("Restore failed: the live save could not be captured or overwritten.")
+			_push_startup_notice(_restore_metadata_failure_notice("Restore failed: the live save could not be captured or overwritten."))
 		return
 	# The backup file itself survives restore_backup(); if the load gate
 	# rejects the restored save anyway, say so instead of claiming a restore
@@ -1227,6 +1227,19 @@ func _save_failure_notice(generic: String, path: String) -> String:
 		return generic
 	return "%s The previous data is stranded at %s; close anything using it, then move it back or delete it." % [generic, recovery]
 
+## Appends a stranded restore-metadata recovery path to a failed notice,
+## mirroring _save_failure_notice() (issue #621). The identity sidecar and
+## txn marker are written through the preserving path, so a failure whose
+## direct restore also failed leaves their previous bytes only at the
+## dot-prefixed sibling; the notice names it instead of going generic.
+func _restore_metadata_failure_notice(generic: String) -> String:
+	var recovery := GameState.metadata_recovery_path(GameState.UNDO_IDENTITY_PATH)
+	if recovery.is_empty():
+		recovery = GameState.metadata_recovery_path(GameState.UNDO_TXN_PATH)
+	if recovery.is_empty():
+		return generic
+	return "%s The previous restore metadata is stranded at %s; close anything using it, then move it back or delete it." % [generic, recovery]
+
 ## Queue a debounced settings write for continuous widgets (zoom slider, focus
 ## toggle). The in-memory settings update immediately; only the disk write
 ## waits, so a full-range drag costs one write instead of one per step (#544).
@@ -1454,7 +1467,7 @@ func _revert_failed_restore(message: String) -> bool:
 	# newer progress over it (issue #525).
 	GameState.clear_restore_pending()
 	if GameState.undo_restore_backup().is_empty():
-		_load_failed("Restore failed and could not be reverted; the backup is still on disk.")
+		_load_failed(_restore_metadata_failure_notice("Restore failed and could not be reverted; the backup is still on disk."))
 	else:
 		_load_failed(message)
 	return true

@@ -26,6 +26,9 @@ extends "res://tests/test_case.gd"
 #      re-applies its kept staging capture at the startup menu — the newest
 #      colony, never an older undo slot it must not consume; one that
 #      left the live save intact never touches it
+#  13. (issue #621) a preserving restore-metadata write whose direct restore
+#      also failed surfaces the stranded identity-sidecar / txn-marker bytes
+#      in the failure notice, and a fresh instance still refuses the capture
 # =============================================================================
 
 const GameStateScript := preload("res://scripts/game_state.gd")
@@ -76,6 +79,7 @@ func run_tests() -> void:
 	flow_save_failure_notice_names_stranded_recovery()
 	flow_new_game_double_failure_notice_names_stranded_recovery()
 	flow_preserving_text_write_arms(gs)
+	await flow_stranded_restore_metadata_surfaces_in_notice()
 	restore_user_data(previous_user_data)
 
 
@@ -1123,4 +1127,163 @@ func flow_preserving_text_write_arms(gs: Node) -> void:
 
 	GameStateScript._remove_if_exists(probe_path)
 	GameStateScript._remove_if_exists(stale_path)
+	gs.use_local_storage = previous_use_local_storage
+
+
+# ---------------------------------------------------------------------------
+# Flow 17: stranded restore metadata surfaces in the failure notice (issue #621)
+# ---------------------------------------------------------------------------
+# A Windows double-rename failure vacates the identity sidecar, and when the
+# preserving write's direct restore also fails, the previous sidecar bytes
+# survive only at the tracked dot-prefixed sibling. The restore-failure notice
+# must name that sibling instead of going generic — the same surfacing the
+# save/settings notices do — while a fresh instance's identity gate still
+# refuses the capture: the stranded sibling is never read back as the sidecar.
+# The txn-marker destination surfaces the same stranded bytes through
+# metadata_recovery_path().
+
+func flow_stranded_restore_metadata_surfaces_in_notice() -> void:
+	print("\n=== Flow 17: stranded restore metadata surfaces in the failure notice (issue #621) ===")
+	var gs: Node = root.get_node("GameState")
+	var previous_use_local_storage: bool = gs.use_local_storage
+	gs.use_local_storage = false
+	gs.clear_game()
+	var sidecar_path := String(gs.UNDO_IDENTITY_PATH)
+	var sidecar_stale := String(gs._copy_stale_path(sidecar_path))
+	GameStateScript._remove_if_exists(sidecar_path)
+	GameStateScript._remove_if_exists(sidecar_stale)
+
+	gs.save_game(_restore_fixture_save(100))
+	var backup: String = gs.backup_save()
+	if not assert_true(not backup.is_empty(),
+			"backup exists for the stranded-metadata flow"):
+		gs.clear_game()
+		gs.use_local_storage = previous_use_local_storage
+		return
+	gs.save_game(_restore_fixture_save(200))
+	assert_eq(gs.restore_backup(), backup,
+		"fixture: the first restore lands and arms the sidecar")
+	var sidecar_before := read_user_text(sidecar_path)
+	if not assert_true(not sidecar_before.is_empty(),
+			"fixture: the sidecar exists before the failed rewrite"):
+		gs.clear_game()
+		gs.use_local_storage = previous_use_local_storage
+		return
+
+	# Windows-shaped double failure on the sidecar rewrite with a failing
+	# direct restore: the previous sidecar bytes survive only at the tracked
+	# dot-prefixed sibling.
+	var previous_os_hook: Callable = gs._os_has_feature_hook
+	var previous_rename: Callable = gs._rename_hook
+	var previous_copy_write: Callable = gs._copy_write_hook
+	gs._os_has_feature_hook = func(feature: String) -> bool: return feature == "windows"
+	gs._rename_hook = func(from_path: String, to_path: String) -> int:
+		if to_path == sidecar_path and from_path != sidecar_path:
+			return ERR_FILE_CANT_WRITE
+		return gs._rename_file(from_path, to_path)
+	gs._copy_write_hook = func(tmp_path: String, content: String) -> bool:
+		if tmp_path == sidecar_path:
+			return false
+		return gs._copy_write_impl(tmp_path, content)
+
+	var main: Node = load("res://scenes/main.tscn").instantiate()
+	root.add_child(main)
+	await process_frame
+	main.tick_timer.stop()
+	main.state = {}
+	main._confirm_restore_backup()
+	gs._os_has_feature_hook = previous_os_hook
+	gs._rename_hook = previous_rename
+	gs._copy_write_hook = previous_copy_write
+
+	var events: Array = main.state.get("events", [])
+	assert_true(_events_contain(events, "could not be captured or overwritten"),
+		"the restore-failure notice lands")
+	var recovery: String = gs.metadata_recovery_path(sidecar_path)
+	if not assert_true(not recovery.is_empty(),
+			"the stranded sidecar sibling is queryable while the sidecar is vacated"):
+		main.free()
+		gs.clear_game()
+		gs.use_local_storage = previous_use_local_storage
+		return
+	assert_true(_events_contain(events, recovery),
+		"the failure notice names the stranded sidecar sibling")
+	assert_true(main.event_drawer_label.text.contains(recovery),
+		"the event drawer shows the stranded sidecar sibling")
+	assert_false(FileAccess.file_exists(sidecar_path),
+		"the failed preserving write leaves the sidecar path vacated")
+	assert_eq(read_user_text(recovery), sidecar_before,
+		"the stranded sibling holds the previous sidecar bytes")
+	assert_eq(int(gs.load_game().get("tick", -1)), 100,
+		"the aborted restore leaves the live save untouched")
+
+	# A fresh instance still runs the identity gate: the stranded sibling is
+	# never read back as the sidecar, so the capture over the newer live save
+	# stays refused.
+	var save_text := read_user_text(String(gs.SAVE_PATH))
+	var fresh = GameStateScript.new()
+	fresh.use_local_storage = false
+	assert_false(fresh.load_game().is_empty(),
+		"fixture: the fresh instance loads the live save")
+	assert_eq(fresh.undo_restore_backup(), "",
+		"the fresh instance refuses the capture over the stranded sidecar")
+	assert_eq(read_user_text(String(gs.SAVE_PATH)), save_text,
+		"the refused undo leaves the live save byte-identical")
+	fresh.free()
+
+	# The txn-marker destination surfaces the same way: a preserving write
+	# that double-fails with a failing restore strands the previous marker.
+	var marker_path := String(gs.UNDO_TXN_PATH)
+	var marker_stale := String(gs._copy_stale_path(marker_path))
+	GameStateScript._remove_if_exists(marker_path)
+	GameStateScript._remove_if_exists(marker_stale)
+	var marker_before := "{\"expected_identity\":\"old\",\"capture_slot\":\"undo\"}"
+	assert_true(gs._write_text_file(marker_path, marker_before),
+		"fixture: the previous marker lands")
+	gs._os_has_feature_hook = func(feature: String) -> bool: return feature == "windows"
+	gs._rename_hook = func(from_path: String, to_path: String) -> int:
+		if to_path == marker_path and from_path != marker_path:
+			return ERR_FILE_CANT_WRITE
+		return gs._rename_file(from_path, to_path)
+	gs._copy_write_hook = func(tmp_path: String, content: String) -> bool:
+		if tmp_path == marker_path:
+			return false
+		return gs._copy_write_impl(tmp_path, content)
+	var marker_written: bool = gs._write_undo_txn_marker("new-identity", "stage")
+	gs._os_has_feature_hook = previous_os_hook
+	gs._rename_hook = previous_rename
+	gs._copy_write_hook = previous_copy_write
+	assert_false(marker_written, "the marker preserving write reports failure")
+	assert_false(FileAccess.file_exists(marker_path),
+		"the failed marker write leaves the marker path vacated")
+	var marker_recovery: String = gs.metadata_recovery_path(marker_path)
+	assert_true(not marker_recovery.is_empty(),
+		"metadata_recovery_path names the stranded marker sibling")
+	assert_eq(read_user_text(marker_recovery), marker_before,
+		"the stranded sibling holds the previous marker bytes")
+
+	# The undo-revert notice takes the marker branch: with the sidecar
+	# sibling gone, a refused undo names the stranded marker sibling.
+	GameStateScript._remove_if_exists(recovery)
+	gs._restore_pending = true
+	assert_true(main._revert_failed_restore("Restore failed: the live save could not be reverted."),
+		"the armed restore takes the revert path")
+	var revert_events: Array = main.state.get("events", [])
+	assert_true(_events_contain(revert_events, "could not be reverted"),
+		"the undo-revert notice lands")
+	assert_true(_events_contain(revert_events, marker_recovery),
+		"the undo-revert notice names the stranded marker sibling")
+
+	main.free()
+	GameStateScript._remove_if_exists(recovery)
+	GameStateScript._remove_if_exists(marker_recovery)
+	gs.clear_game()
+	var dir := DirAccess.open("user://")
+	if dir != null:
+		var file_name := dir.get_next()
+		while file_name != "":
+			if file_name.begins_with(GameStateScript.BACKUP_PREFIX):
+				dir.remove(file_name)
+			file_name = dir.get_next()
+		dir.list_dir_end()
 	gs.use_local_storage = previous_use_local_storage
