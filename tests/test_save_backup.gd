@@ -324,11 +324,16 @@ func _clear_undo(gs: Node) -> void:
 			DirAccess.remove_absolute(ProjectSettings.globalize_path(slot))
 
 ## Removes every dot-prefixed stray sibling a double-rename failure stranded
-## for one destination, so a flow leaves no litter behind.
+## for one destination, so a flow leaves no litter behind. The listing must
+## begin and include hidden entries: dot-prefixed strays are skipped by
+## default, and a Windows runner lists them where a Linux runner hides them,
+## so an unlisted stray would fail the next flow's temp-file assertion.
 func _remove_text_strays(gs: Node, dst_path: String) -> void:
 	var prefix := String(gs._copy_tmp_path(dst_path)).trim_prefix("user://")
 	var dir := DirAccess.open("user://")
 	if dir != null:
+		dir.list_dir_begin()
+		dir.set_include_hidden(true)
 		var file_name := dir.get_next()
 		while file_name != "":
 			if file_name.begins_with(prefix):
