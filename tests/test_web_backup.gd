@@ -55,6 +55,11 @@ func run_tests() -> void:
 	flow_backup_pruning_avoids_quota_blocked_rotation()
 	flow_backup_save_preserves_existing_when_trimmed_payload_fails()
 	flow_stale_web_instance_cannot_overwrite_newer_save()
+	flow_staged_undo_recovers_when_live_save_absent_web()
+	flow_staged_reapply_refuses_over_a_replacement_web()
+	flow_failed_undo_copy_keeps_identity_metadata_web()
+	flow_failed_reapply_copy_keeps_identity_metadata_web()
+	flow_failed_metadata_rewrite_stays_closed_web()
 	teardown()
 	restore_user_data(previous_user_data)
 
@@ -714,6 +719,129 @@ func flow_stale_web_instance_cannot_overwrite_newer_save() -> void:
 	first.free()
 	second.free()
 
+func flow_staged_undo_recovers_when_live_save_absent_web() -> void:
+	_reset_web_slot()
+	_gs._backup_counter = 0
+	_gs.save_game(_valid_state(10))
+	var backup: String = _gs.backup_save()
+	if not assert_true(not backup.is_empty(), "web backup exists for the missing-live undo flow"):
+		return
+	_gs.save_game(_valid_state(50))
+	_fail_write_keys[GameState.SAVE_KEY] = true
+	assert_eq(_gs.restore_backup(backup), "", "restore fails when the live write fails")
+	_fail_write_keys.clear()
+	assert_true(_ls.has(GameState.UNDO_STAGE_KEY), "the failed restore kept its staging capture")
+	_ls.erase(GameState.SAVE_KEY)
+	assert_false(_gs.has_live_save(), "fixture: no live save before undo")
+	var undone: String = _gs.undo_restore_backup()
+	assert_eq(undone, GameState.UNDO_STAGE_KEY,
+		"stage-only undo proceeds with no live save and a nonempty capture identity")
+	assert_eq(int(_gs.load_game().get("tick", -1)), 50,
+		"the recovered save is the failed restore's pre-restore capture")
+
+func flow_staged_reapply_refuses_over_a_replacement_web() -> void:
+	_reset_web_slot()
+	_gs._backup_counter = 0
+	_gs.save_game(_valid_state(10))
+	var backup: String = _gs.backup_save()
+	if not assert_true(not backup.is_empty(), "web backup exists for the replacement reapply flow"):
+		return
+	_gs.save_game(_valid_state(50))
+	_fail_write_keys[GameState.SAVE_KEY] = true
+	assert_eq(_gs.restore_backup(backup), "", "restore fails when the live write fails")
+	_fail_write_keys.clear()
+	_gs.save_game(_valid_state(60))
+	var replacement := String(_ls[GameState.SAVE_KEY])
+	assert_eq(_gs.reapply_failed_restore_capture(), "",
+		"the identity comparison still refuses a capture over a replacement")
+	assert_eq(String(_ls[GameState.SAVE_KEY]), replacement,
+		"the refused reapply leaves the replacement payload intact")
+	_gs.clear_restore_undo()
+
+func flow_failed_undo_copy_keeps_identity_metadata_web() -> void:
+	_reset_web_slot()
+	_gs._backup_counter = 0
+	_gs.save_game(_valid_state(10))
+	_gs.backup_save()
+	_gs.save_game(_valid_state(50))
+	assert_true(not _gs.restore_backup().is_empty(),
+		"fixture: the restore lands and arms undo")
+	var live_before := String(_ls[GameState.SAVE_KEY])
+	_fail_write_keys[GameState.SAVE_KEY] = true
+	assert_eq(_gs.undo_restore_backup(), "",
+		"undo reports failure when the copy over the live save fails")
+	_fail_write_keys.clear()
+	assert_eq(String(_ls[GameState.SAVE_KEY]), live_before,
+		"the failed undo leaves the live payload intact")
+	assert_true(_ls.has(GameState.UNDO_IDENTITY_KEY),
+		"the failed undo keeps its identity metadata for a retry")
+	assert_true(_ls.has(GameState.UNDO_SAVE_KEY),
+		"the failed undo preserves its recovery slot")
+	assert_false(_gs._restore_metadata_invalid,
+		"the failed undo does not latch the identity guard off")
+	var fresh := _fresh_web_instance()
+	assert_eq(fresh.undo_restore_backup(), GameState.UNDO_SAVE_KEY,
+		"a fresh instance retries the undo past the failed copy")
+	assert_eq(int(fresh.load_game().get("tick", -1)), 50,
+		"the retried undo recovers the pre-restore capture")
+	fresh.free()
+
+func flow_failed_reapply_copy_keeps_identity_metadata_web() -> void:
+	_reset_web_slot()
+	_gs._backup_counter = 0
+	_gs.save_game(_valid_state(10))
+	var backup: String = _gs.backup_save()
+	if not assert_true(not backup.is_empty(), "web backup exists for the failed-reapply flow"):
+		return
+	_gs.save_game(_valid_state(50))
+	_fail_write_keys[GameState.SAVE_KEY] = true
+	assert_eq(_gs.restore_backup(backup), "", "restore fails when the live write fails")
+	_ls.erase(GameState.SAVE_KEY)
+	assert_eq(_gs.reapply_failed_restore_capture(), "",
+		"reapply reports failure when the copy over the live save fails")
+	_fail_write_keys.clear()
+	assert_true(_ls.has(GameState.UNDO_IDENTITY_KEY),
+		"the failed reapply keeps its identity metadata for a retry")
+	assert_true(_ls.has(GameState.UNDO_STAGE_KEY),
+		"the failed reapply preserves its staging capture")
+	var fresh := _fresh_web_instance()
+	assert_eq(fresh.reapply_failed_restore_capture(), GameState.UNDO_STAGE_KEY,
+		"a fresh instance retries the reapply past the failed copy")
+	assert_eq(int(fresh.load_game().get("tick", -1)), 50,
+		"the retried reapply recovers the pre-restore capture")
+	fresh.free()
+
+
+func flow_failed_metadata_rewrite_stays_closed_web() -> void:
+	_reset_web_slot()
+	_gs._backup_counter = 0
+	_gs.save_game(_valid_state(10))
+	var backup: String = _gs.backup_save()
+	if not assert_true(not backup.is_empty(), "web backup exists for the metadata-rewrite flow"):
+		return
+	_gs.save_game(_valid_state(50))
+	_fail_write_keys[GameState.SAVE_KEY] = true
+	assert_eq(_gs.restore_backup(backup), "", "fixture: the restore fails when the live write fails")
+	_fail_write_keys.clear()
+	_ls.erase(GameState.SAVE_KEY)
+	_fail_write_keys[GameState.SAVE_KEY] = true
+	_fail_write_keys[GameState.UNDO_IDENTITY_KEY] = true
+	assert_eq(_gs.reapply_failed_restore_capture(), "",
+		"reapply fails when both the copy and metadata rewrite fail")
+	_fail_write_keys.clear()
+	assert_true(_gs._restore_metadata_invalid,
+		"the failed metadata rewrite latches the identity guard")
+	assert_false(_ls.has(GameState.UNDO_IDENTITY_KEY),
+		"the failed metadata rewrite leaves no usable sidecar")
+	assert_true(_ls.has(GameState.UNDO_STAGE_KEY),
+		"the failed reapply preserves its staging capture")
+	assert_eq(_gs.reapply_failed_restore_capture(), "",
+		"the invalid metadata latch refuses the missing-live retry")
+	assert_false(_gs.has_live_save(), "the refused retry does not recreate the live save")
+	assert_true(_ls.has(GameState.UNDO_STAGE_KEY),
+		"the refused retry preserves the staging capture")
+	_gs.clear_restore_undo()
+
 
 # ── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -728,6 +856,15 @@ func _valid_state(tick: int) -> Dictionary:
 		"builds": [],
 		"events": [],
 	}
+
+func _fresh_web_instance() -> Node:
+	var instance = GameState.new()
+	root.add_child(instance)
+	instance.use_local_storage = true
+	instance._local_storage_reader = _gs._local_storage_reader
+	instance._local_storage_writer = _gs._local_storage_writer
+	instance._local_storage_remover = _gs._local_storage_remover
+	return instance
 
 func _parsed_backups() -> Dictionary:
 	if not _ls.has(GameState.BACKUP_STORAGE_KEY):

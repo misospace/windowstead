@@ -2114,7 +2114,7 @@ func _restore_identity_changed(source: String = "", allow_missing_live: bool = f
 		return false
 	var metadata := _read_restore_identity_metadata()
 	var metadata_present := _restore_metadata_present()
-	if metadata_present and _restore_metadata_invalid:
+	if _restore_metadata_invalid:
 		return true
 	var expected_live := ""
 	if metadata_present:
@@ -2127,11 +2127,16 @@ func _restore_identity_changed(source: String = "", allow_missing_live: bool = f
 		if expected_live.is_empty():
 			return true
 	if not has_live_save():
-		return not (allow_missing_live and expected_live.is_empty())
+		return not allow_missing_live
 	var current_identity := live_save_identity()
 	if current_identity.is_empty():
 		return true
 	return current_identity != expected_live
+
+func _rewrite_restore_identity_metadata(kept: Dictionary) -> void:
+	if kept.is_empty():
+		return
+	_set_restore_identity(String(kept["identity"]))
 
 func undo_restore_backup() -> String:
 	if not _acquire_save_lock_for_write():
@@ -2141,13 +2146,17 @@ func undo_restore_backup() -> String:
 	if _restore_identity_changed(source, source == stage_slot):
 		release_save_lock()
 		return ""
+	var kept_metadata := _read_restore_identity_metadata()
 	_restore_metadata_invalid = not _remove_restore_identity_metadata()
 	if _restore_metadata_invalid:
 		release_save_lock()
 		return ""
 	var slot := _undo_restore_backup_locked()
-	if not slot.is_empty():
-		_bind_current_save_identity()
+	if slot.is_empty():
+		_rewrite_restore_identity_metadata(kept_metadata)
+		release_save_lock()
+		return ""
+	_bind_current_save_identity()
 	release_save_lock()
 	return slot
 
@@ -2199,13 +2208,17 @@ func reapply_failed_restore_capture() -> String:
 	if _restore_identity_changed(_restore_undo_slot(true), true):
 		release_save_lock()
 		return ""
+	var kept_metadata := _read_restore_identity_metadata()
 	_restore_metadata_invalid = not _remove_restore_identity_metadata()
 	if _restore_metadata_invalid:
 		release_save_lock()
 		return ""
 	var slot := _reapply_failed_restore_capture_locked()
-	if not slot.is_empty():
-		_bind_current_save_identity()
+	if slot.is_empty():
+		_rewrite_restore_identity_metadata(kept_metadata)
+		release_save_lock()
+		return ""
+	_bind_current_save_identity()
 	release_save_lock()
 	return slot
 

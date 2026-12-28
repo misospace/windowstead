@@ -125,6 +125,11 @@ func run_tests() -> void:
 	await _legacy_undo_slot_uses_capture_identity()
 	await _external_delete_after_restore_does_not_resurrect_undo()
 	await _remaining_staging_slot_does_not_inherit_consumed_identity()
+	await _staged_undo_recovers_when_the_live_save_is_absent()
+	await _staged_reapply_refuses_over_a_replacement_save()
+	await _failed_undo_copy_keeps_identity_metadata_for_a_retry()
+	await _failed_reapply_copy_keeps_identity_metadata_for_a_retry()
+	await _failed_metadata_rewrite_stays_closed_for_staged_retry()
 	await _a_second_breaker_never_removes_a_held_lock()
 	await _the_default_liveness_probe_answers_for_real_pids()
 	await _a_self_pid_lock_is_claimed_at_depth_zero()
@@ -855,6 +860,193 @@ func _remaining_staging_slot_does_not_inherit_consumed_identity() -> void:
 	fresh.free()
 	autoload_state._restore_metadata_remove_hook = Callable(autoload_state,
 		"_remove_restore_identity_metadata_impl")
+	autoload_state.clear_restore_undo()
+
+
+func _staged_undo_recovers_when_the_live_save_is_absent() -> void:
+	print("")
+	print("--- stage-only undo recovers when the live save is absent (issue #618 review) ---")
+	_reset_session("bottom")
+	if not _write_fixture_save(230):
+		return
+	var autoload_state := _autoload_game_state()
+	assert_true(not autoload_state.backup_save().is_empty(),
+		"fixture: a restore backup exists")
+	assert_true(autoload_state.save_game(_previous_colony_save(231)),
+		"fixture: the live colony advances before the restore")
+	var live_tmp := GameStateScript._copy_tmp_path(SAVE_PATH)
+	var previous_rename: Callable = autoload_state._rename_hook
+	autoload_state._rename_hook = func(from_path: String, to_path: String) -> int:
+		if from_path == live_tmp and to_path == SAVE_PATH:
+			return ERR_FILE_CANT_WRITE
+		return autoload_state._rename_file(from_path, to_path)
+	assert_eq(autoload_state.restore_backup(), "",
+		"fixture: the restore fails when the live replace fails")
+	autoload_state._rename_hook = previous_rename
+	assert_true(FileAccess.file_exists(String(autoload_state.UNDO_STAGE_PATH)),
+		"fixture: the failed restore keeps its staging capture")
+	assert_eq(DirAccess.remove_absolute(ProjectSettings.globalize_path(SAVE_PATH)), OK,
+		"fixture: another actor removes the live save outside Delete Save")
+	assert_eq(autoload_state.undo_restore_backup(),
+		String(autoload_state.UNDO_STAGE_PATH),
+		"stage-only undo proceeds with no live save and a nonempty capture identity")
+	assert_eq(int(autoload_state.load_game().get("tick", -1)), 231,
+		"the recovered save is the failed restore's pre-restore capture")
+	autoload_state.clear_restore_undo()
+
+
+func _staged_reapply_refuses_over_a_replacement_save() -> void:
+	print("")
+	print("--- staged reapply refuses over a replacement save (issue #618 review) ---")
+	_reset_session("bottom")
+	if not _write_fixture_save(233):
+		return
+	var autoload_state := _autoload_game_state()
+	assert_true(not autoload_state.backup_save().is_empty(),
+		"fixture: a restore backup exists")
+	assert_true(autoload_state.save_game(_previous_colony_save(234)),
+		"fixture: the live colony advances before the restore")
+	var live_tmp := GameStateScript._copy_tmp_path(SAVE_PATH)
+	var previous_rename: Callable = autoload_state._rename_hook
+	autoload_state._rename_hook = func(from_path: String, to_path: String) -> int:
+		if from_path == live_tmp and to_path == SAVE_PATH:
+			return ERR_FILE_CANT_WRITE
+		return autoload_state._rename_file(from_path, to_path)
+	assert_eq(autoload_state.restore_backup(), "",
+		"fixture: the restore fails when the live replace fails")
+	autoload_state._rename_hook = previous_rename
+	assert_true(autoload_state.save_game(_previous_colony_save(235)),
+		"fixture: another write replaces the live save")
+	var replacement_text := read_user_text(SAVE_PATH)
+	assert_eq(autoload_state.reapply_failed_restore_capture(), "",
+		"the identity comparison still refuses a capture over a replacement")
+	assert_eq(read_user_text(SAVE_PATH), replacement_text,
+		"the refused reapply leaves the replacement byte-identical")
+	autoload_state.clear_restore_undo()
+
+
+func _failed_undo_copy_keeps_identity_metadata_for_a_retry() -> void:
+	print("")
+	print("--- a failed undo copy keeps its identity metadata for a retry (issue #618 review) ---")
+	_reset_session("bottom")
+	if not _write_fixture_save(240):
+		return
+	var autoload_state := _autoload_game_state()
+	assert_true(not autoload_state.backup_save().is_empty(),
+		"fixture: a restore backup exists")
+	assert_true(autoload_state.save_game(_previous_colony_save(241)),
+		"fixture: the live colony advances before the restore")
+	assert_true(not autoload_state.restore_backup().is_empty(),
+		"fixture: the restore lands and arms undo")
+	var save_before := read_user_text(SAVE_PATH)
+	var live_tmp := GameStateScript._copy_tmp_path(SAVE_PATH)
+	var previous_rename: Callable = autoload_state._rename_hook
+	autoload_state._rename_hook = func(from_path: String, to_path: String) -> int:
+		if from_path == live_tmp and to_path == SAVE_PATH:
+			return ERR_FILE_CANT_WRITE
+		return autoload_state._rename_file(from_path, to_path)
+	assert_eq(autoload_state.undo_restore_backup(), "",
+		"the undo reports failure when the copy over the live save fails")
+	autoload_state._rename_hook = previous_rename
+	assert_eq(read_user_text(SAVE_PATH), save_before,
+		"the failed undo leaves the live save byte-identical")
+	assert_true(FileAccess.file_exists(GameStateScript.UNDO_IDENTITY_PATH),
+		"the failed undo keeps its identity metadata for a retry")
+	assert_true(FileAccess.file_exists(String(autoload_state.UNDO_SAVE_PATH)),
+		"the failed undo preserves its recovery slot")
+	assert_false(autoload_state._restore_metadata_invalid,
+		"the failed undo does not latch the identity guard off")
+	var fresh = GameStateScript.new()
+	fresh.use_local_storage = false
+	assert_false(fresh.load_game().is_empty(),
+		"fixture: a fresh instance loads the unchanged live save")
+	assert_eq(fresh.undo_restore_backup(), String(fresh.UNDO_SAVE_PATH),
+		"a fresh instance retries the undo past the failed copy")
+	assert_eq(int(fresh.load_game().get("tick", -1)), 241,
+		"the retried undo recovers the pre-restore capture")
+	fresh.free()
+
+
+func _failed_reapply_copy_keeps_identity_metadata_for_a_retry() -> void:
+	print("")
+	print("--- a failed reapply copy keeps its identity metadata for a retry (issue #618 review) ---")
+	_reset_session("bottom")
+	if not _write_fixture_save(250):
+		return
+	var autoload_state := _autoload_game_state()
+	assert_true(not autoload_state.backup_save().is_empty(),
+		"fixture: a restore backup exists")
+	assert_true(autoload_state.save_game(_previous_colony_save(251)),
+		"fixture: the live colony advances before the restore")
+	var live_tmp := GameStateScript._copy_tmp_path(SAVE_PATH)
+	var previous_rename: Callable = autoload_state._rename_hook
+	autoload_state._rename_hook = func(from_path: String, to_path: String) -> int:
+		if from_path == live_tmp and to_path == SAVE_PATH:
+			return ERR_FILE_CANT_WRITE
+		return autoload_state._rename_file(from_path, to_path)
+	assert_eq(autoload_state.restore_backup(), "",
+		"fixture: the restore fails when the live replace fails")
+	assert_eq(DirAccess.remove_absolute(ProjectSettings.globalize_path(SAVE_PATH)), OK,
+		"fixture: another actor removes the live save outside Delete Save")
+	assert_eq(autoload_state.reapply_failed_restore_capture(), "",
+		"the reapply reports failure when the copy over the live save fails")
+	autoload_state._rename_hook = previous_rename
+	assert_true(FileAccess.file_exists(GameStateScript.UNDO_IDENTITY_PATH),
+		"the failed reapply keeps its identity metadata for a retry")
+	assert_true(FileAccess.file_exists(String(autoload_state.UNDO_STAGE_PATH)),
+		"the failed reapply preserves its staging capture")
+	var fresh = GameStateScript.new()
+	fresh.use_local_storage = false
+	assert_eq(fresh.reapply_failed_restore_capture(), String(fresh.UNDO_STAGE_PATH),
+		"a fresh instance retries the reapply past the failed copy")
+	assert_eq(int(fresh.load_game().get("tick", -1)), 251,
+		"the retried reapply recovers the pre-restore capture")
+	fresh.free()
+
+
+func _failed_metadata_rewrite_stays_closed_for_staged_retry() -> void:
+	print("")
+	print("--- a failed metadata rewrite stays closed for a staged retry ---")
+	_reset_session("bottom")
+	if not _write_fixture_save(260):
+		return
+	var autoload_state := _autoload_game_state()
+	assert_true(not autoload_state.backup_save().is_empty(),
+		"fixture: a restore backup exists")
+	assert_true(autoload_state.save_game(_previous_colony_save(261)),
+		"fixture: the live colony advances before the restore")
+	var live_tmp := GameStateScript._copy_tmp_path(SAVE_PATH)
+	var previous_rename: Callable = autoload_state._rename_hook
+	autoload_state._rename_hook = func(from_path: String, to_path: String) -> int:
+		if from_path == live_tmp and to_path == SAVE_PATH:
+			return ERR_FILE_CANT_WRITE
+		return autoload_state._rename_file(from_path, to_path)
+	assert_eq(autoload_state.restore_backup(), "",
+		"fixture: the restore fails when the live replace fails")
+	autoload_state._rename_hook = previous_rename
+	assert_eq(DirAccess.remove_absolute(ProjectSettings.globalize_path(SAVE_PATH)), OK,
+		"fixture: the live save is absent for staged recovery")
+	var metadata_tmp := GameStateScript._copy_tmp_path(GameStateScript.UNDO_IDENTITY_PATH) + ".write"
+	var previous_copy_write: Callable = autoload_state._copy_write_hook
+	autoload_state._copy_write_hook = func(tmp_path: String, content: String) -> bool:
+		if tmp_path == live_tmp or tmp_path == metadata_tmp:
+			return false
+		return autoload_state._copy_write_impl(tmp_path, content)
+	assert_eq(autoload_state.reapply_failed_restore_capture(), "",
+		"the reapply fails when both the copy and metadata rewrite fail")
+	autoload_state._copy_write_hook = previous_copy_write
+	assert_true(autoload_state._restore_metadata_invalid,
+		"the failed metadata rewrite latches the identity guard")
+	assert_false(FileAccess.file_exists(GameStateScript.UNDO_IDENTITY_PATH),
+		"the failed metadata rewrite leaves no usable sidecar")
+	assert_true(FileAccess.file_exists(String(autoload_state.UNDO_STAGE_PATH)),
+		"the failed reapply preserves its staging capture")
+	assert_eq(autoload_state.reapply_failed_restore_capture(), "",
+		"the invalid metadata latch refuses the missing-live retry")
+	assert_false(FileAccess.file_exists(SAVE_PATH),
+		"the refused retry does not recreate the live save")
+	assert_true(FileAccess.file_exists(String(autoload_state.UNDO_STAGE_PATH)),
+		"the refused retry preserves the staging capture")
 	autoload_state.clear_restore_undo()
 
 
