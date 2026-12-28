@@ -167,6 +167,7 @@ var _restore_confirm_had_live := false
 ## proceeds, a load succeeds, or the save is confirmed deleted — so no quit
 ## flush can write it over the protected save (PR #599 review).
 var _reset_gate_blocked := false
+var _bootstrap_recovery_path := ""
 var side_header_row: HBoxContainer
 var side_button_row: HBoxContainer
 var side_status_column: VBoxContainer
@@ -353,7 +354,12 @@ func _on_startup_new_game() -> void:
 		# The slot changed between the last check and the force-persist:
 		# bootstrap_state discarded the fresh colony rather than overwrite
 		# the replacement save; recovery is Load Game or a retried reset.
-		_push_startup_notice("New Game cancelled: the save changed while the new colony was being built, so the save was not overwritten. Use Load Game to pick the newer colony up, then try again.")
+		var recovery := _bootstrap_recovery_path
+		_bootstrap_recovery_path = ""
+		if not recovery.is_empty():
+			_push_startup_notice("New Game cancelled: the save could not be overwritten. The previous save is stranded at %s; close anything using it, then move it back to the save path or delete it, and try again." % recovery)
+		else:
+			_push_startup_notice("New Game cancelled: the save changed while the new colony was being built, so the save was not overwritten. Use Load Game to pick the newer colony up, then try again.")
 		return
 	# The notice must be pushed after bootstrap_state(): it replaces the
 	# event log, and sim.push_event() drops events while state has no
@@ -1047,6 +1053,7 @@ func bootstrap_state(expected_identity: String = RESET_BIND_NONE) -> bool:
 	# the lock across it would let the lock go stale under a live writer
 	# (issue #608). The verify-then-persist pair below is the part that
 	# must be atomic, and it takes the lock for itself.
+	_bootstrap_recovery_path = ""
 	_bootstrap_state_build()
 	if not GameState._acquire_save_lock_for_write():
 		# The lock could not be taken, so another instance may be writing
@@ -1081,6 +1088,7 @@ func bootstrap_state(expected_identity: String = RESET_BIND_NONE) -> bool:
 			GameState.clear_restore_pending()
 			GameState.clear_restore_undo()
 		else:
+			_bootstrap_recovery_path = GameState.text_recovery_path(GameState.SAVE_PATH)
 			state = {}
 			_reset_gate_blocked = true
 		apply_orientation_lock_ui()
@@ -1533,7 +1541,12 @@ func _on_dock_side_selected(index: int) -> void:
 			# The slot was replaced while the fresh colony was being built:
 			# bootstrap_state discarded it instead of overwriting the newer
 			# save, and latched persist() against the quit flush.
-			_push_startup_notice("Dock change cancelled: the save changed while the new colony was being built, so the save was not overwritten. Use Load Game to pick the newer colony up, then try again.")
+			var recovery := _bootstrap_recovery_path
+			_bootstrap_recovery_path = ""
+			if not recovery.is_empty():
+				_push_startup_notice("Dock change cancelled: the save could not be overwritten. The previous save is stranded at %s; close anything using it, then move it back to the save path or delete it, and try again." % recovery)
+			else:
+				_push_startup_notice("Dock change cancelled: the save changed while the new colony was being built, so the save was not overwritten. Use Load Game to pick the newer colony up, then try again.")
 			set_menu_mode(previous_mode)
 			return
 		push_event("Dock orientation changed. The colony replanned itself for the new strip.")

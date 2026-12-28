@@ -74,6 +74,7 @@ func run_tests() -> void:
 	await flow_failed_restore_recovers_lost_live_save()
 	flow_text_double_failure_surfaces_recovery_path(gs)
 	flow_save_failure_notice_names_stranded_recovery()
+	flow_new_game_double_failure_notice_names_stranded_recovery()
 	restore_user_data(previous_user_data)
 
 
@@ -963,6 +964,60 @@ func flow_save_failure_notice_names_stranded_recovery() -> void:
 	assert_eq(String(latest_events[0].get("text", "")),
 		"Save failed: colony progress is not being persisted.",
 		"without a stranded recovery the generic notice stays unchanged")
+	main.free()
+	gs.clear_game()
+	GameStateScript._remove_if_exists(stale_path)
+
+
+## New Game double-failure: when the force-persist inside bootstrap_state()
+## hits the Windows double-failure path (both the temp rename and the rollback
+## rename fail), bootstrap_state() must capture the recovery path so the
+## caller can surface it instead of discarding it via state = {}.
+func flow_new_game_double_failure_notice_names_stranded_recovery() -> void:
+	print("\n=== Flow 15: New Game double failure captures recovery path ===")
+	var gs: Node = root.get_node("GameState")
+	gs.clear_game()
+	gs.use_local_storage = false
+	var save_path := String(gs.SAVE_PATH)
+	var stale_path := String(gs._copy_stale_path(save_path))
+	GameStateScript._remove_if_exists(stale_path)
+
+	assert_true(gs.save_game({"tick": 1, "resources": {}, "events": []}),
+		"fixture: the live save lands through save_game")
+	var previous_os_hook: Callable = gs._os_has_feature_hook
+	var previous_rename: Callable = gs._rename_hook
+	gs._os_has_feature_hook = func(feature: String) -> bool: return feature == "windows"
+	gs._rename_hook = func(from_path: String, to_path: String) -> int:
+		if to_path == save_path and from_path != save_path:
+			return ERR_FILE_CANT_WRITE
+		return gs._rename_file(from_path, to_path)
+	var main_script: GDScript = load("res://tests/bootstrap_probe.gd")
+	var main: Control = main_script.new()
+	main.state = {"tick": 0, "resources": {}, "events": []}
+	var identity: String = gs.live_save_identity()
+	var bootstrapped: bool = main.bootstrap_state(identity)
+	gs._os_has_feature_hook = previous_os_hook
+	gs._rename_hook = previous_rename
+	var recovery: String = gs.text_recovery_path(save_path)
+	if not assert_true(not recovery.is_empty(),
+			"the stranded recovery path is tracked on the autoload"):
+		main.free()
+		GameStateScript._remove_if_exists(stale_path)
+		return
+	assert_false(bootstrapped,
+		"bootstrap_state reports the persist failure")
+	assert_eq(main._bootstrap_recovery_path, recovery,
+		"bootstrap_state captures the stranded recovery path")
+	assert_false(FileAccess.file_exists(save_path),
+		"the live save path is absent after the double failure")
+	assert_true(read_user_text(recovery).contains("\"tick\":1"),
+		"the stranded sibling holds the pre-failure save bytes")
+	assert_true(main._reset_gate_blocked,
+		"the failed bootstrap latches persist off")
+
+	DirAccess.remove_absolute(ProjectSettings.globalize_path(recovery))
+	assert_eq(gs.text_recovery_path(save_path), "",
+		"removing the stranded sibling clears tracking")
 	main.free()
 	gs.clear_game()
 	GameStateScript._remove_if_exists(stale_path)
