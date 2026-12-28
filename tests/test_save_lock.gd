@@ -130,6 +130,8 @@ func run_tests() -> void:
 	await _failed_undo_copy_keeps_identity_metadata_for_a_retry()
 	await _failed_reapply_copy_keeps_identity_metadata_for_a_retry()
 	await _failed_metadata_rewrite_stays_closed_for_staged_retry()
+	await _interrupted_restore_keeps_replacement_identity_for_undo()
+	await _interrupted_restore_with_failed_promotion_keeps_identity_for_undo()
 	await _text_write_temps_are_private_and_unique()
 	await _a_second_breaker_never_removes_a_held_lock()
 	await _the_default_liveness_probe_answers_for_real_pids()
@@ -1048,6 +1050,77 @@ func _failed_metadata_rewrite_stays_closed_for_staged_retry() -> void:
 		"the refused retry does not recreate the live save")
 	assert_true(FileAccess.file_exists(String(autoload_state.UNDO_STAGE_PATH)),
 		"the refused retry preserves the staging capture")
+	autoload_state.clear_restore_undo()
+
+
+## Issue #618 review: the restore identity sidecar must name the replacement
+## live save BEFORE the live save is replaced, so a process that dies between
+## the live replacement and restore_backup()'s post-restore update cannot
+## strand the staged capture. Running the locked section directly simulates
+## that interruption: no post-restore metadata update ever runs.
+func _interrupted_restore_keeps_replacement_identity_for_undo() -> void:
+	print("")
+	print("--- an interrupted restore keeps the replacement identity for undo (issue #618 review) ---")
+	_reset_session("bottom")
+	if not _write_fixture_save(270):
+		return
+	var autoload_state := _autoload_game_state()
+	assert_true(not autoload_state.backup_save().is_empty(),
+		"fixture: a restore backup exists")
+	assert_true(autoload_state.save_game(_previous_colony_save(271)),
+		"fixture: the live colony advances before the restore")
+	var restored: String = autoload_state._restore_backup_locked()
+	assert_true(not restored.is_empty(), "fixture: the restore lands")
+	assert_true(FileAccess.file_exists(GameStateScript.UNDO_IDENTITY_PATH),
+		"the interrupted restore leaves the identity sidecar on disk")
+	var fresh = GameStateScript.new()
+	fresh.use_local_storage = false
+	assert_false(fresh.load_game().is_empty(),
+		"fixture: a fresh instance loads the restored save")
+	assert_eq(fresh.undo_restore_backup(), GameStateScript.UNDO_SAVE_PATH,
+		"a fresh instance undo recovers the pre-restore capture")
+	assert_eq(int(fresh.load_game().get("tick", -1)), 271,
+		"the recovered save is the pre-restore colony")
+	fresh.free()
+	autoload_state.clear_restore_undo()
+
+
+## The same interruption across the failed-promotion branch: the staging
+## capture survives in the staging slot, and the sidecar must still name the
+## replacement live save so a fresh instance can apply it.
+func _interrupted_restore_with_failed_promotion_keeps_identity_for_undo() -> void:
+	print("")
+	print("--- an interrupted restore with a failed promotion keeps its identity for undo (issue #618 review) ---")
+	_reset_session("bottom")
+	if not _write_fixture_save(280):
+		return
+	var autoload_state := _autoload_game_state()
+	assert_true(not autoload_state.backup_save().is_empty(),
+		"fixture: a restore backup exists")
+	assert_true(autoload_state.save_game(_previous_colony_save(281)),
+		"fixture: the live colony advances before the restore")
+	var previous_rename: Callable = autoload_state._rename_hook
+	autoload_state._rename_hook = func(from_path: String, to_path: String) -> int:
+		if to_path == GameStateScript.UNDO_SAVE_PATH:
+			return ERR_FILE_CANT_WRITE
+		return autoload_state._rename_file(from_path, to_path)
+	var restored: String = autoload_state._restore_backup_locked()
+	autoload_state._rename_hook = previous_rename
+	assert_true(not restored.is_empty(),
+		"fixture: the restore lands despite the failed promotion")
+	assert_true(FileAccess.file_exists(String(autoload_state.UNDO_STAGE_PATH)),
+		"fixture: the failed promotion keeps the staging capture")
+	assert_true(FileAccess.file_exists(GameStateScript.UNDO_IDENTITY_PATH),
+		"the identity sidecar survives the failed promotion")
+	var fresh = GameStateScript.new()
+	fresh.use_local_storage = false
+	assert_false(fresh.load_game().is_empty(),
+		"fixture: a fresh instance loads the restored save")
+	assert_eq(fresh.undo_restore_backup(), GameStateScript.UNDO_STAGE_PATH,
+		"a fresh instance undo recovers the staging capture")
+	assert_eq(int(fresh.load_game().get("tick", -1)), 281,
+		"the recovered save is the pre-restore colony")
+	fresh.free()
 	autoload_state.clear_restore_undo()
 
 

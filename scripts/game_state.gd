@@ -1968,6 +1968,22 @@ func _restore_backup_locked(path: String = "") -> String:
 	# copy of the replaced save, so a restore that later fails must put it
 	# back rather than discard it (issue #595 review).
 	var kept_stage := _read_stage_payload()
+	# Load the replacement before staging so the restore identity metadata can
+	# name it BEFORE the live save is touched: while a capture slot remains,
+	# the sidecar must identify the live save that capture applies over at
+	# every interruption point, and a crash after the live replacement but
+	# before a later metadata update would otherwise strand the capture
+	# (issue #618 review). restore_backup()'s post-restore update re-affirms
+	# the identity from the live file itself.
+	var payload: Variant = null
+	var replacement_identity := ""
+	if use_local_storage:
+		var payloads := _load_web_backups()
+		payload = payloads.get(source, {})
+		if payload is Dictionary and not (payload as Dictionary).is_empty():
+			replacement_identity = JSON.stringify(payload)
+	else:
+		replacement_identity = _save_identity_at(source)
 	var staged := false
 	var staged_json := ""
 	if use_local_storage:
@@ -1985,16 +2001,14 @@ func _restore_backup_locked(path: String = "") -> String:
 			staged = bool(_local_storage_writer.call(UNDO_STAGE_KEY, staged_json))
 			if not staged:
 				return ""
-			_set_restore_identity(live_save_identity())
 	elif FileAccess.file_exists(SAVE_PATH):
 		staged = _copy_file(SAVE_PATH, UNDO_STAGE_PATH)
 		if not staged:
 			return ""
-		_set_restore_identity(live_save_identity())
+	if staged:
+		_set_restore_identity(replacement_identity)
 	var restored := ""
 	if use_local_storage:
-		var payloads := _load_web_backups()
-		var payload: Variant = payloads.get(source, {})
 		if payload is Dictionary and not (payload as Dictionary).is_empty():
 			if bool(_local_storage_writer.call(SAVE_KEY, JSON.stringify(payload))):
 				restored = source
@@ -2044,6 +2058,10 @@ func _restore_backup_locked(path: String = "") -> String:
 		# Undo Restore recovers it in-app until the next restore
 		# supersedes it or clear_restore_undo() drops it with the colony.
 		_clear_undo_slot()
+		if not staged:
+			# Nothing was captured, so no identity stays armed: drop the
+			# stale sidecar rather than let an older capture match it.
+			_restore_metadata_invalid = not _remove_restore_identity_metadata()
 	# A landed restore arms the revert flag when it published a capture —
 	# promoted into the undo slot, or kept in the staging slot after a
 	# failed promotion — because undo_restore_backup() reaches both, so
@@ -2293,25 +2311,27 @@ func _clear_restore_undo_locked() -> void:
 	_discard_undo_staging()
 	_restore_metadata_invalid = not _remove_restore_identity_metadata()
 
+## Drops the undo slot without touching the live save or the identity
+## sidecar: while a capture slot remains, the sidecar written when the
+## capture was staged still names the live save it applies over, and
+## clear_restore_undo() removes the sidecar explicitly with both slots.
 func _clear_undo_slot() -> void:
 	if use_local_storage:
 		_local_storage_remover.call(UNDO_SAVE_KEY)
 	if FileAccess.file_exists(UNDO_SAVE_PATH):
 		DirAccess.remove_absolute(ProjectSettings.globalize_path(UNDO_SAVE_PATH))
-	_remove_restore_identity_metadata()
 
 ## Drops the pre-restore staging slot (issue #595) without touching the
-## undo slot or the live save. restore_backup() calls it only once a
-## promotion consumes the capture it wrote; a failed promotion or failed
-## restore keeps the slot instead. clear_restore_undo() drops both slots
-## with the colony so a file left by an interrupted restore cannot outlive
-## it.
+## undo slot, the live save, or the identity sidecar: the promoted undo
+## slot keeps the capture, so the sidecar stays armed until
+## clear_restore_undo() drops both slots and the sidecar with the colony.
+## restore_backup() calls it only once a promotion consumes the capture it
+## wrote; a failed promotion or failed restore keeps the slot instead.
 func _discard_undo_staging() -> void:
 	if use_local_storage:
 		_local_storage_remover.call(UNDO_STAGE_KEY)
 	if FileAccess.file_exists(UNDO_STAGE_PATH):
 		DirAccess.remove_absolute(ProjectSettings.globalize_path(UNDO_STAGE_PATH))
-	_remove_restore_identity_metadata()
 
 ## Reads the capture currently sitting in the staging slot, or {} when there
 ## is none. restore_backup() reads this BEFORE overwriting the slot, so a
