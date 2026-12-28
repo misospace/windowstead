@@ -883,11 +883,13 @@ func _remove_restore_identity_metadata_impl() -> bool:
 ## Writes the identity sidecar. `capture` names the slot holding the newest
 ## capture ("undo"/"stage"), or "" for a sidecar without a designation; a
 ## sidecar without a readable capture falls back to the legacy slot
-## preference.
-func _set_restore_identity(identity: String, capture: String = "") -> void:
+## preference. Returns whether the sidecar is durably in its intended state;
+## false means recovery metadata could not be established, so a caller that
+## must not proceed without it aborts instead (issue #618 review).
+func _set_restore_identity(identity: String, capture: String = "") -> bool:
 	if not has_restore_undo():
 		_restore_metadata_invalid = not _remove_restore_identity_metadata()
-		return
+		return not _restore_metadata_invalid
 	var payload_dict := {"identity": identity}
 	if not capture.is_empty():
 		payload_dict["capture"] = capture
@@ -900,6 +902,7 @@ func _set_restore_identity(identity: String, capture: String = "") -> void:
 	_restore_metadata_invalid = not written
 	if not written:
 		_remove_restore_identity_metadata()
+	return written
 
 ## The capture slot the sidecar designates, or "" when the sidecar is
 ## missing, unreadable, or carries no designation (issue #618 review).
@@ -2048,15 +2051,19 @@ func _restore_backup_locked(path: String = "") -> String:
 		staged = _copy_file(SAVE_PATH, UNDO_STAGE_PATH)
 		if not staged:
 			return ""
+	var designation_durable := true
 	if staged:
-		_set_restore_identity(replacement_identity, "stage")
+		# Abort before the replacement unless the recovery metadata is
+		# durable (issue #618 review).
+		designation_durable = _set_restore_identity(replacement_identity, "stage")
 	var restored := ""
-	if use_local_storage:
-		if payload is Dictionary and not (payload as Dictionary).is_empty():
-			if bool(_local_storage_writer.call(SAVE_KEY, JSON.stringify(payload))):
-				restored = source
-	elif _copy_file(String(source), SAVE_PATH):
-		restored = String(source)
+	if designation_durable:
+		if use_local_storage:
+			if payload is Dictionary and not (payload as Dictionary).is_empty():
+				if bool(_local_storage_writer.call(SAVE_KEY, JSON.stringify(payload))):
+					restored = source
+		elif _copy_file(String(source), SAVE_PATH):
+			restored = String(source)
 	if restored.is_empty():
 		# The failed restore has not earned the undo slot, but its staging
 		# capture is the pre-restore save and stays put — a replace
@@ -2076,11 +2083,14 @@ func _restore_backup_locked(path: String = "") -> String:
 		if staged and not kept_stage.is_empty() and _undo_slot_empty():
 			_write_undo_payload(kept_stage)
 		_restore_pending = false
-		# No capture designation: the failed restore's own staging capture
-		# duplicates the live save and is the reapply recovery copy, while
-		# undo keeps the legacy preference for the previous snapshot in the
-		# undo slot (issue #595, issue #618 review).
-		_set_restore_identity(live_save_identity())
+		if designation_durable:
+			# No capture designation: the failed restore's own staging capture
+			# duplicates the live save and is the reapply recovery copy, while
+			# undo keeps the legacy preference for the previous snapshot in the
+			# undo slot (issue #595, issue #618 review).
+			_set_restore_identity(live_save_identity())
+		# else: the designation write failed; a rewrite would fail again and
+		# risk removing a sidecar tie still accurate for the untouched save.
 		return ""
 	# Only a restore that landed AND published the pre-restore capture can
 	# be reverted; a no-live-save restore arms nothing. A landed restore

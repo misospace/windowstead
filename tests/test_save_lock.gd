@@ -102,6 +102,7 @@ func run_tests() -> void:
 	await _new_game_cancels_under_a_foreign_lock()
 	await _blocked_new_game_latches_persist_off()
 	await _dock_change_cancels_under_a_foreign_lock()
+	await _dock_change_cancels_and_reverts_when_bootstrap_fails()
 	await _bootstrap_refuses_under_a_foreign_lock()
 	await _blocked_bootstrap_keeps_the_undo_slot()
 	await _identity_mismatch_bootstrap_keeps_restore_bookkeeping()
@@ -134,6 +135,7 @@ func run_tests() -> void:
 	await _interrupted_restore_keeps_replacement_identity_for_undo()
 	await _interrupted_restore_with_failed_promotion_keeps_identity_for_undo()
 	await _interrupted_restore_before_the_replacement_completes_undo()
+	await _interrupted_restore_before_the_sidecar_write_keeps_the_prior_undo_target()
 	await _interrupted_restore_after_replacement_prefers_the_staged_capture()
 	await _interrupted_undo_after_the_sidecar_drop_completes_from_the_marker()
 	await _interrupted_undo_after_the_copy_landed_completes_idempotently()
@@ -239,6 +241,50 @@ func _dock_change_cancels_under_a_foreign_lock() -> void:
 		"the blocked dock change leaves the save byte-identical")
 	assert_false(main.game_active,
 		"the blocked dock change bootstraps no colony")
+
+
+## Issue #618 review: a cross-family dock change whose bootstrap fails must
+## not leave the new orientation persisted or displayed. The cancel path
+## reverts the dropdown, the persisted settings, and the layout back to the
+## previous anchor, so the reported cancellation is truthful.
+func _dock_change_cancels_and_reverts_when_bootstrap_fails() -> void:
+	print("")
+	print("--- a dock change cancelled by a failed bootstrap reverts the orientation (issue #618 review) ---")
+	_reset_session("bottom")
+	if not _write_fixture_save(113):
+		return
+	var save_before := read_user_text(SAVE_PATH)
+	var autoload_state := _autoload_game_state()
+	# Fail only the live-save write the bootstrap's forced persist performs:
+	# the gate's backup and the settings write still land, so the flow
+	# reaches bootstrap_state() and fails at the persist.
+	var live_tmp_prefix := String(autoload_state._copy_tmp_path(SAVE_PATH))
+	var previous_hook: Callable = autoload_state._copy_write_hook
+	autoload_state._copy_write_hook = func(tmp_path: String, content: String) -> bool:
+		if tmp_path.begins_with(live_tmp_prefix):
+			return false
+		return autoload_state._copy_write_impl(tmp_path, content)
+
+	_select_dock_option(DOCK_OPTION_RIGHT)
+	await process_frame
+	autoload_state._copy_write_hook = previous_hook
+
+	assert_true(_events_mention("Dock change cancelled"),
+		"the failed bootstrap cancels the dock change")
+	assert_eq(main.dock_side_option.selected, DOCK_OPTION_BOTTOM,
+		"the cancelled dock change reverts the dropdown")
+	assert_eq(String(main.settings.get("dock_anchor", "")), "bottom",
+		"the cancelled dock change reverts the in-memory anchor")
+	var persisted: Dictionary = {}
+	var parsed: Variant = JSON.parse_string(read_user_text(GameStateScript.SETTINGS_PATH))
+	if parsed is Dictionary:
+		persisted = parsed
+	assert_eq(String(persisted.get("dock_anchor", "")), "bottom",
+		"the cancelled dock change reverts the persisted anchor")
+	assert_eq(main.anchor_family, "bottom",
+		"the cancelled dock change reverts the layout")
+	assert_eq(read_user_text(SAVE_PATH), save_before,
+		"the cancelled dock change leaves the save byte-identical")
 
 
 ## bootstrap_state() verifies the save identity and then persists the fresh
@@ -1207,6 +1253,45 @@ func _interrupted_restore_before_the_replacement_completes_undo() -> void:
 	assert_eq(read_user_text(String(fresh.UNDO_SAVE_PATH)),
 		JSON.stringify(_previous_colony_save(299)),
 		"the older undo slot stays byte-identical")
+	fresh.free()
+	autoload_state.clear_restore_undo()
+
+
+## Issue #618 review (stage/sidecar window): a crash after the staging write
+## but before the sidecar designation leaves the previous designation
+## authoritative. The interrupted restore never replaced the live save, so its
+## capture duplicates it; undo applies the previous designation's slot — the
+## undo of the last completed restore — and the staged capture survives.
+func _interrupted_restore_before_the_sidecar_write_keeps_the_prior_undo_target() -> void:
+	print("")
+	print("--- an interrupted restore before the sidecar write keeps the prior undo target (issue #618 review) ---")
+	_reset_session("bottom")
+	if not _write_fixture_save(340):
+		return
+	var autoload_state := _autoload_game_state()
+	var backup: String = autoload_state.backup_save()
+	assert_true(not backup.is_empty(),
+		"fixture: a restore backup exists")
+	assert_true(autoload_state.save_game(_previous_colony_save(341)),
+		"fixture: the live colony advances before the completed restore")
+	assert_true(not autoload_state.restore_backup(backup).is_empty(),
+		"fixture: the completed restore lands and designates its undo slot")
+	# The persisted state a crash between the staging write and the sidecar
+	# designation leaves: the staging slot holds the live save, and the
+	# sidecar still carries the completed restore's designation.
+	assert_true(autoload_state._copy_file(SAVE_PATH,
+			String(autoload_state.UNDO_STAGE_PATH)),
+		"fixture: the interrupted restore's staging capture exists")
+	var fresh = GameStateScript.new()
+	fresh.use_local_storage = false
+	assert_false(fresh.load_game().is_empty(),
+		"fixture: a fresh instance loads the unchanged live save")
+	assert_eq(fresh.undo_restore_backup(), GameStateScript.UNDO_SAVE_PATH,
+		"undo applies the previous designation's undo slot")
+	assert_eq(int(fresh.load_game().get("tick", -1)), 341,
+		"the undo recovers the pre-restore colony")
+	assert_eq(int(fresh.load_game(String(fresh.UNDO_STAGE_PATH)).get("tick", -1)), 340,
+		"the interrupted restore's capture survives unconsumed")
 	fresh.free()
 	autoload_state.clear_restore_undo()
 

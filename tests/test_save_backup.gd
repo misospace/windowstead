@@ -48,6 +48,7 @@ func run_tests() -> void:
 	flow_failed_restore_moves_kept_capture_to_undo_slot(gs)
 	flow_double_failure_keeps_staging_capture(gs)
 	flow_failed_restore_keeps_occupied_undo_slot(gs)
+	flow_restore_aborts_when_the_stage_designation_fails(gs)
 
 	flow_copy_failure_preserves_destination(gs)
 	flow_rename_failure_preserves_destination(gs)
@@ -603,6 +604,63 @@ func flow_failed_restore_keeps_occupied_undo_slot(gs: Node) -> void:
 		"a failed restore never displaces the occupied undo snapshot")
 	assert_true(gs.has_restore_undo(), "the captures are still surfaced as an undo")
 	assert_false(gs.restore_is_pending(), "a failed restore arms nothing")
+	_clear_backups(gs)
+	_clear_undo(gs)
+
+# ---------------------------------------------------------------------------
+# Flow 3g8: a restore aborts before the replacement when the stage
+# designation cannot be made durable (issue #618 review)
+# ---------------------------------------------------------------------------
+# The sidecar tie must be durable before the live save is replaced: a landed
+# replacement whose capture has no persisted recovery metadata strands the
+# undo a fresh instance needs, because the capture can no longer be tied to
+# the live save it applies over. Aborting leaves the live save untouched and
+# the staging capture — a duplicate of it — as the reapply copy.
+
+func flow_restore_aborts_when_the_stage_designation_fails(gs: Node) -> void:
+	print("\n=== Flow 3g8: a restore aborts when the stage designation is not durable (issue #618 review) ===")
+	gs.clear_game()
+	_clear_backups(gs)
+	_clear_undo(gs)
+	gs._backup_counter = 0
+
+	gs.save_game({"tick": 5, "resources": {"wood": 1}, "harvested": {}, "workers": [], "tiles": [], "builds": [], "events": [], "save_version": 2})
+	var backup: String = gs.backup_save()
+	if not assert_true(not backup.is_empty(), "backup exists for the designation-failure flow"):
+		return
+	gs.save_game({"tick": 100, "resources": {"wood": 1}, "harvested": {}, "workers": [], "tiles": [], "builds": [], "events": [], "save_version": 2})
+
+	# Fail only the sidecar write: the staging capture lands, but the
+	# designation cannot, so the restore must abort before the replacement.
+	var sidecar_tmp_prefix := String(gs._copy_tmp_path(String(gs.UNDO_IDENTITY_PATH)))
+	var previous_hook: Callable = gs._copy_write_hook
+	gs._copy_write_hook = func(tmp_path: String, content: String) -> bool:
+		if tmp_path.begins_with(sidecar_tmp_prefix):
+			return false
+		return gs._copy_write_impl(tmp_path, content)
+	assert_eq(gs.restore_backup(backup), "",
+		"the restore aborts when the stage designation is not durable")
+	gs._copy_write_hook = previous_hook
+
+	assert_eq(int(gs.load_game().get("tick", -1)), 100,
+		"the aborted restore leaves the live save untouched")
+	assert_true(FileAccess.file_exists(String(gs.UNDO_STAGE_PATH)),
+		"the aborted restore keeps its staging capture")
+	assert_eq(int(gs.load_game(String(gs.UNDO_STAGE_PATH)).get("tick", -1)), 100,
+		"the staging capture duplicates the untouched live save")
+	assert_false(FileAccess.file_exists(String(gs.UNDO_SAVE_PATH)),
+		"the aborted restore promotes nothing into the undo slot")
+	assert_false(gs.restore_is_pending(),
+		"the aborted restore arms no revert flag")
+	assert_eq(gs.list_backups().size(), 1,
+		"the backup survives the aborted restore")
+
+	# Once the storage recovers, the same restore lands and its promotion
+	# makes the pre-restore capture undoable again.
+	assert_eq(gs.restore_backup(backup), backup,
+		"the retried restore lands once the sidecar write succeeds")
+	assert_eq(int(gs.load_game().get("tick", -1)), 5,
+		"the retried restore applies the backup")
 	_clear_backups(gs)
 	_clear_undo(gs)
 

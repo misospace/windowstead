@@ -1528,6 +1528,7 @@ func _on_dock_side_selected(index: int) -> void:
 		return
 	var previous_family := anchor_family
 	var previous_mode := menu_mode
+	var previous_anchor := String(settings.get("dock_anchor", "bottom"))
 	var chosen_anchor := dock_anchor_from_option(index)
 	var crossing_family := previous_family != LayoutMath.anchor_family_from_dock_anchor(chosen_anchor)
 	if crossing_family:
@@ -1550,6 +1551,12 @@ func _on_dock_side_selected(index: int) -> void:
 			# The slot was replaced while the fresh colony was being built:
 			# bootstrap_state discarded it instead of overwriting the newer
 			# save, and latched persist() against the quit flush.
+			# A cancelled change leaves no trace: revert the dropdown, the
+			# persisted settings, and the layout (PR #618 review).
+			sync_dock_option(previous_anchor)
+			save_settings()
+			apply_dock_position()
+			build_world()
 			var recovery := _bootstrap_recovery_path
 			_bootstrap_recovery_path = ""
 			if not recovery.is_empty():
