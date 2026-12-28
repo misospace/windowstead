@@ -44,8 +44,20 @@ const MAX_BACKUPS := 5
 # never evict the backup that same restore is about to read.
 const UNDO_SAVE_KEY := "windowstead-save-v2-undo"
 const UNDO_SAVE_PATH := "user://windowstead-undo.save"
+# Restore identity sidecar (issue #618 review): names the live save a
+# capture applies over, plus which slot holds that capture ("undo"/"stage").
+# The capture field is the persisted transaction state that tells a fresh
+# instance which capture an interrupted restore or undo selected, so slot
+# preference alone can never apply an older capture over a newer one.
 const UNDO_IDENTITY_KEY := "windowstead-save-v2-undo-identity"
 const UNDO_IDENTITY_PATH := "user://windowstead-undo-identity.json"
+# Undo copy-back transaction marker (issue #618 review): written before the
+# sidecar drop and removed only after the capture copy and slot consumption
+# land, so a process that dies between the drop and the copy leaves durable
+# state naming the interrupted undo's expected live identity and capture
+# slot. A fresh instance completes that undo instead of refusing it.
+const UNDO_TXN_KEY := "windowstead-save-v2-undo-txn"
+const UNDO_TXN_PATH := "user://windowstead-undo-txn.json"
 
 # Staging slot for the pre-restore snapshot (issue #595). restore_backup()
 # writes the live save here FIRST and only promotes it into UNDO_SAVE_*
@@ -868,11 +880,18 @@ func _remove_restore_identity_metadata_impl() -> bool:
 			and not FileAccess.file_exists(UNDO_IDENTITY_PATH)
 	return true
 
-func _set_restore_identity(identity: String) -> void:
+## Writes the identity sidecar. `capture` names the slot holding the newest
+## capture ("undo"/"stage"), or "" for a sidecar without a designation; a
+## sidecar without a readable capture falls back to the legacy slot
+## preference.
+func _set_restore_identity(identity: String, capture: String = "") -> void:
 	if not has_restore_undo():
 		_restore_metadata_invalid = not _remove_restore_identity_metadata()
 		return
-	var payload := JSON.stringify({"identity": identity})
+	var payload_dict := {"identity": identity}
+	if not capture.is_empty():
+		payload_dict["capture"] = capture
+	var payload := JSON.stringify(payload_dict)
 	var written := false
 	if use_local_storage:
 		written = bool(_local_storage_writer.call(UNDO_IDENTITY_KEY, payload))
@@ -881,6 +900,30 @@ func _set_restore_identity(identity: String) -> void:
 	_restore_metadata_invalid = not written
 	if not written:
 		_remove_restore_identity_metadata()
+
+## The capture slot the sidecar designates, or "" when the sidecar is
+## missing, unreadable, or carries no designation (issue #618 review).
+func _restore_sidecar_capture_slot() -> String:
+	var metadata := _read_restore_identity_metadata()
+	var capture: Variant = metadata.get("capture", "")
+	if capture is String and (capture == "undo" or capture == "stage"):
+		return String(capture)
+	return ""
+
+## The capture designation to keep when rewriting the sidecar: the one it
+## already carries, else the slot a fresh designation would find (issue
+## #618 review).
+func _restore_capture_field_to_keep() -> String:
+	var capture := _restore_sidecar_capture_slot()
+	if not capture.is_empty():
+		return capture
+	var stage_slot := UNDO_STAGE_KEY if use_local_storage else UNDO_STAGE_PATH
+	var undo_slot := UNDO_SAVE_KEY if use_local_storage else UNDO_SAVE_PATH
+	if _restore_slot_present(stage_slot):
+		return "stage"
+	if _restore_slot_present(undo_slot):
+		return "undo"
+	return ""
 
 
 # Shared post-load pipeline used by both the desktop and web load paths
@@ -1941,7 +1984,7 @@ func restore_backup(path: String = "") -> String:
 	if not restored.is_empty():
 		_bind_current_save_identity()
 		if restore_is_pending():
-			_set_restore_identity(_save_identity)
+			_set_restore_identity(_save_identity, _restore_capture_field_to_keep())
 	release_save_lock()
 	return restored
 
@@ -2006,7 +2049,7 @@ func _restore_backup_locked(path: String = "") -> String:
 		if not staged:
 			return ""
 	if staged:
-		_set_restore_identity(replacement_identity)
+		_set_restore_identity(replacement_identity, "stage")
 	var restored := ""
 	if use_local_storage:
 		if payload is Dictionary and not (payload as Dictionary).is_empty():
@@ -2033,6 +2076,10 @@ func _restore_backup_locked(path: String = "") -> String:
 		if staged and not kept_stage.is_empty() and _undo_slot_empty():
 			_write_undo_payload(kept_stage)
 		_restore_pending = false
+		# No capture designation: the failed restore's own staging capture
+		# duplicates the live save and is the reapply recovery copy, while
+		# undo keeps the legacy preference for the previous snapshot in the
+		# undo slot (issue #595, issue #618 review).
 		_set_restore_identity(live_save_identity())
 		return ""
 	# Only a restore that landed AND published the pre-restore capture can
@@ -2050,6 +2097,10 @@ func _restore_backup_locked(path: String = "") -> String:
 		else:
 			armed = _copy_file(UNDO_STAGE_PATH, UNDO_SAVE_PATH)
 	if armed:
+		# The undo slot now holds the capture: re-designate the sidecar
+		# before the staging slot goes, so an interruption between the two
+		# still names a slot that holds the capture (issue #618 review).
+		_set_restore_identity(replacement_identity, "undo")
 		_discard_undo_staging()
 	if not armed:
 		# A failed promotion keeps the staged capture: after the landed
@@ -2078,7 +2129,7 @@ func snapshot_for_restore() -> String:
 		return ""
 	var snapshot := _snapshot_for_restore_locked()
 	if not snapshot.is_empty():
-		_set_restore_identity(live_save_identity())
+		_set_restore_identity(live_save_identity(), "undo")
 	release_save_lock()
 	return snapshot
 
@@ -2116,16 +2167,18 @@ func has_restore_undo() -> bool:
 ## consumed slot path/key on success, empty string when there is no
 ## snapshot or the write fails.
 ##
-## Prefers the undo slot and falls back to the staging slot, which holds
-## a snapshot when a failed promotion or failed restore kept one (issue
-## #595) — the in-app recovery path for the save that restore replaced.
-## A kept capture survives a restart and is consumed on apply, so it can
-## be offered again after a crash but never applied twice; the in-memory
-## revert flag gates only the automatic load-gate revert, not this API.
-## Production caller: main.gd's load-gate revert (flag-gated). main.gd's
-## restore-failure recovery uses reapply_failed_restore_capture() instead:
-## it must re-apply the failed restore's own staging capture rather than
-## prefer an older undo slot (issue #595 review).
+## The capture slot comes from the sidecar's designation when it carries
+## one; a sidecar without one prefers the undo slot and falls back to the
+## staging slot, which holds a snapshot when a failed promotion or failed
+## restore kept one (issue #595) — the in-app recovery path for the save
+## that restore replaced. A kept capture survives a restart and is consumed
+## on apply, so it can be offered again after a crash but never applied
+## twice; the in-memory revert flag gates only the automatic load-gate
+## revert, not this API. Production caller: main.gd's load-gate revert
+## (flag-gated). main.gd's restore-failure recovery uses
+## reapply_failed_restore_capture() instead: it must re-apply the failed
+## restore's own staging capture rather than prefer an older undo slot
+## (issue #595 review).
 ##
 ## This only rewrites the disk/storage side. A session with a running
 ## in-memory colony must reload the save afterwards (or exit), or its next
@@ -2135,10 +2188,23 @@ func _restore_slot_present(slot: String) -> bool:
 		return not _web_save_payload_absent(_local_storage_reader.call(slot))
 	return FileAccess.file_exists(slot)
 
+## The capture slot undo_restore_backup() applies. The sidecar's capture
+## field is authoritative when present: an interrupted restore leaves its
+## capture in the staging slot even when an older undo slot exists, and
+## applying the older slot would roll the live save back further than the
+## interruption warranted (issue #618 review). A designated slot that is
+## gone refuses instead of falling through to the other slot. A sidecar
+## without a designation (legacy, or missing) keeps the undo-then-staging
+## preference.
 func _restore_undo_slot(for_reapply: bool = false) -> String:
 	var undo_slot := UNDO_SAVE_KEY if use_local_storage else UNDO_SAVE_PATH
 	var stage_slot := UNDO_STAGE_KEY if use_local_storage else UNDO_STAGE_PATH
 	if for_reapply:
+		return stage_slot if _restore_slot_present(stage_slot) else ""
+	var capture := _restore_sidecar_capture_slot()
+	if capture == "undo":
+		return undo_slot if _restore_slot_present(undo_slot) else ""
+	if capture == "stage":
 		return stage_slot if _restore_slot_present(stage_slot) else ""
 	if _restore_slot_present(undo_slot):
 		return undo_slot
@@ -2173,13 +2239,14 @@ func _restore_identity_changed(source: String = "", allow_missing_live: bool = f
 	if _restore_metadata_invalid:
 		return true
 	var expected_live := ""
+	var capture_identity := _restore_capture_identity(source)
 	if metadata_present:
 		if metadata.is_empty() or not metadata.has("identity") \
 				or not (metadata["identity"] is String):
 			return true
 		expected_live = String(metadata["identity"])
 	else:
-		expected_live = _restore_capture_identity(source)
+		expected_live = capture_identity
 		if expected_live.is_empty():
 			return true
 	if not has_live_save():
@@ -2187,59 +2254,181 @@ func _restore_identity_changed(source: String = "", allow_missing_live: bool = f
 	var current_identity := live_save_identity()
 	if current_identity.is_empty():
 		return true
-	return current_identity != expected_live
+	if current_identity == expected_live:
+		return false
+	# The capture duplicates the live save: an interrupted restore never
+	# replaced the live save, or an interrupted undo copy already landed and
+	# only cleanup is missing. Completing the capture then rewrites identical
+	# bytes, so refusing it would strand a recoverable capture (issue #618
+	# review). A capture that differs from both names stays refused.
+	return capture_identity.is_empty() or current_identity != capture_identity
 
 func _rewrite_restore_identity_metadata(kept: Dictionary) -> void:
 	if kept.is_empty():
 		return
-	_set_restore_identity(String(kept["identity"]))
+	_set_restore_identity(String(kept["identity"]), String(kept.get("capture", "")))
 
 func undo_restore_backup() -> String:
 	if not _acquire_save_lock_for_write():
 		return ""
-	var source := _restore_undo_slot()
-	var stage_slot := UNDO_STAGE_KEY if use_local_storage else UNDO_STAGE_PATH
-	if _restore_identity_changed(source, source == stage_slot):
+	var source := _undo_capture_source(false)
+	if source.is_empty():
 		release_save_lock()
 		return ""
-	var kept_metadata := _read_restore_identity_metadata()
-	_restore_metadata_invalid = not _remove_restore_identity_metadata()
-	if _restore_metadata_invalid:
-		release_save_lock()
-		return ""
-	var slot := _undo_restore_backup_locked()
+	var slot := _undo_capture_copy_back(source)
 	if slot.is_empty():
-		_rewrite_restore_identity_metadata(kept_metadata)
 		release_save_lock()
 		return ""
+	_restore_pending = false
 	_bind_current_save_identity()
 	release_save_lock()
 	return slot
 
-func _undo_restore_backup_locked() -> String:
+## The capture source the copy-back may apply, or "" when the identity gate
+## refuses. With the sidecar present the identity check decides. Without it,
+## an interrupted undo's transaction marker may re-target the capture slot
+## the interrupted undo selected — slot preference alone cannot recover
+## that, because the sidecar that made the designation authoritative is
+## gone (issue #618 review).
+func _undo_capture_source(reapply: bool) -> String:
+	var stage_slot := UNDO_STAGE_KEY if use_local_storage else UNDO_STAGE_PATH
+	var source := _restore_undo_slot(reapply)
+	if _restore_metadata_present():
+		return "" if _restore_identity_changed(source, reapply or (source == stage_slot)) else source
+	var marker := _read_undo_txn_marker()
+	if _undo_txn_marker_allows(marker):
+		var designator := String(marker.get("capture_slot", ""))
+		# A reapply must never consume the undo slot, so it only honors a
+		# marker naming the staging slot.
+		if not reapply or designator == "stage":
+			return _undo_txn_capture_slot(designator)
+	return "" if _restore_identity_changed(source, reapply or (source == stage_slot)) else source
+
+## Runs the undo copy-back as a crash-recoverable transaction (issue #618
+## review): write the transaction marker, drop the sidecar, copy the capture
+## over the live save, consume the slot, drop the marker. A sidecar drop
+## failure aborts before the copy and consumes no slot; a copy failure
+## rewrites the sidecar for a retry, or keeps the marker when there is no
+## sidecar left to rewrite; a process that dies after the drop but before
+## the copy leaves the marker for a fresh instance to complete. Returns the
+## consumed slot on success, "" on failure.
+func _undo_capture_copy_back(source: String) -> String:
+	if source.is_empty():
+		return ""
+	var kept_metadata := _read_restore_identity_metadata()
+	var expected_identity := String(kept_metadata.get("identity", ""))
+	if expected_identity.is_empty():
+		expected_identity = String(_read_undo_txn_marker().get("expected_identity", ""))
+	if not _write_undo_txn_marker(expected_identity, _undo_txn_slot_designator(source)):
+		return ""
+	_restore_metadata_invalid = not _remove_restore_identity_metadata()
+	if _restore_metadata_invalid:
+		_remove_undo_txn_marker()
+		return ""
+	var slot := _copy_capture_over_live_save(source)
+	if slot.is_empty():
+		if kept_metadata.is_empty():
+			# A marker-recovery retry failed again: the marker stays so the
+			# next attempt can finish the interrupted undo.
+			return ""
+		_rewrite_restore_identity_metadata(kept_metadata)
+		if not _restore_metadata_invalid:
+			_remove_undo_txn_marker()
+		return ""
+	_remove_undo_txn_marker()
+	return slot
+
+## Copies a capture slot over the live save and consumes the slot. Returns
+## the slot on success, "" when the slot holds no capture or the write
+## fails.
+func _copy_capture_over_live_save(source: String) -> String:
 	if use_local_storage:
-		var slot := UNDO_SAVE_KEY
-		var payload := _read_storage_payload(slot)
-		if payload.is_empty():
-			slot = UNDO_STAGE_KEY
-			payload = _read_storage_payload(slot)
+		var payload := _read_storage_payload(source)
 		if payload.is_empty():
 			return ""
 		if not bool(_local_storage_writer.call(SAVE_KEY, _undo_payload_text(payload))):
 			return ""
-		_local_storage_remover.call(slot)
-		_restore_pending = false
-		return slot
-	var source := UNDO_SAVE_PATH
-	if not FileAccess.file_exists(source):
-		source = UNDO_STAGE_PATH
-	if not FileAccess.file_exists(source):
+		_local_storage_remover.call(source)
+		return source
+	if not _restore_slot_present(source):
 		return ""
 	if not _copy_file(source, SAVE_PATH):
 		return ""
 	DirAccess.remove_absolute(ProjectSettings.globalize_path(source))
-	_restore_pending = false
 	return source
+
+## Writes the undo copy-back transaction marker: the live identity the
+## interrupted undo expected and the capture slot it selected.
+func _write_undo_txn_marker(expected_identity: String, capture_slot: String) -> bool:
+	var payload := JSON.stringify({
+		"expected_identity": expected_identity,
+		"capture_slot": capture_slot,
+	})
+	if use_local_storage:
+		return bool(_local_storage_writer.call(UNDO_TXN_KEY, payload))
+	return _write_text_file(UNDO_TXN_PATH, payload)
+
+func _read_undo_txn_marker() -> Dictionary:
+	if use_local_storage:
+		return _read_storage_payload(UNDO_TXN_KEY)
+	var parsed: Variant = _read_json_file(UNDO_TXN_PATH)
+	return parsed if parsed is Dictionary else {}
+
+func _remove_undo_txn_marker() -> void:
+	if use_local_storage:
+		_local_storage_remover.call(UNDO_TXN_KEY)
+		return
+	_remove_if_exists(UNDO_TXN_PATH)
+
+## The capture slot a designator names, or "" for an unknown designator.
+func _undo_txn_capture_slot(designator: String) -> String:
+	if use_local_storage:
+		if designator == "undo":
+			return UNDO_SAVE_KEY
+		if designator == "stage":
+			return UNDO_STAGE_KEY
+		return ""
+	if designator == "undo":
+		return UNDO_SAVE_PATH
+	if designator == "stage":
+		return UNDO_STAGE_PATH
+	return ""
+
+func _undo_txn_slot_designator(slot: String) -> String:
+	if use_local_storage:
+		if slot == UNDO_SAVE_KEY:
+			return "undo"
+		if slot == UNDO_STAGE_KEY:
+			return "stage"
+		return ""
+	if slot == UNDO_SAVE_PATH:
+		return "undo"
+	if slot == UNDO_STAGE_PATH:
+		return "stage"
+	return ""
+
+## Whether an interrupted undo's transaction marker names a capture a fresh
+## instance can still complete: the marker's slot holds a capture, and the
+## live save is either still the identity the undo expected (the copy never
+## landed) or already the capture's own identity (the copy landed and only
+## cleanup is missing) (issue #618 review).
+func _undo_txn_marker_allows(marker: Dictionary) -> bool:
+	if _restore_metadata_invalid:
+		return false
+	if marker.is_empty():
+		return false
+	var slot := _undo_txn_capture_slot(String(marker.get("capture_slot", "")))
+	if slot.is_empty() or not _restore_slot_present(slot):
+		return false
+	if not has_live_save():
+		return false
+	var current_identity := live_save_identity()
+	if current_identity.is_empty():
+		return false
+	var expected_identity := String(marker.get("expected_identity", ""))
+	if current_identity == expected_identity:
+		return true
+	return current_identity == _restore_capture_identity(slot)
 
 func restore_is_pending() -> bool:
 	return _restore_pending
@@ -2261,38 +2450,17 @@ func clear_restore_pending() -> void:
 func reapply_failed_restore_capture() -> String:
 	if not _acquire_save_lock_for_write():
 		return ""
-	if _restore_identity_changed(_restore_undo_slot(true), true):
+	var source := _undo_capture_source(true)
+	if source.is_empty():
 		release_save_lock()
 		return ""
-	var kept_metadata := _read_restore_identity_metadata()
-	_restore_metadata_invalid = not _remove_restore_identity_metadata()
-	if _restore_metadata_invalid:
-		release_save_lock()
-		return ""
-	var slot := _reapply_failed_restore_capture_locked()
+	var slot := _undo_capture_copy_back(source)
 	if slot.is_empty():
-		_rewrite_restore_identity_metadata(kept_metadata)
 		release_save_lock()
 		return ""
 	_bind_current_save_identity()
 	release_save_lock()
 	return slot
-
-func _reapply_failed_restore_capture_locked() -> String:
-	if use_local_storage:
-		var payload := _read_storage_payload(UNDO_STAGE_KEY)
-		if payload.is_empty():
-			return ""
-		if not bool(_local_storage_writer.call(SAVE_KEY, _undo_payload_text(payload))):
-			return ""
-		_local_storage_remover.call(UNDO_STAGE_KEY)
-		return UNDO_STAGE_KEY
-	if not FileAccess.file_exists(UNDO_STAGE_PATH):
-		return ""
-	if not _copy_file(UNDO_STAGE_PATH, SAVE_PATH):
-		return ""
-	_remove_if_exists(UNDO_STAGE_PATH)
-	return UNDO_STAGE_PATH
 
 ## Drops the restore undo slot (web key and desktop file) without touching
 ## the live save or the backup set. Callers that replace the colony with a
@@ -2309,6 +2477,7 @@ func clear_restore_undo() -> void:
 func _clear_restore_undo_locked() -> void:
 	_clear_undo_slot()
 	_discard_undo_staging()
+	_remove_undo_txn_marker()
 	_restore_metadata_invalid = not _remove_restore_identity_metadata()
 
 ## Drops the undo slot without touching the live save or the identity

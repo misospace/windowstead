@@ -60,6 +60,7 @@ func run_tests() -> void:
 	flow_failed_undo_copy_keeps_identity_metadata_web()
 	flow_failed_reapply_copy_keeps_identity_metadata_web()
 	flow_failed_metadata_rewrite_stays_closed_web()
+	flow_interrupted_undo_marker_completes_web()
 	teardown()
 	restore_user_data(previous_user_data)
 
@@ -841,6 +842,32 @@ func flow_failed_metadata_rewrite_stays_closed_web() -> void:
 	assert_true(_ls.has(GameState.UNDO_STAGE_KEY),
 		"the refused retry preserves the staging capture")
 	_gs.clear_restore_undo()
+
+
+# Issue #618 review (web arm): an undo that dies after the sidecar drop but
+# before the copy-back leaves its transaction marker behind; a fresh instance
+# completes that undo from the marker instead of refusing the capture.
+func flow_interrupted_undo_marker_completes_web() -> void:
+	_reset_web_slot()
+	_gs._backup_counter = 0
+	_gs.save_game(_valid_state(10))
+	_gs.backup_save()
+	_gs.save_game(_valid_state(50))
+	assert_true(not _gs.restore_backup().is_empty(),
+		"fixture: the restore lands and arms undo")
+	# The persisted state a crash between the sidecar drop and the copy
+	# leaves: the marker names the restored live save and the undo slot.
+	assert_true(_gs._write_undo_txn_marker(_gs.live_save_identity(), "undo"),
+		"fixture: the interrupted undo's transaction marker exists")
+	_ls.erase(GameState.UNDO_IDENTITY_KEY)
+	var fresh := _fresh_web_instance()
+	assert_eq(fresh.undo_restore_backup(), GameState.UNDO_SAVE_KEY,
+		"a fresh instance completes the interrupted undo from its marker")
+	assert_eq(int(fresh.load_game().get("tick", -1)), 50,
+		"the completed undo recovers the pre-restore capture")
+	assert_false(_ls.has(GameState.UNDO_TXN_KEY),
+		"the completed undo removes the transaction marker")
+	fresh.free()
 
 
 # ── Helpers ──────────────────────────────────────────────────────────────────

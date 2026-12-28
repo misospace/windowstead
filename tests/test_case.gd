@@ -136,6 +136,9 @@ const USER_UNDO_STAGE_PATH := "user://windowstead-undo-stage.save"
 ## Mirrors GameState.UNDO_IDENTITY_PATH (scripts/game_state.gd): persistent
 ## identity guard metadata for the restore recovery slots.
 const USER_UNDO_IDENTITY_PATH := "user://windowstead-undo-identity.json"
+## Mirrors GameState.UNDO_TXN_PATH (scripts/game_state.gd): the undo
+## copy-back transaction marker (issue #618 review).
+const USER_UNDO_TXN_PATH := "user://windowstead-undo-txn.json"
 ## Mirrors GameState.SAVE_LOCK_PATH (scripts/game_state.gd): the cross-process
 ## save lock directory (issue #608).
 const USER_LOCK_PATH := "user://windowstead.save.lock"
@@ -167,6 +170,7 @@ func capture_user_data(backups_stashed := false) -> Dictionary:
 		"undo": _capture_user_file_text(USER_UNDO_PATH),
 		"undo_stage": _capture_user_file_text(USER_UNDO_STAGE_PATH),
 		"undo_identity": _capture_user_file_text(USER_UNDO_IDENTITY_PATH),
+		"undo_txn": _capture_user_file_text(USER_UNDO_TXN_PATH),
 		"lock": _capture_user_lock_owner(),
 		"backups": backups,
 	}
@@ -254,7 +258,7 @@ func restore_user_data(captured: Dictionary) -> void:
 		_remove_pending_snapshot()
 
 
-## Restore the five tri-state player files and the save lock,
+## Restore the six tri-state player files and the save lock,
 ## and leave backups exactly as they are on disk — no rewrite of captured
 ## ones, no deletion of root ones. Suites
 ## that stash backups for the run own their byte-exact return and must not let
@@ -323,7 +327,7 @@ func _apply_user_data_snapshot(snapshot: Dictionary) -> void:
 ## from the snapshot's tri-state values; backups are left to the caller
 ## that owns them.
 func _apply_non_backup_user_data(snapshot: Dictionary) -> void:
-	for key in ["save", "settings", "undo", "undo_stage", "undo_identity"]:
+	for key in ["save", "settings", "undo", "undo_stage", "undo_identity", "undo_txn"]:
 		# A journal written before the undo slot existed has no "undo" key;
 		# null means "leave the path alone" so recovery never deletes it.
 		var capture: Variant = snapshot.get(key, null)
@@ -336,6 +340,8 @@ func _apply_non_backup_user_data(snapshot: Dictionary) -> void:
 			path = USER_UNDO_STAGE_PATH
 		elif key == "undo_identity":
 			path = USER_UNDO_IDENTITY_PATH
+		elif key == "undo_txn":
+			path = USER_UNDO_TXN_PATH
 		if typeof(capture) == TYPE_STRING:
 			if _restore_path_is_link_or_dir(path):
 				print("restore note: %s is a link or a directory; leaving it in place" % path)

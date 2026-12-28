@@ -132,6 +132,11 @@ func run_tests() -> void:
 	await _failed_metadata_rewrite_stays_closed_for_staged_retry()
 	await _interrupted_restore_keeps_replacement_identity_for_undo()
 	await _interrupted_restore_with_failed_promotion_keeps_identity_for_undo()
+	await _interrupted_restore_before_the_replacement_completes_undo()
+	await _interrupted_restore_after_replacement_prefers_the_staged_capture()
+	await _interrupted_undo_after_the_sidecar_drop_completes_from_the_marker()
+	await _interrupted_undo_after_the_copy_landed_completes_idempotently()
+	await _a_stale_undo_marker_never_allows_a_newer_save()
 	await _text_write_temps_are_private_and_unique()
 	await _a_second_breaker_never_removes_a_held_lock()
 	await _the_default_liveness_probe_answers_for_real_pids()
@@ -1120,6 +1125,223 @@ func _interrupted_restore_with_failed_promotion_keeps_identity_for_undo() -> voi
 		"a fresh instance undo recovers the staging capture")
 	assert_eq(int(fresh.load_game().get("tick", -1)), 281,
 		"the recovered save is the pre-restore colony")
+	fresh.free()
+	autoload_state.clear_restore_undo()
+
+
+## Issue #618 review: an interrupted restore that never replaced the live
+## save leaves the staged capture a duplicate of the live save while the
+## sidecar already names the replacement. A fresh instance must complete
+## that capture instead of refusing it, and an older undo slot must survive
+## untouched.
+func _interrupted_restore_before_the_replacement_completes_undo() -> void:
+	print("")
+	print("--- an interrupted restore before the live replacement completes undo (issue #618 review) ---")
+	_reset_session("bottom")
+	if not _write_fixture_save(300):
+		return
+	var autoload_state := _autoload_game_state()
+	var backup: String = autoload_state.backup_save()
+	assert_true(not backup.is_empty(),
+		"fixture: a restore backup exists")
+	assert_true(autoload_state.save_game(_previous_colony_save(301)),
+		"fixture: the live colony advances before the restore")
+	write_user_text(String(autoload_state.UNDO_SAVE_PATH),
+		JSON.stringify(_previous_colony_save(299)))
+	# The persisted state a crash between the sidecar write and the live
+	# replacement leaves: the staging slot holds the live save and the
+	# sidecar names the replacement identity over it.
+	assert_true(autoload_state._copy_file(SAVE_PATH,
+			String(autoload_state.UNDO_STAGE_PATH)),
+		"fixture: the staging capture of the live save exists")
+	var backup_identity := GameStateScript._save_identity_at(backup)
+	assert_false(backup_identity.is_empty(),
+		"fixture: the backup identity is readable")
+	autoload_state._set_restore_identity(backup_identity, "stage")
+	var live_text := read_user_text(SAVE_PATH)
+	var fresh = GameStateScript.new()
+	fresh.use_local_storage = false
+	assert_false(fresh.load_game().is_empty(),
+		"fixture: a fresh instance loads the unchanged live save")
+	assert_eq(fresh.undo_restore_backup(), GameStateScript.UNDO_STAGE_PATH,
+		"a fresh instance completes the interrupted restore's capture")
+	assert_eq(read_user_text(SAVE_PATH), live_text,
+		"the completed no-op undo leaves the live save byte-identical")
+	assert_false(FileAccess.file_exists(String(fresh.UNDO_STAGE_PATH)),
+		"the completed undo consumes the staging capture")
+	assert_false(FileAccess.file_exists(GameStateScript.UNDO_IDENTITY_PATH),
+		"the completed undo removes the sidecar")
+	assert_false(FileAccess.file_exists(GameStateScript.UNDO_TXN_PATH),
+		"the completed undo removes the transaction marker")
+	assert_eq(read_user_text(String(fresh.UNDO_SAVE_PATH)),
+		JSON.stringify(_previous_colony_save(299)),
+		"the older undo slot stays byte-identical")
+	fresh.free()
+	autoload_state.clear_restore_undo()
+
+
+## Issue #618 review: a crash after the live replacement but before
+## promotion leaves the freshly staged capture in the staging slot while an
+## older undo slot still exists. Undo must apply the staged capture, never
+## the older slot, which would roll the live save back further than the
+## interruption warranted.
+func _interrupted_restore_after_replacement_prefers_the_staged_capture() -> void:
+	print("")
+	print("--- an interrupted restore after the replacement prefers the staged capture (issue #618 review) ---")
+	_reset_session("bottom")
+	if not _write_fixture_save(310):
+		return
+	var autoload_state := _autoload_game_state()
+	var backup: String = autoload_state.backup_save()
+	assert_true(not backup.is_empty(),
+		"fixture: a restore backup exists")
+	assert_true(autoload_state.save_game(_previous_colony_save(311)),
+		"fixture: the live colony advances before the restore")
+	var pre_restore_text := read_user_text(SAVE_PATH)
+	write_user_text(String(autoload_state.UNDO_SAVE_PATH),
+		JSON.stringify(_previous_colony_save(309)))
+	# The persisted state a crash after the live replacement but before
+	# promotion leaves: the live save is the backup, the staging slot holds
+	# the pre-restore capture, an older undo slot survives, and the sidecar
+	# names the replacement and designates the staging slot.
+	assert_true(autoload_state._copy_file(backup, SAVE_PATH),
+		"fixture: the live save is the backup colony")
+	write_user_text(String(autoload_state.UNDO_STAGE_PATH), pre_restore_text)
+	autoload_state._set_restore_identity(
+		autoload_state.live_save_identity(), "stage")
+	var fresh = GameStateScript.new()
+	fresh.use_local_storage = false
+	assert_false(fresh.load_game().is_empty(),
+		"fixture: a fresh instance loads the restored save")
+	assert_eq(fresh.undo_restore_backup(), GameStateScript.UNDO_STAGE_PATH,
+		"undo applies the staged capture, not the older undo slot")
+	assert_eq(int(fresh.load_game().get("tick", -1)), 311,
+		"the recovered save is the pre-restore colony")
+	assert_eq(read_user_text(String(fresh.UNDO_SAVE_PATH)),
+		JSON.stringify(_previous_colony_save(309)),
+		"the older undo slot is never consumed by the newer capture")
+	fresh.free()
+	autoload_state.clear_restore_undo()
+
+
+## Issue #618 review: an undo that dies after the sidecar drop but before
+## the copy-back leaves its transaction marker behind. A fresh instance
+## completes that undo from the marker instead of refusing the capture over
+## a differing live save.
+func _interrupted_undo_after_the_sidecar_drop_completes_from_the_marker() -> void:
+	print("")
+	print("--- an interrupted undo after the sidecar drop completes from the marker (issue #618 review) ---")
+	_reset_session("bottom")
+	if not _write_fixture_save(320):
+		return
+	var autoload_state := _autoload_game_state()
+	var backup: String = autoload_state.backup_save()
+	assert_true(not backup.is_empty(),
+		"fixture: a restore backup exists")
+	assert_true(autoload_state.save_game(_previous_colony_save(321)),
+		"fixture: the live colony advances before the restore")
+	assert_true(not autoload_state.restore_backup(backup).is_empty(),
+		"fixture: the restore lands and arms undo")
+	# The persisted state a crash between the sidecar drop and the copy
+	# leaves: the marker names the restored live save and the undo slot.
+	assert_true(autoload_state._write_undo_txn_marker(
+			autoload_state.live_save_identity(), "undo"),
+		"fixture: the interrupted undo's transaction marker exists")
+	assert_eq(DirAccess.remove_absolute(ProjectSettings.globalize_path(
+			GameStateScript.UNDO_IDENTITY_PATH)), OK,
+		"fixture: the sidecar is gone, as the interrupted undo left it")
+	var fresh = GameStateScript.new()
+	fresh.use_local_storage = false
+	assert_false(fresh.load_game().is_empty(),
+		"fixture: a fresh instance loads the restored save")
+	assert_eq(fresh.undo_restore_backup(), GameStateScript.UNDO_SAVE_PATH,
+		"a fresh instance completes the interrupted undo from its marker")
+	assert_eq(int(fresh.load_game().get("tick", -1)), 321,
+		"the completed undo recovers the pre-restore colony")
+	assert_false(FileAccess.file_exists(GameStateScript.UNDO_TXN_PATH),
+		"the completed undo removes the transaction marker")
+	fresh.free()
+	autoload_state.clear_restore_undo()
+
+
+## The same interrupted undo after its copy already landed: the live save
+## equals the capture, so completing is an idempotent re-apply plus
+## cleanup, never a refusal that strands the consumed slot's twin.
+func _interrupted_undo_after_the_copy_landed_completes_idempotently() -> void:
+	print("")
+	print("--- an interrupted undo after the copy landed completes idempotently (issue #618 review) ---")
+	_reset_session("bottom")
+	if not _write_fixture_save(322):
+		return
+	var autoload_state := _autoload_game_state()
+	var backup: String = autoload_state.backup_save()
+	assert_true(not backup.is_empty(),
+		"fixture: a restore backup exists")
+	assert_true(autoload_state.save_game(_previous_colony_save(323)),
+		"fixture: the live colony advances before the restore")
+	assert_true(not autoload_state.restore_backup(backup).is_empty(),
+		"fixture: the restore lands and arms undo")
+	assert_true(autoload_state._write_undo_txn_marker(
+			autoload_state.live_save_identity(), "undo"),
+		"fixture: the interrupted undo's transaction marker exists")
+	assert_eq(DirAccess.remove_absolute(ProjectSettings.globalize_path(
+			GameStateScript.UNDO_IDENTITY_PATH)), OK,
+		"fixture: the sidecar is gone, as the interrupted undo left it")
+	assert_true(autoload_state._copy_file(
+			String(autoload_state.UNDO_SAVE_PATH), SAVE_PATH),
+		"fixture: the undo copy landed before the interruption")
+	var fresh = GameStateScript.new()
+	fresh.use_local_storage = false
+	assert_false(fresh.load_game().is_empty(),
+		"fixture: a fresh instance loads the recovered save")
+	assert_eq(fresh.undo_restore_backup(), GameStateScript.UNDO_SAVE_PATH,
+		"a fresh instance completes the interrupted undo idempotently")
+	assert_eq(int(fresh.load_game().get("tick", -1)), 323,
+		"the recovered save is the pre-restore colony")
+	assert_false(FileAccess.file_exists(String(fresh.UNDO_SAVE_PATH)),
+		"the completed undo consumes the capture slot")
+	assert_false(FileAccess.file_exists(GameStateScript.UNDO_TXN_PATH),
+		"the completed undo removes the transaction marker")
+	fresh.free()
+	autoload_state.clear_restore_undo()
+
+
+## A transaction marker is not a standing authorization: once the live save
+## is no longer the identity the interrupted undo expected and no longer the
+## capture's own identity, the marker stays inert and the undo refuses.
+func _a_stale_undo_marker_never_allows_a_newer_save() -> void:
+	print("")
+	print("--- a stale undo marker never allows a newer save (issue #618 review) ---")
+	_reset_session("bottom")
+	if not _write_fixture_save(330):
+		return
+	var autoload_state := _autoload_game_state()
+	var backup: String = autoload_state.backup_save()
+	assert_true(not backup.is_empty(),
+		"fixture: a restore backup exists")
+	assert_true(autoload_state.save_game(_previous_colony_save(331)),
+		"fixture: the live colony advances before the restore")
+	assert_true(not autoload_state.restore_backup(backup).is_empty(),
+		"fixture: the restore lands and arms undo")
+	assert_true(autoload_state._write_undo_txn_marker(
+			autoload_state.live_save_identity(), "undo"),
+		"fixture: the interrupted undo's transaction marker exists")
+	assert_eq(DirAccess.remove_absolute(ProjectSettings.globalize_path(
+			GameStateScript.UNDO_IDENTITY_PATH)), OK,
+		"fixture: the sidecar is gone, as the interrupted undo left it")
+	assert_true(autoload_state.save_game(_previous_colony_save(332)),
+		"fixture: a newer save replaces the live save")
+	var newer_text := read_user_text(SAVE_PATH)
+	var fresh = GameStateScript.new()
+	fresh.use_local_storage = false
+	assert_false(fresh.load_game().is_empty(),
+		"fixture: a fresh instance loads the newer save")
+	assert_eq(fresh.undo_restore_backup(), "",
+		"a stale marker never authorizes an undo over the newer save")
+	assert_eq(read_user_text(SAVE_PATH), newer_text,
+		"the refused undo leaves the newer save byte-identical")
+	assert_true(fresh.has_restore_undo(),
+		"the refused undo preserves its recovery slot")
 	fresh.free()
 	autoload_state.clear_restore_undo()
 
