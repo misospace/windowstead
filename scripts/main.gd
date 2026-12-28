@@ -933,7 +933,7 @@ func apply_loaded_dock_anchor(loaded: Dictionary) -> void:
 	apply_dock_position()
 	build_world()
 
-const RESET_BIND_NONE := "\u0000reset-bind-none"
+const RESET_BIND_NONE := "reset-bind-none-sentinel"
 
 func bootstrap_state(expected_identity: String = RESET_BIND_NONE) -> bool:
 	# A reset that proceeds ends any #594 block: the fresh colony is the save.
