@@ -61,6 +61,7 @@ func run_tests() -> void:
 	flow_failed_reapply_copy_keeps_identity_metadata_web()
 	flow_failed_metadata_rewrite_stays_closed_web()
 	flow_interrupted_undo_marker_completes_web()
+	flow_second_restore_preserves_designated_stage_capture_web()
 	teardown()
 	restore_user_data(previous_user_data)
 
@@ -868,6 +869,56 @@ func flow_interrupted_undo_marker_completes_web() -> void:
 	assert_false(_ls.has(GameState.UNDO_TXN_KEY),
 		"the completed undo removes the transaction marker")
 	fresh.free()
+
+
+# Issue #618 review (web arm): a second restore must not destroy a capture the
+# sidecar designates in the staging key. It preserves that capture in the undo
+# key first; when the restore's own sidecar designation then fails — the crash
+# window's persisted state, where a failed write keeps the previous sidecar —
+# the restore aborts and the earlier restore is still undoable through the
+# preserved capture.
+func flow_second_restore_preserves_designated_stage_capture_web() -> void:
+	_reset_web_slot()
+	_gs._backup_counter = 0
+	_gs.save_game(_valid_state(410))
+	var backup: String = _gs.backup_save()
+	if not assert_true(not backup.is_empty(), "web backup exists for the designated-capture flow"):
+		return
+	_gs.save_game(_valid_state(411))
+	# Build the promotion-failure pre-state through the real flow: the first
+	# restore lands, its promotion fails, and the staging key keeps the
+	# pre-restore capture as its only copy while the sidecar designates it.
+	_fail_write_keys[GameState.UNDO_SAVE_KEY] = true
+	var first_restore: String = _gs.restore_backup(backup)
+	_fail_write_keys.clear()
+	assert_eq(first_restore, backup,
+		"fixture: the first restore lands despite the failed promotion")
+	assert_true(_ls.has(GameState.UNDO_STAGE_KEY),
+		"fixture: the failed promotion keeps the staging capture")
+	assert_false(_ls.has(GameState.UNDO_SAVE_KEY),
+		"fixture: the undo key is empty in the promotion-failure shape")
+	assert_eq(_gs._restore_sidecar_capture_slot(), "stage",
+		"fixture: the sidecar designates the staging key")
+	# The crash window's persisted state: the second restore's sidecar
+	# designation write fails, so the previous sidecar — with the fix, the
+	# preservation's "undo" designation — stays authoritative.
+	var prior_writer: Callable = _gs._local_storage_writer
+	_gs._local_storage_writer = func(key: String, payload: String) -> bool:
+		if key == GameState.UNDO_IDENTITY_KEY and payload.find("\"capture\":\"stage\"") != -1:
+			return false
+		return prior_writer.call(key, payload)
+	assert_eq(_gs.restore_backup(backup), "",
+		"the second restore aborts when its sidecar designation write fails")
+	_gs._local_storage_writer = prior_writer
+	var fresh := _fresh_web_instance()
+	assert_eq(fresh.undo_restore_backup(), GameState.UNDO_SAVE_KEY,
+		"a fresh instance undoes the first restore through the preserved capture")
+	assert_eq(int(fresh.load_game().get("tick", -1)), 411,
+		"the recovered save is the pre-first-restore colony")
+	assert_eq(int(_gs._local_storage_reader.call(GameState.UNDO_STAGE_KEY).get("tick", -1)), 410,
+		"the second restore's staging capture survives unconsumed")
+	fresh.free()
+	_gs.clear_restore_undo()
 
 
 # ── Helpers ──────────────────────────────────────────────────────────────────

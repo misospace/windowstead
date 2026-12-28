@@ -136,6 +136,8 @@ func run_tests() -> void:
 	await _interrupted_restore_with_failed_promotion_keeps_identity_for_undo()
 	await _interrupted_restore_before_the_replacement_completes_undo()
 	await _interrupted_restore_before_the_sidecar_write_keeps_the_prior_undo_target()
+	await _second_restore_preserves_the_designated_stage_capture()
+	await _designated_stage_capture_over_an_occupied_undo_slot_aborts()
 	await _interrupted_restore_after_replacement_prefers_the_staged_capture()
 	await _interrupted_undo_after_the_sidecar_drop_completes_from_the_marker()
 	await _interrupted_undo_after_the_copy_landed_completes_idempotently()
@@ -1293,6 +1295,107 @@ func _interrupted_restore_before_the_sidecar_write_keeps_the_prior_undo_target()
 	assert_eq(int(fresh.load_game(String(fresh.UNDO_STAGE_PATH)).get("tick", -1)), 340,
 		"the interrupted restore's capture survives unconsumed")
 	fresh.free()
+	autoload_state.clear_restore_undo()
+
+
+## Issue #618 review: a second restore must not destroy a capture the
+## sidecar designates in the staging slot. It preserves that capture in the
+## undo slot first; when the restore's own sidecar designation then fails —
+## the crash window's persisted state, where a failed write keeps the
+## previous sidecar — the restore aborts and the earlier restore is still
+## undoable through the preserved capture.
+func _second_restore_preserves_the_designated_stage_capture() -> void:
+	print("")
+	print("--- a second restore preserves the designated stage capture (issue #618 review) ---")
+	_reset_session("bottom")
+	if not _write_fixture_save(350):
+		return
+	var autoload_state := _autoload_game_state()
+	assert_true(not autoload_state.backup_save().is_empty(),
+		"fixture: a restore backup exists")
+	assert_true(autoload_state.save_game(_previous_colony_save(351)),
+		"fixture: the live colony advances before the first restore")
+	# Build the promotion-failure pre-state through the real flow: the first
+	# restore lands, its promotion fails, and the staging slot keeps the
+	# pre-restore capture as its only copy while the sidecar designates it.
+	var previous_rename: Callable = autoload_state._rename_hook
+	autoload_state._rename_hook = func(from_path: String, to_path: String) -> int:
+		if to_path == GameStateScript.UNDO_SAVE_PATH:
+			return ERR_FILE_CANT_WRITE
+		return autoload_state._rename_file(from_path, to_path)
+	var first_restore: String = autoload_state._restore_backup_locked()
+	autoload_state._rename_hook = previous_rename
+	assert_true(not first_restore.is_empty(),
+		"fixture: the first restore lands despite the failed promotion")
+	assert_true(FileAccess.file_exists(String(autoload_state.UNDO_STAGE_PATH)),
+		"fixture: the failed promotion keeps the staging capture")
+	assert_false(FileAccess.file_exists(GameStateScript.UNDO_SAVE_PATH),
+		"fixture: the undo slot is empty in the promotion-failure shape")
+	assert_eq(autoload_state._restore_sidecar_capture_slot(), "stage",
+		"fixture: the sidecar designates the staging slot")
+	# The crash window's persisted state: the second restore's sidecar
+	# designation write fails, so the previous sidecar — with the fix, the
+	# preservation's "undo" designation — stays authoritative.
+	var previous_copy_write: Callable = autoload_state._copy_write_hook
+	autoload_state._copy_write_hook = func(tmp_path: String, content: String) -> bool:
+		if content.find("\"capture\":\"stage\"") != -1:
+			return false
+		return autoload_state._copy_write_impl(tmp_path, content)
+	assert_eq(autoload_state._restore_backup_locked(), "",
+		"the second restore aborts when its sidecar designation write fails")
+	autoload_state._copy_write_hook = previous_copy_write
+	var fresh = GameStateScript.new()
+	fresh.use_local_storage = false
+	assert_false(fresh.load_game().is_empty(),
+		"fixture: a fresh instance loads the restored save")
+	assert_eq(fresh.undo_restore_backup(), GameStateScript.UNDO_SAVE_PATH,
+		"a fresh instance undoes the first restore through the preserved capture")
+	assert_eq(int(fresh.load_game().get("tick", -1)), 351,
+		"the recovered save is the pre-first-restore colony")
+	assert_eq(int(fresh.load_game(String(fresh.UNDO_STAGE_PATH)).get("tick", -1)), 350,
+		"the second restore's staging capture survives unconsumed")
+	fresh.free()
+	autoload_state.clear_restore_undo()
+
+
+## Issue #618 review: a restore cannot preserve a designated staging capture
+## by replacing an occupied undo snapshot (issue #595 invariant), so it
+## aborts before the staging write and leaves the live save, both slots, and
+## the sidecar byte-identical.
+func _designated_stage_capture_over_an_occupied_undo_slot_aborts() -> void:
+	print("")
+	print("--- a designated stage capture over an occupied undo slot aborts the restore (issue #618 review) ---")
+	_reset_session("bottom")
+	if not _write_fixture_save(360):
+		return
+	var autoload_state := _autoload_game_state()
+	assert_true(not autoload_state.backup_save().is_empty(),
+		"fixture: a restore backup exists")
+	assert_true(autoload_state.save_game(_previous_colony_save(361)),
+		"fixture: the live colony advances before the restore")
+	# The pre-state: the sidecar designates a real staging capture while the
+	# undo slot holds a different capture.
+	write_user_text(String(autoload_state.UNDO_STAGE_PATH),
+		JSON.stringify(_previous_colony_save(358)))
+	write_user_text(String(autoload_state.UNDO_SAVE_PATH),
+		JSON.stringify(_previous_colony_save(359)))
+	assert_true(autoload_state._set_restore_identity(
+			autoload_state.live_save_identity(), "stage"),
+		"fixture: the sidecar designates the staging slot")
+	var live_before := read_user_text(SAVE_PATH)
+	var stage_before := read_user_text(String(autoload_state.UNDO_STAGE_PATH))
+	var undo_before := read_user_text(String(autoload_state.UNDO_SAVE_PATH))
+	var sidecar_before := read_user_text(GameStateScript.UNDO_IDENTITY_PATH)
+	assert_eq(autoload_state._restore_backup_locked(), "",
+		"the restore aborts rather than replace the occupied undo snapshot")
+	assert_eq(read_user_text(SAVE_PATH), live_before,
+		"the aborted restore leaves the live save byte-identical")
+	assert_eq(read_user_text(String(autoload_state.UNDO_STAGE_PATH)), stage_before,
+		"the aborted restore leaves the designated staging capture byte-identical")
+	assert_eq(read_user_text(String(autoload_state.UNDO_SAVE_PATH)), undo_before,
+		"the aborted restore leaves the occupied undo slot byte-identical")
+	assert_eq(read_user_text(GameStateScript.UNDO_IDENTITY_PATH), sidecar_before,
+		"the aborted restore leaves the sidecar byte-identical")
 	autoload_state.clear_restore_undo()
 
 

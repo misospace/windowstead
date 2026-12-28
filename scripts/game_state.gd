@@ -1970,10 +1970,13 @@ func restore_backup(path: String = "") -> String:
 	moves into an empty undo slot instead of being written back over the
 	failed restore's capture (issue #595 review). A second
 	successful restore overwrites the undo slot, so only the most recent
-	restore is undoable. A restore that lands but cannot promote keeps
-	its capture in the staging slot and still arms the revert flag, so a
-	restored save the load gates reject reverts through the same
-	fallback as Undo Restore (issue #525).
+	restore is undoable. A restore that would overwrite a capture the
+	sidecar designates in the staging slot preserves that capture in the
+	undo slot first, so the earlier restore stays undoable (issue #618
+	review). A restore that lands but cannot promote keeps its capture in
+	the staging slot and still arms the revert flag, so a restored save
+	the load gates reject reverts through the same fallback as Undo
+	Restore (issue #525).
 
 	A live save that cannot even be staged aborts the restore — overwriting
 	progress with no way back is exactly what this flow promises not to do.
@@ -2044,10 +2047,17 @@ func _restore_backup_locked(path: String = "") -> String:
 		elif live is Dictionary and not (live as Dictionary).is_empty():
 			staged_json = JSON.stringify(live)
 		if not staged_json.is_empty():
+			# A capture the sidecar designates here must survive this
+			# restore's staging overwrite (issue #618 review).
+			if not _preserve_designated_stage_capture():
+				return ""
 			staged = bool(_local_storage_writer.call(UNDO_STAGE_KEY, staged_json))
 			if not staged:
 				return ""
 	elif FileAccess.file_exists(SAVE_PATH):
+		# Same preservation guarantee as the web branch (issue #618 review).
+		if not _preserve_designated_stage_capture():
+			return ""
 		staged = _copy_file(SAVE_PATH, UNDO_STAGE_PATH)
 		if not staged:
 			return ""
@@ -2237,6 +2247,43 @@ func _restore_capture_identity(slot: String) -> String:
 			return String(payload[UNDO_RAW_PAYLOAD_KEY])
 		return payload if payload is String else JSON.stringify(payload)
 	return _save_identity_at(slot)
+
+## Preserves the capture the sidecar designates in the staging slot before a
+## restore's staging write would overwrite it (issue #618 review): while the
+## sidecar designates the staging slot, that slot's bytes are the designated
+## capture and must survive durably until a new durable designation exists. A
+## real capture moves into the empty undo slot — byte-exactly on desktop — and
+## the sidecar is re-designated there, so every interruption point still names
+## a slot holding the capture. A capture duplicating the live save is the
+## interrupted-restore shape whose staging write loses nothing. Returns false —
+## abort the restore — when the capture cannot be preserved without replacing
+## an occupied undo snapshot (issue #595 invariant) or the re-designation write
+## fails; the failed write keeps the prior sidecar, still designating the
+## intact staging capture, so aborting is safe.
+func _preserve_designated_stage_capture() -> bool:
+	if _restore_sidecar_capture_slot() != "stage":
+		return true
+	var stage_slot := UNDO_STAGE_KEY if use_local_storage else UNDO_STAGE_PATH
+	if not _restore_slot_present(stage_slot):
+		return true
+	if _restore_capture_identity(stage_slot) == live_save_identity():
+		return true
+	var undo_slot := UNDO_SAVE_KEY if use_local_storage else UNDO_SAVE_PATH
+	if _restore_slot_present(undo_slot):
+		# An occupied undo snapshot is never replaced (issue #595); the same
+		# capture already there needs no copy.
+		if _restore_capture_identity(undo_slot) != _restore_capture_identity(stage_slot):
+			return false
+	elif use_local_storage:
+		var raw: Variant = _local_storage_reader.call(UNDO_STAGE_KEY)
+		if _web_save_payload_absent(raw):
+			return false
+		if not bool(_local_storage_writer.call(undo_slot, raw if raw is String else JSON.stringify(raw))):
+			return false
+	elif not _copy_file(stage_slot, undo_slot):
+		return false
+	var metadata := _read_restore_identity_metadata()
+	return _set_restore_identity(String(metadata.get("identity", "")), "undo")
 
 func _restore_metadata_present() -> bool:
 	if use_local_storage:
