@@ -72,6 +72,8 @@ func run_tests() -> void:
 	await flow_cold_load_failure_notice_reaches_drawer()
 	await flow_cold_restore_rejection_notices_reach_drawer()
 	await flow_failed_restore_recovers_lost_live_save()
+	flow_text_double_failure_surfaces_recovery_path(gs)
+	flow_save_failure_notice_names_stranded_recovery()
 	restore_user_data(previous_user_data)
 
 
@@ -832,6 +834,138 @@ func flow_failed_restore_recovers_lost_live_save() -> void:
 			file_name = dir.get_next()
 		dir.list_dir_end()
 	main.free()
+
+
+func flow_text_double_failure_surfaces_recovery_path(gs: Node) -> void:
+	print("\n=== Flow 13: text-write double failure surfaces recovery path ===")
+	gs.use_local_storage = false
+	var save_path := String(gs.SAVE_PATH)
+	var stale_path := String(gs._copy_stale_path(save_path))
+	GameStateScript._remove_if_exists(stale_path)
+
+	assert_true(gs._write_text_file(save_path, "OLD-COLONY"),
+		"fixture: the live save lands")
+	var previous_os_hook: Callable = gs._os_has_feature_hook
+	var previous_rename: Callable = gs._rename_hook
+	gs._os_has_feature_hook = func(feature: String) -> bool: return feature == "windows"
+	gs._rename_hook = func(from_path: String, to_path: String) -> int:
+		if to_path == save_path and from_path != save_path:
+			return ERR_FILE_CANT_WRITE
+		return gs._rename_file(from_path, to_path)
+	var failed: bool = gs._write_text_file(save_path, "NEW-COLONY")
+	gs._os_has_feature_hook = previous_os_hook
+	gs._rename_hook = previous_rename
+	assert_false(failed, "the double failure reports failure")
+	assert_false(FileAccess.file_exists(save_path),
+		"the live path is vacated by the double failure")
+	assert_false(gs.has_live_save(),
+		"the stranded bytes are not auto-resurrected as a live save")
+	var recovery: String = gs.text_recovery_path(save_path)
+	if not assert_true(not recovery.is_empty(),
+			"text_recovery_path names the stranded sibling"):
+		GameStateScript._remove_if_exists(stale_path)
+		return
+	assert_eq(recovery, stale_path,
+		"the first stranding uses the deterministic staged sibling")
+	assert_eq(read_user_text(recovery), "OLD-COLONY",
+		"the stranded sibling holds the destination's previous bytes")
+
+	assert_true(gs._write_text_file(save_path, "MID-COLONY"),
+		"fixture: the live save is restored for the second failure")
+	gs._os_has_feature_hook = func(feature: String) -> bool: return feature == "windows"
+	var second_recovery := [""]
+	gs._rename_hook = func(from_path: String, to_path: String) -> int:
+		if from_path == save_path and to_path != save_path \
+				and second_recovery[0].is_empty():
+			second_recovery[0] = to_path
+		if to_path == save_path and from_path != save_path:
+			return ERR_FILE_CANT_WRITE
+		return gs._rename_file(from_path, to_path)
+	failed = gs._write_text_file(save_path, "NEWER-COLONY")
+	gs._os_has_feature_hook = previous_os_hook
+	gs._rename_hook = previous_rename
+	assert_false(failed, "the second double failure reports failure")
+	assert_eq(gs.text_recovery_path(save_path), stale_path,
+		"a second stranding never overwrites the tracked recovery path")
+	var second: String = second_recovery[0]
+	assert_true(not second.is_empty(),
+		"the second stranding staged to a unique sibling")
+	assert_ne(second, stale_path,
+		"the second stranding avoided the occupied staged sibling")
+	assert_true(FileAccess.file_exists(second),
+		"the second stranded sibling remains on disk")
+	assert_eq(read_user_text(second), "MID-COLONY",
+		"the second stranded sibling holds the second failure's destination bytes")
+
+	DirAccess.remove_absolute(ProjectSettings.globalize_path(stale_path))
+	assert_eq(gs.text_recovery_path(save_path), "",
+		"tracking clears when the tracked file no longer exists")
+
+	GameStateScript._remove_if_exists(stale_path)
+	GameStateScript._remove_if_exists(second)
+
+
+func flow_save_failure_notice_names_stranded_recovery() -> void:
+	print("\n=== Flow 14: save failure names stranded recovery path ===")
+	var gs: Node = root.get_node("GameState")
+	gs.clear_game()
+	gs.use_local_storage = false
+	var save_path := String(gs.SAVE_PATH)
+	var stale_path := String(gs._copy_stale_path(save_path))
+	GameStateScript._remove_if_exists(stale_path)
+
+	assert_true(gs.save_game({"tick": 1, "resources": {}, "events": []}),
+		"fixture: the live save lands through save_game")
+	var previous_os_hook: Callable = gs._os_has_feature_hook
+	var previous_rename: Callable = gs._rename_hook
+	gs._os_has_feature_hook = func(feature: String) -> bool: return feature == "windows"
+	gs._rename_hook = func(from_path: String, to_path: String) -> int:
+		if to_path == save_path and from_path != save_path:
+			return ERR_FILE_CANT_WRITE
+		return gs._rename_file(from_path, to_path)
+	var main_script: GDScript = load("res://scripts/main.gd")
+	var main: Control = main_script.new()
+	main.state = {"tick": 0, "resources": {}, "events": []}
+	main._mark_dirty()
+	var saved: bool = main.persist(true)
+	gs._os_has_feature_hook = previous_os_hook
+	gs._rename_hook = previous_rename
+	assert_false(saved, "the double-failed persist reports failure")
+	var recovery: String = gs.text_recovery_path(save_path)
+	if not assert_true(not recovery.is_empty(),
+			"the stranded recovery path is tracked on the autoload"):
+		main.free()
+		GameStateScript._remove_if_exists(stale_path)
+		return
+	assert_false(FileAccess.file_exists(save_path),
+		"the live save path is absent after the double failure")
+	assert_true(read_user_text(recovery).contains("\"tick\":1"),
+		"the stranded sibling holds the pre-failure save bytes")
+	var events: Array = main.state.get("events", [])
+	assert_true(_events_contain(events, "Save failed"),
+		"the save-failure notice lands")
+	assert_true(_events_contain(events, recovery),
+		"the notice names the stranded recovery path")
+
+	DirAccess.remove_absolute(ProjectSettings.globalize_path(recovery))
+	assert_eq(gs.text_recovery_path(save_path), "",
+		"removing the stranded sibling clears tracking")
+	var previous_writer: Callable = gs._copy_write_hook
+	gs._copy_write_hook = func(_tmp_path: String, _content: String) -> bool:
+		return false
+	main._persist_failure_announced = false
+	saved = main.persist(true)
+	gs._copy_write_hook = previous_writer
+	assert_false(saved, "the unstranded write failure still reports failure")
+	var latest_events: Array = main.state.get("events", [])
+	assert_true(not latest_events.is_empty(),
+		"the second failure pushes a notice")
+	assert_eq(String(latest_events[0].get("text", "")),
+		"Save failed: colony progress is not being persisted.",
+		"without a stranded recovery the generic notice stays unchanged")
+	main.free()
+	gs.clear_game()
+	GameStateScript._remove_if_exists(stale_path)
 
 
 ## A schema-valid, bottom-anchor-compatible save payload for Flow 11's fake

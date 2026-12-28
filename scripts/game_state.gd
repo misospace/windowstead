@@ -88,6 +88,8 @@ static var _save_lock_depth := 0
 static var _save_lock_token := ""
 static var _save_lock_serial := 0
 
+static var _text_write_serial := 0
+
 # Function-pointer hook for the localStorage read path. Defaults to
 # _local_storage_read (which goes through JavaScriptBridge on the web build).
 # Tests inject a stub here so they can exercise the web load branch without
@@ -181,6 +183,9 @@ var _restore_metadata_remove_hook: Callable = Callable(self, "_remove_restore_id
 # Staging path left holding the verified save when an unlink failed with the
 # live path vacated and no safe rollback; "" otherwise (PR #599 review).
 var _delete_recovery_path := ""
+
+# Previous text-write bytes stranded by a failed replace, keyed by destination.
+var _text_recovery_paths := {}
 
 func _ready() -> void:
 	if _os_has_feature_hook.call("web"):
@@ -338,7 +343,7 @@ func _local_storage_remove(key: String) -> void:
 func _write_text_file(path: String, payload: String) -> bool:
 	if path.is_empty():
 		return false
-	var tmp_path := _copy_tmp_path(path) + ".write"
+	var tmp_path := _text_tmp_path(path)
 	var written := bool(_copy_write_hook.call(tmp_path, payload))
 	var verified := false
 	if written and FileAccess.file_exists(tmp_path):
@@ -353,6 +358,12 @@ func _write_text_file(path: String, payload: String) -> bool:
 		return true
 	_remove_if_exists(tmp_path)
 	return false
+
+## Returns a process-private temp sibling for a text write.
+func _text_tmp_path(dst_path: String) -> String:
+	_text_write_serial += 1
+	return "%s-%d-%d" % [_copy_tmp_path(dst_path) + ".write",
+			OS.get_process_id(), _text_write_serial]
 
 ## Returns the parsed JSON from a file, or null when missing/empty/unreadable.
 func _read_json_file(path: String) -> Variant:
@@ -1541,11 +1552,38 @@ func _replace_text_file(tmp_path: String, dst_path: String) -> bool:
 		recovery_path = "%s.write-%d-%d" % [staged_path, Time.get_ticks_msec(), _delete_staging_counter]
 	if _rename_hook.call(dst_path, recovery_path) != OK:
 		return false
-	if _rename_hook.call(tmp_path, dst_path) != OK:
-		_rename_hook.call(recovery_path, dst_path)
+	if _rename_hook.call(tmp_path, dst_path) == OK:
+		_remove_if_exists(recovery_path)
+		return true
+	if _rename_hook.call(recovery_path, dst_path) == OK:
 		return false
-	_remove_if_exists(recovery_path)
-	return true
+	# The previous destination remains only at recovery_path.
+	_track_text_recovery(dst_path, recovery_path)
+	return false
+
+## Records and warns about a stranded previous destination.
+func _track_text_recovery(dst_path: String, recovery_path: String) -> void:
+	if not FileAccess.file_exists(recovery_path):
+		return
+	var key := _text_recovery_key(dst_path)
+	var tracked := String(_text_recovery_paths.get(key, ""))
+	if tracked.is_empty() or not FileAccess.file_exists(tracked):
+		_text_recovery_paths[key] = recovery_path
+	push_warning("Text write failed; the previous %s bytes are stranded at %s" % [dst_path, recovery_path])
+
+## Returns the stranded recovery sibling for path, if it still exists.
+func text_recovery_path(path: String) -> String:
+	var key := _text_recovery_key(path)
+	if not _text_recovery_paths.has(key):
+		return ""
+	var tracked := String(_text_recovery_paths[key])
+	if not FileAccess.file_exists(tracked):
+		_text_recovery_paths.erase(key)
+		return ""
+	return tracked
+
+static func _text_recovery_key(path: String) -> String:
+	return ProjectSettings.globalize_path(path).simplify_path()
 
 # Replaces `dst_path` with the verified temp file at `tmp_path`.
 # On POSIX one rename(2) replaces an existing destination atomically, so

@@ -33,6 +33,7 @@ func run_tests() -> void:
 	flow_web_save_settings_returns_true_on_success()
 	flow_web_save_settings_returns_false_when_writer_fails()
 	flow_main_save_settings_propagates_game_state_result()
+	flow_settings_double_failure_notice_names_stranded_recovery()
 	teardown()
 	restore_user_data(previous_user_data)
 
@@ -161,3 +162,83 @@ func flow_main_save_settings_propagates_game_state_result() -> void:
 	dock_option.free()
 	tick_slider.free()
 	main.free()
+
+func flow_settings_double_failure_notice_names_stranded_recovery() -> void:
+	print("\n=== Flow: settings double failure names stranded recovery path ===")
+	var autoload_gs: Node = root.get_node("GameState")
+	var prev_use_ls: bool = autoload_gs.use_local_storage
+	var prev_os_hook: Callable = autoload_gs._os_has_feature_hook
+	var prev_rename: Callable = autoload_gs._rename_hook
+	var settings_path := String(autoload_gs.SETTINGS_PATH)
+	var stale_path := String(autoload_gs._copy_stale_path(settings_path))
+	GameState._remove_if_exists(stale_path)
+	autoload_gs.use_local_storage = false
+	assert_true(autoload_gs._write_text_file(settings_path, "OLD-SETTINGS"),
+		"fixture: the settings file lands")
+
+	autoload_gs._os_has_feature_hook = func(feature: String) -> bool: return feature == "windows"
+	autoload_gs._rename_hook = func(from_path: String, to_path: String) -> int:
+		if to_path == settings_path and from_path != settings_path:
+			return ERR_FILE_CANT_WRITE
+		return autoload_gs._rename_file(from_path, to_path)
+	var main_script: GDScript = load("res://scripts/main.gd")
+	var main: Control = main_script.new()
+	main.state = {"events": []}
+	main.settings = {"dock_anchor": "bottom", "tick_speed": 1}
+	var dock_option := OptionButton.new()
+	for anchor in main.DOCK_OPTIONS:
+		dock_option.add_item(anchor)
+	main.dock_side_option = dock_option
+	var tick_slider := HSlider.new()
+	main.tick_speed_slider = tick_slider
+	var failed: bool = main.save_settings()
+	autoload_gs._os_has_feature_hook = prev_os_hook
+	autoload_gs._rename_hook = prev_rename
+	assert_false(failed, "the double-failed settings write reports failure")
+	var recovery: String = autoload_gs.text_recovery_path(settings_path)
+	if not assert_true(not recovery.is_empty(),
+			"the stranded settings recovery path is tracked"):
+		dock_option.free()
+		tick_slider.free()
+		main.free()
+		GameState._remove_if_exists(stale_path)
+		return
+	assert_false(FileAccess.file_exists(settings_path),
+		"the live settings path is absent after the double failure")
+	assert_eq(read_user_text(recovery), "OLD-SETTINGS",
+		"the stranded sibling holds the previous settings bytes")
+	var events: Array = main.state.get("events", [])
+	assert_true(_events_contain(events, "Save failed"),
+		"the settings-failure notice lands")
+	assert_true(_events_contain(events, recovery),
+		"the notice names the stranded recovery path")
+
+	DirAccess.remove_absolute(ProjectSettings.globalize_path(recovery))
+	assert_eq(autoload_gs.text_recovery_path(settings_path), "",
+		"removing the stranded sibling clears tracking")
+	var prev_writer: Callable = autoload_gs._copy_write_hook
+	autoload_gs._copy_write_hook = func(_tmp_path: String, _content: String) -> bool:
+		return false
+	main._settings_save_failure_announced = false
+	failed = main.save_settings()
+	autoload_gs._copy_write_hook = prev_writer
+	assert_false(failed, "the unstranded settings failure still reports failure")
+	var latest_events: Array = main.state.get("events", [])
+	assert_true(not latest_events.is_empty(),
+		"the second failure pushes a notice")
+	assert_eq(String(latest_events[0].get("text", "")),
+		"Save failed: settings are not being persisted.",
+		"without a stranded recovery the generic notice stays unchanged")
+
+	dock_option.free()
+	tick_slider.free()
+	main.free()
+	autoload_gs.use_local_storage = prev_use_ls
+	GameState._remove_if_exists(stale_path)
+
+## True when any event's text contains `needle`.
+func _events_contain(events: Array, needle: String) -> bool:
+	for entry in events:
+		if String(entry.get("text", "")).contains(needle):
+			return true
+	return false

@@ -250,7 +250,7 @@ func _deleted_save_unblocks_new_game_when_backup_fails() -> void:
 	var previous_hook: Callable = autoload_state._copy_write_hook
 	var save_tmp := String(autoload_state._copy_tmp_path(String(autoload_state.SAVE_PATH))) + ".write"
 	autoload_state._copy_write_hook = func(tmp_path: String, content: String) -> bool:
-		if tmp_path == save_tmp:
+		if tmp_path.begins_with(save_tmp):
 			return autoload_state._copy_write_impl(tmp_path, content)
 		return false
 

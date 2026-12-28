@@ -130,6 +130,7 @@ func run_tests() -> void:
 	await _failed_undo_copy_keeps_identity_metadata_for_a_retry()
 	await _failed_reapply_copy_keeps_identity_metadata_for_a_retry()
 	await _failed_metadata_rewrite_stays_closed_for_staged_retry()
+	await _text_write_temps_are_private_and_unique()
 	await _a_second_breaker_never_removes_a_held_lock()
 	await _the_default_liveness_probe_answers_for_real_pids()
 	await _a_self_pid_lock_is_claimed_at_depth_zero()
@@ -1029,7 +1030,7 @@ func _failed_metadata_rewrite_stays_closed_for_staged_retry() -> void:
 	var metadata_tmp := GameStateScript._copy_tmp_path(GameStateScript.UNDO_IDENTITY_PATH) + ".write"
 	var previous_copy_write: Callable = autoload_state._copy_write_hook
 	autoload_state._copy_write_hook = func(tmp_path: String, content: String) -> bool:
-		if tmp_path == live_tmp or tmp_path == metadata_tmp:
+		if tmp_path == live_tmp or tmp_path.begins_with(metadata_tmp):
 			return false
 		return autoload_state._copy_write_impl(tmp_path, content)
 	assert_eq(autoload_state.reapply_failed_restore_capture(), "",
@@ -1048,6 +1049,67 @@ func _failed_metadata_rewrite_stays_closed_for_staged_retry() -> void:
 	assert_true(FileAccess.file_exists(String(autoload_state.UNDO_STAGE_PATH)),
 		"the refused retry preserves the staging capture")
 	autoload_state.clear_restore_undo()
+
+
+func _text_write_temps_are_private_and_unique() -> void:
+	print("")
+	print("--- text-write temps are private and unique per write ---")
+	var settings_before := read_user_text(GameStateScript.SETTINGS_PATH)
+	var first = GameStateScript.new()
+	var second = GameStateScript.new()
+	first.use_local_storage = false
+	second.use_local_storage = false
+	var tmp_prefix := String(GameStateScript._copy_tmp_path(GameStateScript.SETTINGS_PATH)) + ".write"
+	var first_tmp := String(first._text_tmp_path(GameStateScript.SETTINGS_PATH))
+	var second_tmp := String(second._text_tmp_path(GameStateScript.SETTINGS_PATH))
+	assert_ne(first_tmp, second_tmp,
+		"two instances generate different temp paths for one destination")
+	assert_ne(second._text_tmp_path(GameStateScript.SETTINGS_PATH), first_tmp,
+		"one instance generates a different temp for every write")
+	assert_true(first_tmp.begins_with(tmp_prefix),
+		"the temp keeps the dot-prefixed sibling location of the destination")
+	assert_true(first_tmp.contains(str(OS.get_process_id())),
+		"the temp names the writing process")
+
+	var payload_a := JSON.stringify({"dock_anchor": "bottom", "tick_speed": 11})
+	var payload_b := JSON.stringify({"dock_anchor": "left", "tick_speed": 22})
+	var first_temps: Array = []
+	var second_temps: Array = []
+	var second_outcome := [false]
+	second._copy_write_hook = func(tmp_path: String, content: String) -> bool:
+		second_temps.append(tmp_path)
+		return second._copy_write_impl(tmp_path, content)
+	first._copy_write_hook = func(tmp_path: String, content: String) -> bool:
+		first_temps.append(tmp_path)
+		var written := first._copy_write_impl(tmp_path, content)
+		if written:
+			second_outcome[0] = second._write_text_file(
+					GameStateScript.SETTINGS_PATH, payload_b)
+		return written
+	assert_true(first._write_text_file(GameStateScript.SETTINGS_PATH, payload_a),
+		"the first writer verifies and renames its own temp across the interleave")
+	assert_true(bool(second_outcome[0]),
+		"the interleaved second writer lands its complete payload")
+	assert_eq(first_temps.size(), 1, "the first writer used one temp")
+	assert_eq(second_temps.size(), 1, "the second writer used one temp")
+	assert_ne(String(first_temps[0]), String(second_temps[0]),
+		"the interleaved writers used different temps for one destination")
+	assert_eq(read_user_text(GameStateScript.SETTINGS_PATH), payload_a,
+		"the destination holds one writer's complete payload, not a torn merge")
+	var leftover_temps := 0
+	var dir := DirAccess.open("user://")
+	dir.list_dir_begin()
+	var entry := dir.get_next()
+	while entry != "":
+		if not dir.current_is_dir() and entry.begins_with(tmp_prefix.get_file()):
+			leftover_temps += 1
+		entry = dir.get_next()
+	dir.list_dir_end()
+	assert_eq(leftover_temps, 0, "both writers rename their temps away")
+
+	first.free()
+	second.free()
+	write_user_text(GameStateScript.SETTINGS_PATH, settings_before)
 
 
 func _a_second_breaker_never_removes_a_held_lock() -> void:

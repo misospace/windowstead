@@ -1194,7 +1194,7 @@ func save_settings() -> bool:
 		# Announce once per failed run like persist() does, but latch only when the notice landed:
 		# a dropped startup notice must not silence the next failure that has a real event log (#544 review).
 		if not _settings_save_failure_announced:
-			_settings_save_failure_announced = push_event("Save failed: settings are not being persisted.")
+			_settings_save_failure_announced = push_event(_save_failure_notice("Save failed: settings are not being persisted.", GameState.SETTINGS_PATH))
 		return false
 	_settings_save_failure_announced = false
 	# The whole dict is on disk, so a queued write is redundant; a failed write keeps it queued for retry.
@@ -1202,6 +1202,13 @@ func save_settings() -> bool:
 	if _settings_save_timer:
 		_settings_save_timer.stop()
 	return true
+
+## Appends a stranded recovery path to a failed save notice.
+func _save_failure_notice(generic: String, path: String) -> String:
+	var recovery := GameState.text_recovery_path(path)
+	if recovery.is_empty():
+		return generic
+	return "%s The previous data is stranded at %s; close anything using it, then move it back or delete it." % [generic, recovery]
 
 ## Queue a debounced settings write for continuous widgets (zoom slider, focus
 ## toggle). The in-memory settings update immediately; only the disk write
@@ -1329,7 +1336,7 @@ func save_game() -> void:
 	if persist(true):
 		push_event("Game saved. Tiny bureaucracy, handled.")
 	else:
-		push_event("Save failed: colony progress is not being persisted.")
+		push_event(_save_failure_notice("Save failed: colony progress is not being persisted.", GameState.SAVE_PATH))
 	set_menu_mode(MenuMode.CLOSED)
 	render_sidebar()
 
@@ -2696,7 +2703,7 @@ func persist(force := false) -> bool:
 		# Subsequent ticks keep trying; we only re-announce when a save has
 		# succeeded since the last failure.
 		if not _persist_failure_announced:
-			_persist_failure_announced = push_event("Save failed: colony progress is not being persisted.")
+			_persist_failure_announced = push_event(_save_failure_notice("Save failed: colony progress is not being persisted.", GameState.SAVE_PATH))
 		return false
 	# Only clear the dirty flag once the write actually succeeded.
 	sim.dirty = false
