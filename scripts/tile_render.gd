@@ -8,14 +8,8 @@ class_name TileRender
 ## `theme` must contain TILE_BACKDROPS (Dictionary of kind → Color).
 static func tile_style(tile: Dictionary, pos: Vector2i, theme: Dictionary, accent_color: Color) -> StyleBoxFlat:
 	var style := StyleBoxFlat.new()
-	style.corner_radius_top_left = 8
-	style.corner_radius_top_right = 8
-	style.corner_radius_bottom_right = 8
-	style.corner_radius_bottom_left = 8
-	style.border_width_left = 2
-	style.border_width_top = 2
-	style.border_width_right = 2
-	style.border_width_bottom = 2
+	style.set_corner_radius_all(8)
+	style.set_border_width_all(2)
 	style.content_margin_left = 4
 	style.content_margin_top = 3
 	style.content_margin_right = 4
