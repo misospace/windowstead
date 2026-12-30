@@ -664,12 +664,12 @@ func _pid_alive_default(pid: int) -> bool:
 		if text.contains("No tasks"):
 			return false
 		return text.contains("\"%d\"" % pid)
-	# POSIX: kill -0 exits 0 for a live pid and nonzero for a dead one; a
-	# pid reused by another user's process also exits nonzero, which is
-	# correct here — the original owner of that pid is dead. An unreaped
-	# zombie owner still answers kill -0 until it is reaped. A negative exit
-	# code means the probe did not run: report alive.
-	exit_code = OS.execute("kill", ["-0", str(pid)], output)
+	# POSIX: kill -0 cannot distinguish ESRCH (no such process) from EPERM
+	# (a live process owned by another user), so it would reclaim a lock
+	# held by a live writer in a shared directory. `ps -p` exits 0 when the
+	# pid exists for any user and 1 when it does not. A negative exit code
+	# means the probe did not run: report alive.
+	exit_code = OS.execute("ps", ["-p", str(pid)], output)
 	return exit_code < 0 or exit_code == 0
 
 ## Parses JSON text into a Dictionary, or {} when it does not parse into
