@@ -1298,6 +1298,22 @@ func flow_rename_failure_preserves_destination(gs: Node) -> void:
 		"no temp is kept when the source still holds the new content")
 	assert_true(FileAccess.file_exists(stale_path),
 		"previous bytes survive in the staged file when even the restore fails")
+
+	# 5) A leftover ".old.write-" variant from an earlier text replacement
+	#    is superseded by the next copy for this destination, not kept to
+	#    outrank the freshly staged plain sibling on a stamp tie
+	#    (issue #618 review).
+	var variant_path := stale_path + ".write-123-1"
+	_write_stray(gs, variant_path, JSON.stringify(_save_state_a()))
+	gs._rename_hook = previous_hook
+	assert_true(gs._copy_file(String(gs.SAVE_PATH), probe_dst),
+		"copy over the absent destination succeeds")
+	assert_false(FileAccess.file_exists(variant_path),
+		"the superseded variant sibling is removed by the copy")
+	assert_false(FileAccess.file_exists(stale_path),
+		"the superseded plain staged sibling is removed by the copy")
+	assert_eq(int(gs.load_game(probe_dst).get("tick", -1)), 99,
+		"the destination holds the source content")
 	assert_eq(int(gs.load_game(stale_path).get("tick", -1)), 42,
 		"the staged file holds the destination's previous content")
 	var stale_for_backup := String(gs._copy_stale_path("user://%sdemo.save" % gs.BACKUP_PREFIX))

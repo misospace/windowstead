@@ -1828,7 +1828,10 @@ func _replace_file(tmp_path: String, dst_path: String) -> bool:
 	# A staged file left by a previous double failure is superseded by
 	# this explicit backup/restore action, which is replacing this
 	# destination's bytes on purpose (same rule as the plain branch).
-	_remove_if_exists(staged_path)
+	# Variants go too: keeping an older ".old.write-" sibling would let
+	# recovery rank it above the plain sibling staged below on a
+	# modification-time tie (issue #618 review).
+	_remove_recovery_strays_for(dst_path)
 	if _rename_hook.call(dst_path, staged_path) != OK:
 		return false
 	if _rename_hook.call(tmp_path, dst_path) != OK:
