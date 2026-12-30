@@ -1519,10 +1519,10 @@ func flow_stranded_variant_sibling_adopted(gs: Node) -> void:
 		"one sibling is adopted when both a plain and a variant exist")
 	assert_eq(int(fresh.load_game().get("tick", -1)), 99,
 		"the newest sibling's bytes win the adoption")
-	# Creation order is read from the name, not the filesystem stamp: a
-	# variant outranks a plain ".old" and variants rank by their embedded
-	# ticks and counter, so equal modification times cannot pick the older
-	# colony (issue #618 review).
+	# Equal modification times tie-break on the name: a variant outranks a
+	# plain ".old" and variants rank by their embedded ticks and counter,
+	# so a coarse filesystem stamp cannot pick the older colony
+	# (issue #618 review).
 	assert_true(gs._recovery_stray_rank("user://.tmp_windowstead.save.old.write-123-1") > gs._recovery_stray_rank("user://.tmp_windowstead.save.old"),
 		"a .old.write- sibling outranks the plain .old sibling")
 	assert_true(gs._recovery_stray_rank("user://.tmp_windowstead.save.old.write-200-1") > gs._recovery_stray_rank("user://.tmp_windowstead.save.old.write-123-9"),

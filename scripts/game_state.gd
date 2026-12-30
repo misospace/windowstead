@@ -1705,7 +1705,7 @@ func recover_stranded_staging_files() -> Array[String]:
 				continue
 			var rank := _recovery_stray_rank(stray_path)
 			var mtime := float(FileAccess.get_modified_time(stray_path))
-			if rank > best_rank or (rank == best_rank and mtime > best_mtime):
+			if mtime > best_mtime or (mtime == best_mtime and rank > best_rank):
 				best_rank = rank
 				best_mtime = mtime
 				best_path = stray_path
@@ -1716,11 +1716,13 @@ func recover_stranded_staging_files() -> Array[String]:
 	release_save_lock()
 	return adopted
 
-## Creation order of a recovery stray, newest first. A ".old.write-<ticks>-<counter>"
-## sibling is only written when a plain ".old" already exists, so any variant
-## outranks the plain sibling for the same destination, and variants rank by
-## the ticks and counter embedded in their name. File modification times can
-## tie (coarse filesystem stamps), so they only break an exact rank tie.
+## Tie-break between recovery strays with equal modification times. A
+## ".old.write-<ticks>-<counter>" sibling is only written when a plain ".old"
+## already exists, so a variant is newer than the plain sibling it coexists
+## with, and variants rank by the ticks and counter embedded in their name.
+## Modification time stays the primary order: _replace_file() stages a fresh
+## plain ".old" without removing older variants, so a plain sibling can be
+## newer than a leftover variant.
 static func _recovery_stray_rank(stray_path: String) -> Array:
 	var write_at := stray_path.get_file().find(".old.write-")
 	if write_at < 0:
