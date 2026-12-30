@@ -557,6 +557,17 @@ func _on_restore_backup_pressed() -> void:
 		_close_restore_confirm()
 		_push_startup_notice("Restore not started: another Windowstead instance is writing the save, so nothing was changed.")
 		return
+	# A crashed writer can strand the live save in a staging sibling while
+	# this instance skipped the startup sweep because the writer held the
+	# lock; retry recovery under this lock before observing absence, so the
+	# confirmation never binds to a save a stranded sibling still holds
+	# (issue #618 review). The retry is reentrant: this call holds the lock.
+	GameState.recover_stranded_staging_files()
+	if GameState.has_unrecovered_stray(GameState.SAVE_PATH):
+		GameState.release_save_lock()
+		_close_restore_confirm()
+		_push_startup_notice("Restore not started: the previous save could not be recovered from its staging file, so nothing was changed. Try again once the save file is accessible.")
+		return
 	var had_live := GameState.has_live_save()
 	var identity := GameState.live_save_identity()
 	_restore_confirm_had_live = had_live
@@ -606,6 +617,17 @@ func _confirm_restore_backup() -> void:
 	if not GameState._acquire_save_lock_for_write():
 		_reset_gate_blocked = true
 		_push_startup_notice("Restore not started: another Windowstead instance is writing the save, so nothing was changed. Close the other instance or try again in a moment.")
+		return
+	# Retry recovery under this lock before re-checking the binding: a
+	# writer can crash after staging the live save aside while the
+	# confirmation was open, and a still-absent path with an unrecovered
+	# sibling must block rather than restore over it (issue #618 review).
+	GameState.recover_stranded_staging_files()
+	if GameState.has_unrecovered_stray(GameState.SAVE_PATH):
+		GameState.release_save_lock()
+		_reset_gate_blocked = true
+		apply_orientation_lock_ui()
+		_push_startup_notice("Restore not started: the previous save could not be recovered from its staging file, so nothing was changed. Try again once the save file is accessible.")
 		return
 	if binding_identity != RESTORE_CONFIRM_UNBOUND:
 		var had_live := GameState.has_live_save()

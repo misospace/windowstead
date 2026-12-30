@@ -105,6 +105,8 @@ func run_tests() -> void:
 	await _dock_change_cancels_and_reverts_when_bootstrap_fails()
 	await _dock_change_recovers_a_stranded_save()
 	await _dock_change_blocks_when_stranded_save_recovery_fails()
+	await _restore_recovers_a_stranded_save()
+	await _restore_blocks_when_stranded_save_recovery_fails()
 	await _bootstrap_refuses_under_a_foreign_lock()
 	await _blocked_bootstrap_keeps_the_undo_slot()
 	await _identity_mismatch_bootstrap_keeps_restore_bookkeeping()
@@ -369,6 +371,74 @@ func _dock_change_blocks_when_stranded_save_recovery_fails() -> void:
 		"the stranded sibling is left in place, not overwritten")
 	assert_eq(autoload_state.list_backups().size(), 0,
 		"the blocked dock change takes no backup of a save it could not recover")
+
+
+## Issue #618 review: restore must retry the startup sweep under its own
+## lock. A writer that crashed after moving the live save aside strands the
+## colony in a staging sibling; the restore press adopts it and binds to the
+## recovered save instead of restoring over the absent path.
+func _restore_recovers_a_stranded_save() -> void:
+	print("")
+	print("--- restore recovers a save stranded by a crashed writer (issue #618 review) ---")
+	_reset_session("bottom")
+	if not _write_fixture_save(401):
+		return
+	var autoload_state := _autoload_game_state()
+	if not assert_true(not autoload_state.backup_save().is_empty(), "fixture: a backup of the fixture save exists"):
+		return
+	var stray := String(autoload_state._copy_stale_path(SAVE_PATH))
+	var stranded_file := FileAccess.open(stray, FileAccess.WRITE)
+	if not assert_not_null(stranded_file, "fixture: the stranded staging sibling can be written"):
+		return
+	stranded_file.store_string(JSON.stringify(_previous_colony_save(402)))
+	stranded_file.close()
+	assert_eq(DirAccess.remove_absolute(ProjectSettings.globalize_path(SAVE_PATH)), OK,
+		"fixture: the live save is absent while the sibling holds the colony")
+
+	main._on_restore_backup_pressed()
+	main._confirm_restore_backup()
+
+	assert_true(_events_mention("Save restored"), "the restore installs the backup over the recovered save")
+	assert_false(FileAccess.file_exists(stray), "the adoption consumed the staging sibling")
+	var persisted: Dictionary = {}
+	var parsed: Variant = JSON.parse_string(read_user_text(SAVE_PATH))
+	if parsed is Dictionary:
+		persisted = parsed
+	assert_eq(int(persisted.get("tick", -1)), 401, "the restored save holds the backup, not the stranded colony")
+
+
+## Issue #618 review: when the restore's retry cannot move the stranded
+## save onto the absent path, the restore must block instead of installing
+## the backup over an unrecovered colony.
+func _restore_blocks_when_stranded_save_recovery_fails() -> void:
+	print("")
+	print("--- restore blocks when the stranded save cannot be recovered (issue #618 review) ---")
+	_reset_session("bottom")
+	if not _write_fixture_save(403):
+		return
+	var autoload_state := _autoload_game_state()
+	if not assert_true(not autoload_state.backup_save().is_empty(), "fixture: a backup of the fixture save exists"):
+		return
+	var stray := String(autoload_state._copy_stale_path(SAVE_PATH))
+	var stranded_file := FileAccess.open(stray, FileAccess.WRITE)
+	if not assert_not_null(stranded_file, "fixture: the stranded staging sibling can be written"):
+		return
+	stranded_file.store_string(JSON.stringify(_previous_colony_save(404)))
+	stranded_file.close()
+	assert_eq(DirAccess.remove_absolute(ProjectSettings.globalize_path(SAVE_PATH)), OK,
+		"fixture: the live save is absent while the sibling holds the colony")
+	var previous_rename: Callable = autoload_state._rename_hook
+	autoload_state._rename_hook = func(from_path: String, to_path: String) -> int:
+		if from_path == stray and to_path == SAVE_PATH:
+			return ERR_FILE_CANT_WRITE
+		return autoload_state._rename_file(from_path, to_path)
+
+	main._on_restore_backup_pressed()
+	autoload_state._rename_hook = previous_rename
+
+	assert_true(_events_mention("could not be recovered"), "the blocked restore names the recovery failure")
+	assert_false(FileAccess.file_exists(SAVE_PATH), "the blocked restore writes no backup over the absent save")
+	assert_true(FileAccess.file_exists(stray), "the stranded sibling is left in place, not overwritten")
 
 
 ## bootstrap_state() verifies the save identity and then persists the fresh

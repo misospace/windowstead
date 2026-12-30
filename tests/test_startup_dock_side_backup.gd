@@ -973,10 +973,15 @@ func _web_bootstrap_gate_distinguishes_no_identity_from_a_raw_payload() -> void:
 	assert_ne(String(ls.get(autoload_state.SAVE_KEY, "")), "reset-bind-none-sentinel",
 		"the reset persists the fresh colony over the stable slot")
 
-	# Omitting the identity still skips the changed-save check, as before.
+	# Omitting the identity skips the pre-build changed-save check, but the
+	# bound-identity guard (issue #608) still refuses a write over a save
+	# whose identity changed after the last bound write, so the replacement
+	# is left untouched instead of overwritten ungated.
 	ls[autoload_state.SAVE_KEY] = replacement_payload
-	assert_true(main.bootstrap_state(),
-		"omitting the identity still skips the changed-save check")
+	assert_false(main.bootstrap_state(),
+		"omitting the identity still refuses over a bound save whose identity changed")
+	assert_eq(String(ls.get(autoload_state.SAVE_KEY, "")), replacement_payload,
+		"the replacement save is left untouched")
 	_restore_web_hooks(autoload_state, prior_use, prior_reader, prior_writer, prior_remover)
 
 
