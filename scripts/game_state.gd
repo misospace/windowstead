@@ -1698,12 +1698,15 @@ func recover_stranded_staging_files() -> Array[String]:
 		if FileAccess.file_exists(destination):
 			continue
 		var best_path := ""
+		var best_rank := [0, 0, 0]
 		var best_mtime := -1.0
 		for stray_path: String in strays:
 			if _recovery_stray_destination(stray_path) != destination:
 				continue
+			var rank := _recovery_stray_rank(stray_path)
 			var mtime := float(FileAccess.get_modified_time(stray_path))
-			if mtime > best_mtime:
+			if rank > best_rank or (rank == best_rank and mtime > best_mtime):
+				best_rank = rank
 				best_mtime = mtime
 				best_path = stray_path
 		if best_path.is_empty():
@@ -1712,6 +1715,20 @@ func recover_stranded_staging_files() -> Array[String]:
 			adopted.append(destination)
 	release_save_lock()
 	return adopted
+
+## Creation order of a recovery stray, newest first. A ".old.write-<ticks>-<counter>"
+## sibling is only written when a plain ".old" already exists, so any variant
+## outranks the plain sibling for the same destination, and variants rank by
+## the ticks and counter embedded in their name. File modification times can
+## tie (coarse filesystem stamps), so they only break an exact rank tie.
+static func _recovery_stray_rank(stray_path: String) -> Array:
+	var write_at := stray_path.get_file().find(".old.write-")
+	if write_at < 0:
+		return [0, 0, 0]
+	var parts := stray_path.get_file().substr(write_at + ".old.write-".length()).split("-")
+	var ticks := int(parts[0]) if parts.size() > 0 else 0
+	var counter := int(parts[1]) if parts.size() > 1 else 0
+	return [1, ticks, counter]
 
 ## True when a stranded sibling for `destination` is still on disk while the
 ## destination itself is absent: the sweep recognized the sibling but could

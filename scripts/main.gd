@@ -1108,6 +1108,19 @@ func bootstrap_state(expected_identity: Variant = null) -> bool:
 			_reset_gate_blocked = true
 			apply_orientation_lock_ui()
 		return false
+	# Retry recovery under this lock before the identity check: the reset
+	# gate may have seen no save, and another instance can create and then
+	# strand a save while this colony was being built. Adopting it makes the
+	# identity check see the stranded colony; an unrecovered sibling blocks
+	# the bootstrap instead of persisting over it (issue #618 review). The
+	# retry is reentrant: this call holds the lock.
+	GameState.recover_stranded_staging_files()
+	if GameState.has_unrecovered_stray(GameState.SAVE_PATH):
+		GameState.release_save_lock()
+		_restore_bootstrapped_session(previous_state, previous_dirty)
+		_reset_gate_blocked = true
+		apply_orientation_lock_ui()
+		return false
 	var persisted := false
 	var reset_identity_matches := expected_identity == null
 	if not reset_identity_matches:
