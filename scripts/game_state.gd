@@ -1795,6 +1795,22 @@ func _remove_recovery_strays_for(destination: String) -> void:
 		if _recovery_stray_destination(stray_path) == destination:
 			DirAccess.remove_absolute(ProjectSettings.globalize_path(stray_path))
 
+## Removes the ".old.write-<ticks>-<counter>" variants staged next to
+## `staged_path` (its plain ".old" sibling). Scans the sibling's own
+## directory, which may sit outside user:// for probe destinations.
+func _remove_staging_variants_for(staged_path: String) -> void:
+	var dir := DirAccess.open(staged_path.get_base_dir())
+	if dir == null:
+		return
+	dir.include_hidden = true
+	dir.list_dir_begin()
+	var file_name := dir.get_next()
+	while file_name != "":
+		if file_name.begins_with(staged_path.get_file() + ".write-"):
+			_remove_if_exists(staged_path.get_base_dir().path_join(file_name))
+		file_name = dir.get_next()
+	dir.list_dir_end()
+
 # Replaces `dst_path` with the verified temp file at `tmp_path`.
 # On POSIX one rename(2) replaces an existing destination atomically, so
 # a failure leaves the destination untouched. Godot's Windows driver
@@ -1823,7 +1839,8 @@ func _replace_file(tmp_path: String, dst_path: String) -> bool:
 		# backup/restore action that replaces this destination's bytes
 		# on purpose, which is exactly what the staged ones were kept
 		# for until now (issue #534 review).
-		_remove_recovery_strays_for(dst_path)
+		_remove_if_exists(staged_path)
+		_remove_staging_variants_for(staged_path)
 		return true
 	# A staged file left by a previous double failure is superseded by
 	# this explicit backup/restore action, which is replacing this
@@ -1831,7 +1848,7 @@ func _replace_file(tmp_path: String, dst_path: String) -> bool:
 	# Variants go too: keeping an older ".old.write-" sibling would let
 	# recovery rank it above the plain sibling staged below on a
 	# modification-time tie (issue #618 review).
-	_remove_recovery_strays_for(dst_path)
+	_remove_staging_variants_for(staged_path)
 	if _rename_hook.call(dst_path, staged_path) != OK:
 		return false
 	if _rename_hook.call(tmp_path, dst_path) != OK:
