@@ -12,6 +12,28 @@ const BACKUP_STORAGE_KEY := "windowstead-save-v2-backups"
 const BACKUP_PREFIX := "windowstead-backup-"
 const SAVE_PATH := "user://windowstead.save"
 const SAVE_VERSION := 2
+## Sentinel for a failed load that did not establish a save owner.
+const UNBOUND_SAVE_IDENTITY := "__windowstead_unbound_save__"
+
+# Cross-process save lock (issue #608). Desktop Godot exposes no
+# compare-and-swap and no advisory file lock, so two instances sharing one
+# user:// directory could each read the save and then overwrite the other's
+# colony. The lock is a directory: creating one is the only exclusive
+# operation available on every desktop platform. The owner metadata lives
+# inside the lock directory, in a file named after the owner's own token, so
+# a lock that exists always says who holds it.
+const SAVE_LOCK_PATH := "user://windowstead.save.lock"
+## Owner files are named after their token (owner-<token>). The token name
+## is what makes breaking a stale lock safe without a second lock: a stale
+## breaker deletes only the owner files it observed and never removes the
+## lock directory, so it can never remove a lock a live owner installed in
+## the meantime (issue #618 review).
+const SAVE_LOCK_OWNER_PREFIX := "owner-"
+## How long an owner of unknown liveness may stay unread before the next
+## writer breaks its lock. A readable owner pid decides freshness by
+## liveness, not by age; this window only covers owner files without a
+## readable pid and ownerless lock directories (issue #618 review).
+const SAVE_LOCK_STALE_SECONDS := 30.0
 const SETTINGS_KEY := "windowstead-settings-v1"
 const SETTINGS_PATH := "user://windowstead.settings"
 const MAX_BACKUPS := 5
@@ -22,6 +44,30 @@ const MAX_BACKUPS := 5
 # never evict the backup that same restore is about to read.
 const UNDO_SAVE_KEY := "windowstead-save-v2-undo"
 const UNDO_SAVE_PATH := "user://windowstead-undo.save"
+# Restore identity sidecar (issue #618 review): names the live save a
+# capture applies over, plus which slot holds that capture ("undo"/"stage").
+# The capture field is the persisted transaction state that tells a fresh
+# instance which capture an interrupted restore or undo selected, so slot
+# preference alone can never apply an older capture over a newer one.
+const UNDO_IDENTITY_KEY := "windowstead-save-v2-undo-identity"
+const UNDO_IDENTITY_PATH := "user://windowstead-undo-identity.json"
+# Undo copy-back transaction marker (issue #618 review): written before the
+# sidecar drop and removed only after the capture copy and slot consumption
+# land, so a process that dies between the drop and the copy leaves durable
+# state naming the interrupted undo's expected live identity and capture
+# slot. A fresh instance completes that undo instead of refusing it.
+const UNDO_TXN_KEY := "windowstead-save-v2-undo-txn"
+const UNDO_TXN_PATH := "user://windowstead-undo-txn.json"
+
+# Desktop destinations whose previous bytes a Windows double-rename failure
+# can strand in a dot-prefixed staging sibling when the process dies between
+# the stage-aside rename and the move-in (issue #618 review). The in-memory
+# _text_recovery_paths map cannot survive the crash, so a fresh instance
+# adopts the sibling back onto an absent destination at startup instead.
+const _RECOVERY_DESTINATION_PATHS: Array = [
+	SAVE_PATH, UNDO_SAVE_PATH, UNDO_STAGE_PATH, UNDO_IDENTITY_PATH,
+	UNDO_TXN_PATH, SETTINGS_PATH,
+]
 
 # Staging slot for the pre-restore snapshot (issue #595). restore_backup()
 # writes the live save here FIRST and only promotes it into UNDO_SAVE_*
@@ -56,6 +102,15 @@ const PATH_SAVE_PREFIX := "windowstead-save-v2-path:"
 const _LEGACY_GRID_SIZES: Array = [25, 36, 64, 100, 150]
 
 var use_local_storage := false
+
+# Save-lock state is script-level so every GameState instance in this
+# process shares it: a second instance must join the lock the first one
+# holds instead of deadlocking against it (issue #608).
+static var _save_lock_depth := 0
+static var _save_lock_token := ""
+static var _save_lock_serial := 0
+
+static var _text_write_serial := 0
 
 # Function-pointer hook for the localStorage read path. Defaults to
 # _local_storage_read (which goes through JavaScriptBridge on the web build).
@@ -92,6 +147,12 @@ var _rename_hook: Callable = Callable(self, "_rename_file")
 # boundary that issue #411 cares about.
 var _timestamp_source: Callable = Callable(self, "_system_timestamp")
 
+# Function-pointer hook for the owner-process liveness probe behind the
+# save lock's freshness check (issue #618 review). Defaults to the real
+# probe (_pid_alive_default). Tests inject a stub so lock-freshness
+# assertions do not depend on which pids happen to be running.
+var _pid_alive_hook: Callable = Callable(self, "_pid_alive_default")
+
 # Function-pointer hook for JavaScriptBridge.create_callback used by the
 # web-only unload flush (issue #403). Defaults to
 # _js_create_callback_default (real JavaScriptBridge on web; no-op off-
@@ -127,15 +188,26 @@ var _backup_counter := 0
 # (undo_restore_backup). While set, main.gd's load gates treat a rejection as
 # "the restore failed" and revert the disk from the undo snapshot (issue #525).
 var _restore_pending := false
+var _restore_metadata_invalid := false
+var _save_identity := ""
+var _save_identity_bound := false
+var _pending_load_identity := ""
+var _pending_load_identity_valid := false
+var _save_write_receipts: Array[Dictionary] = []
 var _delete_staging_counter := 0
 
 # Test seam for the final unlink in _remove_verified_save(); forces an unlink
 # failure no portable filesystem trick can reproduce (PR #599 review).
 var _delete_remove_hook: Callable = Callable(self, "_delete_remove_impl")
 
+var _restore_metadata_remove_hook: Callable = Callable(self, "_remove_restore_identity_metadata_impl")
+
 # Staging path left holding the verified save when an unlink failed with the
 # live path vacated and no safe rollback; "" otherwise (PR #599 review).
 var _delete_recovery_path := ""
+
+# Previous text-write bytes stranded by a failed replace, keyed by destination.
+var _text_recovery_paths := {}
 
 func _ready() -> void:
 	if _os_has_feature_hook.call("web"):
@@ -293,12 +365,53 @@ func _local_storage_remove(key: String) -> void:
 func _write_text_file(path: String, payload: String) -> bool:
 	if path.is_empty():
 		return false
-	var file := FileAccess.open(path, FileAccess.WRITE)
-	if file == null:
-		# Disk full, permission denied, unwritable path, sandbox, etc.
+	var tmp_path := _text_tmp_path(path)
+	var written := bool(_copy_write_hook.call(tmp_path, payload))
+	var verified := false
+	if written and FileAccess.file_exists(tmp_path):
+		var verify := FileAccess.open(tmp_path, FileAccess.READ)
+		if verify:
+			verified = verify.get_as_text() == payload
+			verify.close()
+	if not verified:
+		_remove_if_exists(tmp_path)
 		return false
-	file.store_string(payload)
-	return true
+	if _replace_text_file(tmp_path, path):
+		return true
+	_remove_if_exists(tmp_path)
+	return false
+
+## Writes `payload` over `path` and keeps the previous file when the write
+## fails but vacated it: on Windows a double rename failure in
+## _replace_text_file() strands the previous bytes at a dot-prefixed sibling
+## no reader consults again, so internal recovery metadata would silently
+## lose its prior state (issue #618 review). The restore write is direct —
+## the vacated path holds nothing to protect, and the stranded sibling still
+## holds a tracked copy — and the return value reports only the new
+## payload's landing. User-visible files (save, settings) keep the
+## vacate-and-surface behavior instead: main.gd names their stranded path
+## in the failure notice (issue #534 review).
+func _write_text_file_preserving_previous(path: String, payload: String) -> bool:
+	var previous_existed := FileAccess.file_exists(path)
+	var previous_text := ""
+	if previous_existed:
+		var previous_file := FileAccess.open(path, FileAccess.READ)
+		if previous_file:
+			previous_text = previous_file.get_as_text()
+			previous_file.close()
+	var written := _write_text_file(path, payload)
+	if written:
+		return true
+	if previous_existed and not FileAccess.file_exists(path) \
+			and not previous_text.is_empty():
+		_copy_write_impl(path, previous_text)
+	return false
+
+## Returns a process-private temp sibling for a text write.
+func _text_tmp_path(dst_path: String) -> String:
+	_text_write_serial += 1
+	return "%s-%d-%d" % [_copy_tmp_path(dst_path) + ".write",
+			OS.get_process_id(), _text_write_serial]
 
 ## Returns the parsed JSON from a file, or null when missing/empty/unreadable.
 func _read_json_file(path: String) -> Variant:
@@ -312,31 +425,547 @@ func _read_json_file(path: String) -> Variant:
 		return null
 	return JSON.parse_string(text)
 
+# ── Cross-process save lock (issue #608) ─────────────────────────────────────
+# Every writer of SAVE_PATH takes this lock first, so two instances sharing
+# a user:// directory cannot each read the save and then overwrite the
+# other's colony. Three rules make the lock safe:
+#
+# - The owner metadata (pid, time, token) lives inside the lock directory,
+#   in a file named after the owner's own token: owner-<token>. A lock's
+#   owner is fresh exactly while its pid names a live process: elapsed
+#   time never reclaims a live in-flight writer, however long its I/O is
+#   blocked (issue #618 review). An owner without a readable pid ages out
+#   by mtime, and a lock whose age cannot be established is kept rather
+#   than broken.
+# - The token name is what makes breaking a stale lock safe without a
+#   second lock. A stale breaker never removes the lock directory: it
+#   removes only the owner files it observed, publishes its own owner file
+#   into the directory, and gives the lock up when any other owner file is
+#   present. A replacement directory a new owner won in the meantime is
+#   therefore never destroyed, and two breakers racing on one abandoned
+#   lock resolve to exactly one holder (issue #618 review).
+# - Only the mkdir is exclusive, so at most one process wins a directory,
+#   and a publisher that cannot confirm its owner file is the only one
+#   gives the lock up instead of writing through it.
+
+## Acquires the save lock. Returns false when another process holds it, in
+## which case the caller must leave every save file untouched. Reentrant: a
+## nested acquisition inside this process joins the lock the outer call
+## holds instead of deadlocking against it.
+func acquire_save_lock() -> bool:
+	if use_local_storage:
+		# The web build keeps the save in a synchronous, single-threaded
+		# localStorage: two writes cannot interleave, so there is nothing
+		# to lock (issue #608).
+		return true
+	if _save_lock_depth > 0:
+		_save_lock_depth += 1
+		return true
+	var token := _new_save_lock_token()
+	if not _take_save_lock(token):
+		return false
+	_save_lock_depth = 1
+	_save_lock_token = token
+	return true
+
+## Releases the save lock. The outermost release removes this acquisition's
+## owner file and the lock directory, and the directory goes only while it
+## is empty: a lock another owner holds keeps its own owner file and stays.
+func release_save_lock() -> void:
+	if use_local_storage:
+		return
+	if _save_lock_depth <= 0:
+		return
+	_save_lock_depth -= 1
+	if _save_lock_depth > 0:
+		return
+	var token := _save_lock_token
+	_save_lock_token = ""
+	_remove_save_lock(token)
+
+## Takes the lock for a write and confirms the lock still carries our
+## token: a lock another process took over in the meantime (a race on the
+## lock path itself) must not be written through. Only a readable owner
+## counts as ours — a lock whose owner file is missing or cannot be read is
+## not ours, so the write is refused rather than written through a lock
+## somebody else may hold.
+func _acquire_save_lock_for_write() -> bool:
+	if not acquire_save_lock():
+		return false
+	if use_local_storage:
+		return true
+	if _save_lock_is_ours():
+		return true
+	release_save_lock()
+	return false
+
+## Whether the lock on disk still carries this acquisition's token.
+func _save_lock_is_ours() -> bool:
+	if _save_lock_token.is_empty():
+		return false
+	return _lock_owner_token(ProjectSettings.globalize_path(SAVE_LOCK_PATH),
+			_save_lock_token) == _save_lock_token
+
+## The token in a lock directory's owner file for this acquisition, or ""
+## when that file is missing or cannot be read.
+func _lock_owner_token(lock_dir: String, token: String) -> String:
+	return String(_read_lock_owner_payload(
+			lock_dir.path_join(SAVE_LOCK_OWNER_PREFIX + token)).get("token", ""))
+
+## Publishes the lock. The directory is won by the mkdir; the owner file
+## named after this acquisition's token says who holds it. Returns false
+## when another process holds the lock.
+func _take_save_lock(token: String) -> bool:
+	var lock_path := ProjectSettings.globalize_path(SAVE_LOCK_PATH)
+	for _attempt in 3:
+		if DirAccess.make_dir_absolute(lock_path) == OK:
+			if _publish_save_lock_owner(lock_path, token):
+				return true
+			# The owner could not be published or confirmed: the directory
+			# is this acquisition's alone, so drop it while it is empty and
+			# give the lock up instead of writing through it.
+			DirAccess.remove_absolute(lock_path)
+			return false
+		if not DirAccess.dir_exists_absolute(lock_path):
+			# The lock vanished between the mkdir and this check: try again.
+			continue
+		var inspection := _inspect_save_lock_owners(lock_path)
+		if not bool(inspection.get("stale", false)):
+			# Another process holds the lock.
+			return false
+		# An abandoned lock: claim the directory it already holds.
+		return _claim_stale_save_lock(lock_path, token, inspection)
+	return false
+
+## Claims an abandoned lock directory: removes the owner files the
+## inspection observed, publishes this acquisition's owner file into the
+## same directory, and keeps the lock only when that file is its only
+## owner. The directory is never removed here, so a stale break can never
+## destroy a replacement directory a new owner won in the meantime (issue
+## #618 review).
+func _claim_stale_save_lock(lock_path: String, token: String,
+		inspection: Dictionary) -> bool:
+	for owner_path: Variant in inspection.get("owner_paths", []):
+		DirAccess.remove_absolute(String(owner_path))
+	return _publish_save_lock_owner(lock_path, token)
+
+## Publishes this acquisition's owner file and confirms it is the lock's
+## only owner: the token reads back, and no other owner file is present. A
+## publisher that finds another owner file removes its own and gives the
+## lock up, so two racers on one directory resolve to exactly one holder
+## and neither writes through it (issue #618 review).
+func _publish_save_lock_owner(lock_path: String, token: String) -> bool:
+	if _write_save_lock_owner(lock_path, token) \
+			and _lock_owner_token(lock_path, token) == token \
+			and not _other_lock_owner_file_exists(lock_path, token):
+		return true
+	_remove_save_lock_owner_file(lock_path, token)
+	return false
+
+## Whether a lock directory holds an owner file other than this
+## acquisition's.
+func _other_lock_owner_file_exists(lock_path: String, token: String) -> bool:
+	var own_name := SAVE_LOCK_OWNER_PREFIX + token
+	var dir := DirAccess.open(lock_path)
+	if dir == null:
+		return false
+	dir.list_dir_begin()
+	var entry := dir.get_next()
+	while entry != "":
+		if entry != "." and entry != ".." \
+				and entry.begins_with(SAVE_LOCK_OWNER_PREFIX) \
+				and entry != own_name:
+			dir.list_dir_end()
+			return true
+		entry = dir.get_next()
+	dir.list_dir_end()
+	return false
+
+## Inspects a lock directory's owner files. The result says whether the
+## lock is stale ("stale"), whether a live owner holds it ("fresh"), and
+## which owner files the inspection observed ("owner_paths") — the only
+## files a stale break may remove.
+func _inspect_save_lock_owners(lock_dir: String) -> Dictionary:
+	var owner_paths: Array[String] = []
+	var fresh_count := 0
+	var stale_count := 0
+	var dir := DirAccess.open(lock_dir)
+	if dir != null:
+		dir.list_dir_begin()
+		var entry := dir.get_next()
+		while entry != "":
+			if entry != "." and entry != ".." \
+					and entry.begins_with(SAVE_LOCK_OWNER_PREFIX):
+				var owner_path := lock_dir.path_join(entry)
+				owner_paths.append(owner_path)
+				if _lock_owner_is_fresh(owner_path):
+					fresh_count += 1
+				else:
+					stale_count += 1
+			entry = dir.get_next()
+		dir.list_dir_end()
+	if owner_paths.is_empty():
+		# A lock with no owner file ages out by the directory's own mtime.
+		if _lock_owner_is_fresh(lock_dir):
+			fresh_count += 1
+		else:
+			stale_count += 1
+	return {
+		"owner_paths": owner_paths,
+		"fresh": fresh_count > 0,
+		"stale": stale_count > 0 and fresh_count == 0,
+	}
+
+## Whether an owner file (or an ownerless lock directory) is fresh. A
+## readable owner with a pid is fresh exactly while that process is alive:
+## elapsed time never reclaims a live in-flight writer, however long its
+## I/O is blocked (issue #618 review). An owner without a readable pid
+## ages out by its mtime, an ownerless lock ages out by the directory's own
+## mtime, and an age that cannot be established counts as fresh: a lock of
+## unknown age is kept, not broken.
+func _lock_owner_is_fresh(path: String) -> bool:
+	var payload := _read_lock_owner_payload(path)
+	var pid := int(payload.get("pid", 0))
+	if pid > 0:
+		if pid == OS.get_process_id() and _save_lock_depth == 0:
+			# A live process cannot share this pid, so an owner file bearing
+			# it while this process holds no lock is a crashed acquisition's
+			# leftover or a reused pid of a dead process: reclaimable, and
+			# reclaiming it cannot admit a second live writer (issue #618
+			# review).
+			return false
+		return bool(_pid_alive_hook.call(pid))
+	var stamp := float(payload.get("time", 0.0))
+	if stamp <= 0.0:
+		stamp = float(FileAccess.get_modified_time(path))
+	if stamp <= 0.0:
+		return true
+	return Time.get_unix_time_from_system() - stamp < SAVE_LOCK_STALE_SECONDS
+
+## Whether the owner process is alive. A probe that cannot run reports
+## alive: an elapsed-time reclaim of a possibly live writer is the failure
+## this lock must never make, so unknown liveness keeps the lock instead of
+## breaking it (issue #618 review).
+func _pid_alive_default(pid: int) -> bool:
+	var output: Array = []
+	var exit_code := -1
+	if OS.get_name() == "Windows":
+		# tasklist exits 0 for both outcomes: the CSV row carries the pid
+		# for a live process, the (possibly localized) "No tasks" note for a
+		# dead one — on either stream, so both are captured. Any other exit
+		# code means the probe did not run.
+		exit_code = OS.execute("tasklist", \
+				["/FI", "PID eq %d" % pid, "/NH", "/FO", "CSV"], output, true)
+		if exit_code != 0 or output.is_empty():
+			return true
+		var text := ""
+		for line: Variant in output:
+			text += String(line) + "\n"
+		if text.contains("No tasks"):
+			return false
+		return text.contains("\"%d\"" % pid)
+	# POSIX: kill -0 cannot distinguish ESRCH (no such process) from EPERM
+	# (a live process owned by another user), so it would reclaim a lock
+	# held by a live writer in a shared directory. `ps -p` exits 0 when the
+	# pid exists for any user and 1 when it does not. A negative exit code
+	# means the probe did not run: report alive.
+	exit_code = OS.execute("ps", ["-p", str(pid)], output)
+	return exit_code < 0 or exit_code == 0
+
+## Parses JSON text into a Dictionary, or {} when it does not parse into
+## one. JSON.parse_string() would log a parse error for every owner file
+## that cannot be read.
+func _parse_json_object(text: String) -> Dictionary:
+	var json := JSON.new()
+	if json.parse(text) != OK:
+		return {}
+	var data: Variant = json.get_data()
+	return data if data is Dictionary else {}
+
+## The owner metadata in a lock owner file, or {} when the file is missing
+## or cannot be read.
+func _read_lock_owner_payload(path: String) -> Dictionary:
+	if not FileAccess.file_exists(path):
+		return {}
+	var file := FileAccess.open(path, FileAccess.READ)
+	if file == null:
+		return {}
+	var text := file.get_as_text()
+	file.close()
+	return _parse_json_object(text)
+
+## Writes the owner metadata (pid, time, token) into a lock directory, in
+## the file named after this acquisition's token.
+func _write_save_lock_owner(lock_dir: String, token: String) -> bool:
+	var payload := {
+		"pid": OS.get_process_id(),
+		"time": Time.get_unix_time_from_system(),
+		"token": token,
+	}
+	var file := FileAccess.open(
+			lock_dir.path_join(SAVE_LOCK_OWNER_PREFIX + token), FileAccess.WRITE)
+	if file == null:
+		return false
+	file.store_string(JSON.stringify(payload))
+	file.flush()
+	var err := file.get_error()
+	file.close()
+	return err == OK
+
+## Removes this acquisition's owner file and the lock directory. The
+## directory goes only while it is empty, so a lock another owner holds
+## keeps its own owner file and stays.
+func _remove_save_lock(token: String) -> void:
+	if token.is_empty():
+		return
+	var lock_path := ProjectSettings.globalize_path(SAVE_LOCK_PATH)
+	if not DirAccess.dir_exists_absolute(lock_path):
+		return
+	_remove_save_lock_owner_file(lock_path, token)
+	DirAccess.remove_absolute(lock_path)
+
+## Removes one acquisition's owner file from a lock directory.
+func _remove_save_lock_owner_file(lock_dir: String, token: String) -> void:
+	if token.is_empty():
+		return
+	var owner_path := lock_dir.path_join(SAVE_LOCK_OWNER_PREFIX + token)
+	if FileAccess.file_exists(owner_path):
+		DirAccess.remove_absolute(owner_path)
+
+## A token that identifies this acquisition: the process, the clock, and a
+## per-process counter.
+func _new_save_lock_token() -> String:
+	_save_lock_serial += 1
+	return "%d-%d-%d" % [OS.get_process_id(), Time.get_ticks_usec(), _save_lock_serial]
+
 func save_game(data: Dictionary, path: String = "") -> bool:
+	if not _acquire_save_lock_for_write():
+		return false
+	var receipt := {"identity": "", "valid": false}
+	_save_write_receipts.append(receipt)
+	var written := _save_game_locked(data, path)
+	_save_write_receipts.pop_back()
+	if written and _is_live_save_path(path):
+		if bool(receipt.get("valid", false)):
+			_bind_save_identity(String(receipt.get("identity", "")))
+		else:
+			_bind_current_save_identity()
+	release_save_lock()
+	return written
+
+func _save_game_locked(data: Dictionary, path: String = "") -> bool:
 	return _save_game_hook.call(data, path)
 
 func _save_game_impl(data: Dictionary, path: String = "") -> bool:
+	if _is_live_save_path(path):
+		var current_identity := live_save_identity()
+		if has_live_save() and (current_identity.is_empty() or not _save_identity_bound \
+				or current_identity != _save_identity):
+			return false
+		if _save_identity_bound and current_identity != _save_identity:
+			return false
 	var target_path := path if not path.is_empty() else SAVE_PATH
 	var payload := JSON.stringify(data)
+	var written := false
 	if use_local_storage:
-		return bool(_local_storage_writer.call(local_storage_key_for_path(path), payload))
-	return _write_text_file(target_path, payload)
+		written = bool(_local_storage_writer.call(local_storage_key_for_path(path), payload))
+	else:
+		written = _write_text_file(target_path, payload)
+	if written and _is_live_save_path(path):
+		var identity := _identity_for_payload(payload, target_path)
+		if identity.is_empty():
+			return false
+		if _save_write_receipts.is_empty():
+			_bind_save_identity(identity)
+		else:
+			var receipt: Dictionary = _save_write_receipts.back()
+			receipt["identity"] = identity
+			receipt["valid"] = not identity.is_empty()
+	return written
 
-func load_game(path: String = "") -> Dictionary:
-	# Desktop + web share this loader, but the web (localStorage) branch
-	# previously skipped validate_save_schema() and migrate_save(). Issue
-	# #313 brings it in line with the desktop lifecycle so corrupt, hand-
-	# edited, or pre-migration web saves are rejected or upgraded instead
-	# of loaded raw.
+func load_game(path: String = "", bind_identity: bool = true) -> Dictionary:
+	_clear_pending_load()
 	var target_path := path if not path.is_empty() else SAVE_PATH
+	var lock_held := false
+	if not use_local_storage and _is_live_save_path(path):
+		if not _acquire_save_lock_for_write():
+			return {}
+		lock_held = true
+	var loaded: Dictionary = {}
+	var identity := ""
 	if use_local_storage:
-		# A non-Dictionary hook read degrades to a fresh start through the shared pipeline (#557).
 		var stored: Variant = _local_storage_reader.call(local_storage_key_for_path(path))
-		return _validate_and_apply_save(stored)
-	var parsed: Variant = _read_json_file(target_path)
-	if not parsed is Dictionary:
+		if path.is_empty():
+			identity = _web_identity_from_payload(stored)
+		loaded = _validate_and_apply_save(stored)
+	else:
+		var parsed: Variant = null
+		if _is_live_save_path(path):
+			var read := _read_json_file_with_identity(target_path)
+			parsed = read.get("data")
+			identity = String(read.get("identity", ""))
+		else:
+			parsed = _read_json_file(target_path)
+		if parsed is Dictionary:
+			loaded = _validate_and_apply_save(parsed)
+	if lock_held:
+		release_save_lock()
+	if not loaded.is_empty() and _is_live_save_path(path):
+		if identity.is_empty() and not use_local_storage:
+			identity = _save_identity_at(target_path)
+		if bind_identity:
+			_bind_save_identity(identity)
+		else:
+			_pending_load_identity = identity
+			_pending_load_identity_valid = true
+	return loaded
+
+func _read_json_file_with_identity(path: String) -> Dictionary:
+	if not FileAccess.file_exists(path):
+		return {"data": null, "identity": ""}
+	var file := FileAccess.open(path, FileAccess.READ)
+	if not file:
+		return {"data": null, "identity": _save_identity_at(path)}
+	var text := file.get_as_text()
+	if text.strip_edges().is_empty():
+		return {"data": null, "identity": _save_identity_at(path)}
+	var parsed: Variant = JSON.parse_string(text)
+	return {"data": parsed, "identity": _save_identity_at(path)}
+
+func _is_live_save_path(path: String) -> bool:
+	if path.is_empty():
+		return true
+	if use_local_storage:
+		return false
+	return ProjectSettings.globalize_path(path).simplify_path() \
+		== ProjectSettings.globalize_path(SAVE_PATH).simplify_path()
+
+func _identity_for_payload(payload: String, target_path: String) -> String:
+	if not use_local_storage:
+		return _save_identity_at(target_path)
+	var json := JSON.new()
+	if json.parse(payload) == OK and json.get_data() is Dictionary:
+		return JSON.stringify(json.get_data())
+	return payload
+
+func _web_identity_from_payload(payload: Variant) -> String:
+	if _web_save_payload_absent(payload):
+		return ""
+	return payload if payload is String else JSON.stringify(payload)
+
+func _bind_save_identity(identity: String) -> void:
+	_save_identity = identity
+	_save_identity_bound = true
+
+func _bind_current_save_identity() -> void:
+	_bind_save_identity(live_save_identity())
+
+func bind_reset_identity(expected_identity: String) -> bool:
+	var current_identity := live_save_identity()
+	if has_live_save() and (current_identity.is_empty() or expected_identity.is_empty()):
+		return false
+	if current_identity != expected_identity:
+		return false
+	_bind_save_identity(expected_identity)
+	return true
+
+func _clear_pending_load() -> void:
+	_pending_load_identity = ""
+	_pending_load_identity_valid = false
+
+func confirm_loaded_save() -> bool:
+	if not _pending_load_identity_valid:
+		return false
+	var current_identity := live_save_identity()
+	if _pending_load_identity.is_empty() \
+			or (has_live_save() and current_identity.is_empty()) \
+			or current_identity != _pending_load_identity:
+		_clear_pending_load()
+		if not _save_identity_bound:
+			_bind_save_identity(UNBOUND_SAVE_IDENTITY)
+		return false
+	_bind_save_identity(_pending_load_identity)
+	_clear_pending_load()
+	return true
+
+func reject_loaded_save() -> void:
+	_clear_pending_load()
+	if not _save_identity_bound:
+		_bind_save_identity(UNBOUND_SAVE_IDENTITY)
+
+func _read_restore_identity_metadata() -> Dictionary:
+	var payload: Variant = null
+	if use_local_storage:
+		payload = _read_storage_payload(UNDO_IDENTITY_KEY)
+	else:
+		payload = _read_json_file(UNDO_IDENTITY_PATH)
+	if not payload is Dictionary or not payload.has("identity") \
+			or not (payload["identity"] is String):
 		return {}
-	return _validate_and_apply_save(parsed)
+	return payload
+
+func _remove_restore_identity_metadata() -> bool:
+	return bool(_restore_metadata_remove_hook.call())
+
+func _remove_restore_identity_metadata_impl() -> bool:
+	if use_local_storage:
+		_local_storage_remover.call(UNDO_IDENTITY_KEY)
+		return not _restore_metadata_present()
+	if FileAccess.file_exists(UNDO_IDENTITY_PATH):
+		return DirAccess.remove_absolute(ProjectSettings.globalize_path(UNDO_IDENTITY_PATH)) == OK \
+			and not FileAccess.file_exists(UNDO_IDENTITY_PATH)
+	return true
+
+## Writes the identity sidecar. `capture` names the slot holding the newest
+## capture ("undo"/"stage"), or "" for a sidecar without a designation; a
+## sidecar without a readable capture falls back to the legacy slot
+## preference. Returns whether the intended state is durable; a failed write
+## keeps the previous sidecar in place — a Windows double-rename failure
+## restores the bytes its vacated path would otherwise strand — so a caller
+## that must not proceed without the new metadata aborts instead (issue
+## #618 review).
+func _set_restore_identity(identity: String, capture: String = "") -> bool:
+	if not has_restore_undo():
+		_restore_metadata_invalid = not _remove_restore_identity_metadata()
+		return not _restore_metadata_invalid
+	var payload_dict := {"identity": identity}
+	if not capture.is_empty():
+		payload_dict["capture"] = capture
+	var payload := JSON.stringify(payload_dict)
+	var written := false
+	if use_local_storage:
+		written = bool(_local_storage_writer.call(UNDO_IDENTITY_KEY, payload))
+	else:
+		written = _write_text_file_preserving_previous(UNDO_IDENTITY_PATH, payload)
+	_restore_metadata_invalid = not written
+	# A failed write keeps the previous sidecar: it may still be the
+	# accurate tie, and removing it would strand a recoverable capture.
+	return written
+
+## The capture slot the sidecar designates, or "" when the sidecar is
+## missing, unreadable, or carries no designation (issue #618 review).
+func _restore_sidecar_capture_slot() -> String:
+	var metadata := _read_restore_identity_metadata()
+	var capture: Variant = metadata.get("capture", "")
+	if capture is String and (capture == "undo" or capture == "stage"):
+		return String(capture)
+	return ""
+
+## The capture designation to keep when rewriting the sidecar: the one it
+## already carries, else the slot a fresh designation would find (issue
+## #618 review).
+func _restore_capture_field_to_keep() -> String:
+	var capture := _restore_sidecar_capture_slot()
+	if not capture.is_empty():
+		return capture
+	var stage_slot := UNDO_STAGE_KEY if use_local_storage else UNDO_STAGE_PATH
+	var undo_slot := UNDO_SAVE_KEY if use_local_storage else UNDO_SAVE_PATH
+	if _restore_slot_present(stage_slot):
+		return "stage"
+	if _restore_slot_present(undo_slot):
+		return "undo"
+	return ""
+
 
 # Shared post-load pipeline used by both the desktop and web load paths
 # (issue #313). Returns {} when the save fails schema validation so the
@@ -829,6 +1458,13 @@ func migrate_v1_to_v2(data: Dictionary) -> Dictionary:
 	return data
 
 func clear_game() -> void:
+	if not _acquire_save_lock_for_write():
+		return
+	_clear_game_locked()
+	_bind_save_identity("")
+	release_save_lock()
+
+func _clear_game_locked() -> void:
 	if use_local_storage:
 		_local_storage_remover.call(SAVE_KEY)
 		_local_storage_remover.call(SETTINGS_KEY)
@@ -840,6 +1476,11 @@ func clear_game() -> void:
 	# must leave nothing that a later revert could restore over the next
 	# one (issue #525). Backups intentionally survive (issue #404).
 	clear_restore_undo()
+	# A discarded colony also consumes the stranded siblings its destinations
+	# may hold, so a later startup never adopts bytes this removal superseded
+	# (issue #618 review).
+	_remove_recovery_strays_for(SAVE_PATH)
+	_remove_recovery_strays_for(SETTINGS_PATH)
 	_restore_pending = false
 
 ## Deletes only the live save (issue #601): the in-app escape for when the
@@ -857,6 +1498,15 @@ func clear_game() -> void:
 ## with every file untouched, when the save could not be removed; after a
 ## false return, delete_recovery_path() may name a moved-aside copy.
 func delete_live_save(expected_identity: String) -> bool:
+	if not _acquire_save_lock_for_write():
+		return false
+	var deleted := _delete_live_save_locked(expected_identity)
+	if deleted:
+		_bind_current_save_identity()
+	release_save_lock()
+	return deleted
+
+func _delete_live_save_locked(expected_identity: String) -> bool:
 	_delete_recovery_path = ""
 	if live_save_identity() != expected_identity \
 			or (expected_identity.is_empty() and has_live_save()):
@@ -869,6 +1519,9 @@ func delete_live_save(expected_identity: String) -> bool:
 	if has_live_save():
 		return false
 	clear_restore_undo()
+	# The deleted save's stranded siblings are consumed with it, so a later
+	# startup never adopts bytes this removal superseded (issue #618 review).
+	_remove_recovery_strays_for(SAVE_PATH)
 	_restore_pending = false
 	return true
 
@@ -976,10 +1629,187 @@ func _copy_file(src_path: String, dst_path: String) -> bool:
 	# here, so no failure path can leave a ".tmp_" sibling behind. The
 	# ".old" staged sibling is different: it persists until a later copy
 	# targets this destination again, which only an explicit backup or
-	# restore action does — saves and autosaves write their destination
-	# directly via _write_text_file() (issue #534 review).
+	# restore action does — direct text writes use their own temp/rename path
+	# and preserve staged recovery siblings (issue #534 review).
 	_remove_if_exists(tmp_path)
 	return false
+
+func _replace_text_file(tmp_path: String, dst_path: String) -> bool:
+	var staged_path := _copy_stale_path(dst_path)
+	if not _os_has_feature_hook.call("windows") or not FileAccess.file_exists(dst_path):
+		return _rename_hook.call(tmp_path, dst_path) == OK
+	var recovery_path := staged_path
+	if FileAccess.file_exists(recovery_path):
+		_delete_staging_counter += 1
+		recovery_path = "%s.write-%d-%d" % [staged_path, Time.get_ticks_msec(), _delete_staging_counter]
+	if _rename_hook.call(dst_path, recovery_path) != OK:
+		return false
+	if _rename_hook.call(tmp_path, dst_path) == OK:
+		_remove_if_exists(recovery_path)
+		return true
+	if _rename_hook.call(recovery_path, dst_path) == OK:
+		return false
+	# The previous destination remains only at recovery_path.
+	_track_text_recovery(dst_path, recovery_path)
+	return false
+
+## Records and warns about a stranded previous destination.
+func _track_text_recovery(dst_path: String, recovery_path: String) -> void:
+	if not FileAccess.file_exists(recovery_path):
+		return
+	var key := _text_recovery_key(dst_path)
+	var tracked := String(_text_recovery_paths.get(key, ""))
+	if tracked.is_empty() or not FileAccess.file_exists(tracked):
+		_text_recovery_paths[key] = recovery_path
+	push_warning("Text write failed; the previous %s bytes are stranded at %s" % [dst_path, recovery_path])
+
+## Returns the stranded recovery sibling for path, if it still exists.
+func text_recovery_path(path: String) -> String:
+	var key := _text_recovery_key(path)
+	if not _text_recovery_paths.has(key):
+		return ""
+	var tracked := String(_text_recovery_paths[key])
+	if not FileAccess.file_exists(tracked):
+		_text_recovery_paths.erase(key)
+		return ""
+	return tracked
+
+static func _text_recovery_key(path: String) -> String:
+	return ProjectSettings.globalize_path(path).simplify_path()
+
+## Adopts the previous bytes a crashed Windows double-rename stranded in a
+## dot-prefixed staging sibling back onto their destination (issue #618
+## review). A process that dies between the stage-aside rename and the
+## move-in leaves the destination absent with its previous bytes only in the
+## sibling, and the in-memory recovery map dies with the process; without
+## this sweep a fresh instance treats the colony as lost. A destination that
+## exists wins — its sibling is stale and the next successful replace
+## supersedes it. The save lock keeps the sweep off a live writer mid-replace:
+## a live holder makes the sweep skip, and a crashed holder's stale lock is
+## reclaimable. Returns the destinations adopted, in adoption order.
+func recover_stranded_staging_files() -> Array[String]:
+	var adopted: Array[String] = []
+	if use_local_storage:
+		return adopted
+	if not _acquire_save_lock_for_write():
+		return adopted
+	var strays := _list_recovery_strays()
+	for destination: String in _RECOVERY_DESTINATION_PATHS:
+		if FileAccess.file_exists(destination):
+			continue
+		var best_path := ""
+		var best_rank := [0, 0, 0]
+		var best_mtime := -1.0
+		for stray_path: String in strays:
+			if _recovery_stray_destination(stray_path) != destination:
+				continue
+			var rank := _recovery_stray_rank(stray_path)
+			var mtime := float(FileAccess.get_modified_time(stray_path))
+			if mtime > best_mtime or (mtime == best_mtime and rank > best_rank):
+				best_rank = rank
+				best_mtime = mtime
+				best_path = stray_path
+		if best_path.is_empty():
+			continue
+		if _rename_hook.call(best_path, destination) == OK:
+			adopted.append(destination)
+	release_save_lock()
+	return adopted
+
+## Tie-break between recovery strays with equal modification times. A
+## ".old.write-<ticks>-<counter>" sibling is only written when a plain ".old"
+## already exists, so a variant is newer than the plain sibling it coexists
+## with, and variants rank by the ticks and counter embedded in their name.
+## Modification time stays the primary order: _replace_file() stages a fresh
+## plain ".old" without removing older variants, so a plain sibling can be
+## newer than a leftover variant.
+static func _recovery_stray_rank(stray_path: String) -> Array:
+	var write_at := stray_path.get_file().find(".old.write-")
+	if write_at < 0:
+		return [0, 0, 0]
+	var parts := stray_path.get_file().substr(write_at + ".old.write-".length()).split("-")
+	var ticks := int(parts[0]) if parts.size() > 0 else 0
+	var counter := int(parts[1]) if parts.size() > 1 else 0
+	return [1, ticks, counter]
+
+## True when a stranded sibling for `destination` is still on disk while the
+## destination itself is absent: the sweep recognized the sibling but could
+## not move it (or never ran), so the destination's bytes exist nowhere else.
+## A caller that would reset the destination must block on this instead of
+## treating the absent destination as a first run (issue #618 review).
+func has_unrecovered_stray(destination: String) -> bool:
+	if use_local_storage:
+		return false
+	if FileAccess.file_exists(destination):
+		return false
+	for stray_path: String in _list_recovery_strays():
+		if _recovery_stray_destination(stray_path) == destination:
+			return true
+	return false
+
+## Lists the dot-prefixed staging siblings in user:// root that hold a
+## previous destination's bytes: ".tmp_<name>.old" and its
+## ".old.write-<ticks>-<counter>" variant. The ".tmp_<name>.write-<pid>-<serial>"
+## temps hold an uncommitted new payload and ".deleting-" siblings come from a
+## deliberate removal, so neither is a recovery stray.
+func _list_recovery_strays() -> Array[String]:
+	var strays: Array[String] = []
+	var dir := DirAccess.open("user://")
+	if dir == null:
+		return strays
+	# The stranded siblings are dot-prefixed, and DirAccess hides dot-files
+	# unless asked not to (issue #618 review).
+	dir.include_hidden = true
+	dir.list_dir_begin()
+	var file_name := dir.get_next()
+	while file_name != "":
+		if not dir.current_is_dir() \
+				and _recovery_stray_destination("user://" + file_name) != "":
+			strays.append("user://" + file_name)
+		file_name = dir.get_next()
+	dir.list_dir_end()
+	return strays
+
+## The destination a staging sibling strands bytes for, or "" when the name is
+## not a recovery stray.
+static func _recovery_stray_destination(stray_path: String) -> String:
+	var name := stray_path.get_file()
+	if not name.begins_with(".tmp_"):
+		return ""
+	var remainder := name.trim_prefix(".tmp_")
+	if remainder.ends_with(".old"):
+		return stray_path.get_base_dir().path_join(remainder.trim_suffix(".old"))
+	var write_at := remainder.find(".old.write-")
+	if write_at >= 0:
+		return stray_path.get_base_dir().path_join(remainder.left(write_at))
+	return ""
+
+## Removes the stranded siblings a failed replace left for one destination.
+## A deliberate removal of the colony or its undo state consumes them, so a
+## later startup never adopts bytes the removal superseded (issue #618
+## review). Callers hold the save lock.
+func _remove_recovery_strays_for(destination: String) -> void:
+	if use_local_storage:
+		return
+	for stray_path: String in _list_recovery_strays():
+		if _recovery_stray_destination(stray_path) == destination:
+			DirAccess.remove_absolute(ProjectSettings.globalize_path(stray_path))
+
+## Removes the ".old.write-<ticks>-<counter>" variants staged next to
+## `staged_path` (its plain ".old" sibling). Scans the sibling's own
+## directory, which may sit outside user:// for probe destinations.
+func _remove_staging_variants_for(staged_path: String) -> void:
+	var dir := DirAccess.open(staged_path.get_base_dir())
+	if dir == null:
+		return
+	dir.include_hidden = true
+	dir.list_dir_begin()
+	var file_name := dir.get_next()
+	while file_name != "":
+		if file_name.begins_with(staged_path.get_file() + ".write-"):
+			_remove_if_exists(staged_path.get_base_dir().path_join(file_name))
+		file_name = dir.get_next()
+	dir.list_dir_end()
 
 # Replaces `dst_path` with the verified temp file at `tmp_path`.
 # On POSIX one rename(2) replaces an existing destination atomically, so
@@ -998,8 +1828,7 @@ func _copy_file(src_path: String, dst_path: String) -> bool:
 # manually until a later copy supersedes them. Only the explicit
 # backup/restore actions reach this code — Restore, New Game, and a
 # dock-orientation change — and each replaces the destination's bytes
-# on purpose; desktop saves and autosaves go through _write_text_file()
-# and never close that recovery window (issue #534 review).
+# on purpose; direct text writes use a separate recovery-preserving replace path.
 func _replace_file(tmp_path: String, dst_path: String) -> bool:
 	var staged_path := _copy_stale_path(dst_path)
 	if not _os_has_feature_hook.call("windows") or not FileAccess.file_exists(dst_path):
@@ -1011,11 +1840,16 @@ func _replace_file(tmp_path: String, dst_path: String) -> bool:
 		# on purpose, which is exactly what the staged ones were kept
 		# for until now (issue #534 review).
 		_remove_if_exists(staged_path)
+		_remove_staging_variants_for(staged_path)
 		return true
 	# A staged file left by a previous double failure is superseded by
 	# this explicit backup/restore action, which is replacing this
 	# destination's bytes on purpose (same rule as the plain branch).
+	# Variants go too: keeping an older ".old.write-" sibling would let
+	# recovery rank it above the plain sibling staged below on a
+	# modification-time tie (issue #618 review).
 	_remove_if_exists(staged_path)
+	_remove_staging_variants_for(staged_path)
 	if _rename_hook.call(dst_path, staged_path) != OK:
 		return false
 	if _rename_hook.call(tmp_path, dst_path) != OK:
@@ -1032,17 +1866,20 @@ func _replace_file(tmp_path: String, dst_path: String) -> bool:
 # (issue #526). flush() before close is belt-and-braces: close flushes too,
 # but flush surfaces the intent of "bytes are on the OS before rename".
 func _copy_write_impl(tmp_path: String, content: String) -> bool:
+	var remove_result := DirAccess.remove_absolute(ProjectSettings.globalize_path(tmp_path))
+	if remove_result != OK and FileAccess.file_exists(tmp_path):
+		return false
 	var dst := FileAccess.open(tmp_path, FileAccess.WRITE)
 	if not dst:
 		return false
-	dst.store_string(content)
+	var stored := dst.store_string(content)
 	dst.flush()
 	# flush() is void in Godot 4; get_error() is how a disk-full write
 	# actually surfaces. Checked before close so the error state from the
 	# flush is captured.
 	var err := dst.get_error()
 	dst.close()
-	return err == OK
+	return stored and err == OK
 
 # The temp file lives next to the destination (same filesystem, so the
 # rename never crosses devices) and is named ".tmp_<dst name>", so a
@@ -1157,6 +1994,13 @@ func backup_save() -> String:
 	newest snapshot inside the cap, but we still verify the file is on
 	disk before claiming it as success — restore_backup() trusts the
 	returned path (issue #411)."""
+	if not _acquire_save_lock_for_write():
+		return ""
+	var backup_path := _backup_save_locked()
+	release_save_lock()
+	return backup_path
+
+func _backup_save_locked() -> String:
 	if use_local_storage:
 		return _backup_save_local_storage()
 	if not has_live_save():
@@ -1311,10 +2155,13 @@ func restore_backup(path: String = "") -> String:
 	moves into an empty undo slot instead of being written back over the
 	failed restore's capture (issue #595 review). A second
 	successful restore overwrites the undo slot, so only the most recent
-	restore is undoable. A restore that lands but cannot promote keeps
-	its capture in the staging slot and still arms the revert flag, so a
-	restored save the load gates reject reverts through the same
-	fallback as Undo Restore (issue #525).
+	restore is undoable. A restore that would overwrite a capture the
+	sidecar designates in the staging slot preserves that capture in the
+	undo slot first, so the earlier restore stays undoable (issue #618
+	review). A restore that lands but cannot promote keeps its capture in
+	the staging slot and still arms the revert flag, so a restored save
+	the load gates reject reverts through the same fallback as Undo
+	Restore (issue #525).
 
 	A live save that cannot even be staged aborts the restore — overwriting
 	progress with no way back is exactly what this flow promises not to do.
@@ -1322,6 +2169,17 @@ func restore_backup(path: String = "") -> String:
 	(clear_game + restore recovery, issue #404).
 	Returns the restored backup path/key on success, empty string on
 	failure."""
+	if not _acquire_save_lock_for_write():
+		return ""
+	var restored := _restore_backup_locked(path)
+	if not restored.is_empty():
+		_bind_current_save_identity()
+		if restore_is_pending():
+			_set_restore_identity(_save_identity, _restore_capture_field_to_keep())
+	release_save_lock()
+	return restored
+
+func _restore_backup_locked(path: String = "") -> String:
 	var backups := list_backups()
 	if backups.is_empty():
 		return ""
@@ -1344,6 +2202,22 @@ func restore_backup(path: String = "") -> String:
 	# copy of the replaced save, so a restore that later fails must put it
 	# back rather than discard it (issue #595 review).
 	var kept_stage := _read_stage_payload()
+	# Load the replacement before staging so the restore identity metadata can
+	# name it BEFORE the live save is touched: while a capture slot remains,
+	# the sidecar must identify the live save that capture applies over at
+	# every interruption point, and a crash after the live replacement but
+	# before a later metadata update would otherwise strand the capture
+	# (issue #618 review). restore_backup()'s post-restore update re-affirms
+	# the identity from the live file itself.
+	var payload: Variant = null
+	var replacement_identity := ""
+	if use_local_storage:
+		var payloads := _load_web_backups()
+		payload = payloads.get(source, {})
+		if payload is Dictionary and not (payload as Dictionary).is_empty():
+			replacement_identity = JSON.stringify(payload)
+	else:
+		replacement_identity = _save_identity_at(source)
 	var staged := false
 	var staged_json := ""
 	if use_local_storage:
@@ -1358,22 +2232,33 @@ func restore_backup(path: String = "") -> String:
 		elif live is Dictionary and not (live as Dictionary).is_empty():
 			staged_json = JSON.stringify(live)
 		if not staged_json.is_empty():
+			# A capture the sidecar designates here must survive this
+			# restore's staging overwrite (issue #618 review).
+			if not _preserve_designated_stage_capture():
+				return ""
 			staged = bool(_local_storage_writer.call(UNDO_STAGE_KEY, staged_json))
 			if not staged:
 				return ""
 	elif FileAccess.file_exists(SAVE_PATH):
+		# Same preservation guarantee as the web branch (issue #618 review).
+		if not _preserve_designated_stage_capture():
+			return ""
 		staged = _copy_file(SAVE_PATH, UNDO_STAGE_PATH)
 		if not staged:
 			return ""
+	var designation_durable := true
+	if staged:
+		# Abort before the replacement unless the recovery metadata is
+		# durable (issue #618 review).
+		designation_durable = _set_restore_identity(replacement_identity, "stage")
 	var restored := ""
-	if use_local_storage:
-		var payloads := _load_web_backups()
-		var payload: Variant = payloads.get(source, {})
-		if payload is Dictionary and not (payload as Dictionary).is_empty():
-			if bool(_local_storage_writer.call(SAVE_KEY, JSON.stringify(payload))):
-				restored = source
-	elif _copy_file(String(source), SAVE_PATH):
-		restored = String(source)
+	if designation_durable:
+		if use_local_storage:
+			if payload is Dictionary and not (payload as Dictionary).is_empty():
+				if bool(_local_storage_writer.call(SAVE_KEY, JSON.stringify(payload))):
+					restored = source
+		elif _copy_file(String(source), SAVE_PATH):
+			restored = String(source)
 	if restored.is_empty():
 		# The failed restore has not earned the undo slot, but its staging
 		# capture is the pre-restore save and stays put — a replace
@@ -1393,6 +2278,14 @@ func restore_backup(path: String = "") -> String:
 		if staged and not kept_stage.is_empty() and _undo_slot_empty():
 			_write_undo_payload(kept_stage)
 		_restore_pending = false
+		if designation_durable:
+			# No capture designation: the failed restore's own staging capture
+			# duplicates the live save and is the reapply recovery copy, while
+			# undo keeps the legacy preference for the previous snapshot in the
+			# undo slot (issue #595, issue #618 review).
+			_set_restore_identity(live_save_identity())
+		# else: the designation write failed; a rewrite would fail again and
+		# risk removing a sidecar tie still accurate for the untouched save.
 		return ""
 	# Only a restore that landed AND published the pre-restore capture can
 	# be reverted; a no-live-save restore arms nothing. A landed restore
@@ -1409,7 +2302,13 @@ func restore_backup(path: String = "") -> String:
 		else:
 			armed = _copy_file(UNDO_STAGE_PATH, UNDO_SAVE_PATH)
 	if armed:
-		_discard_undo_staging()
+		# The undo slot now holds the capture: re-designate the sidecar
+		# before the staging slot goes, so an interruption between the two
+		# still names a slot that holds the capture (issue #618 review).
+		if _set_restore_identity(replacement_identity, "undo"):
+			_discard_undo_staging()
+		# else: keep the staging capture and the prior "stage" designation
+		# so the promoted capture stays recoverable across a restart.
 	if not armed:
 		# A failed promotion keeps the staged capture: after the landed
 		# restore it is the only copy of the replaced save, and
@@ -1417,6 +2316,10 @@ func restore_backup(path: String = "") -> String:
 		# Undo Restore recovers it in-app until the next restore
 		# supersedes it or clear_restore_undo() drops it with the colony.
 		_clear_undo_slot()
+		if not staged:
+			# Nothing was captured, so no identity stays armed: drop the
+			# stale sidecar rather than let an older capture match it.
+			_restore_metadata_invalid = not _remove_restore_identity_metadata()
 	# A landed restore arms the revert flag when it published a capture —
 	# promoted into the undo slot, or kept in the staging slot after a
 	# failed promotion — because undo_restore_backup() reaches both, so
@@ -1429,6 +2332,15 @@ func restore_backup(path: String = "") -> String:
 ## path/key on success, empty string when there is no live save or the
 ## write failed.
 func snapshot_for_restore() -> String:
+	if not _acquire_save_lock_for_write():
+		return ""
+	var snapshot := _snapshot_for_restore_locked()
+	if not snapshot.is_empty():
+		_set_restore_identity(live_save_identity(), "undo")
+	release_save_lock()
+	return snapshot
+
+func _snapshot_for_restore_locked() -> String:
 	return String(_snapshot_live_save().snapshot)
 
 ## Live-save probe behind snapshot_for_restore(): {found: whether a live
@@ -1462,44 +2374,307 @@ func has_restore_undo() -> bool:
 ## consumed slot path/key on success, empty string when there is no
 ## snapshot or the write fails.
 ##
-## Prefers the undo slot and falls back to the staging slot, which holds
-## a snapshot when a failed promotion or failed restore kept one (issue
-## #595) — the in-app recovery path for the save that restore replaced.
-## A kept capture survives a restart and is consumed on apply, so it can
-## be offered again after a crash but never applied twice; the in-memory
-## revert flag gates only the automatic load-gate revert, not this API.
-## Production caller: main.gd's load-gate revert (flag-gated). main.gd's
-## restore-failure recovery uses reapply_failed_restore_capture() instead:
-## it must re-apply the failed restore's own staging capture rather than
-## prefer an older undo slot (issue #595 review).
+## The capture slot comes from the sidecar's designation when it carries
+## one; a sidecar without one prefers the undo slot and falls back to the
+## staging slot, which holds a snapshot when a failed promotion or failed
+## restore kept one (issue #595) — the in-app recovery path for the save
+## that restore replaced. A kept capture survives a restart and is consumed
+## on apply, so it can be offered again after a crash but never applied
+## twice; the in-memory revert flag gates only the automatic load-gate
+## revert, not this API. Production caller: main.gd's load-gate revert
+## (flag-gated). main.gd's restore-failure recovery uses
+## reapply_failed_restore_capture() instead: it must re-apply the failed
+## restore's own staging capture rather than prefer an older undo slot
+## (issue #595 review).
 ##
 ## This only rewrites the disk/storage side. A session with a running
 ## in-memory colony must reload the save afterwards (or exit), or its next
 ## persist overwrites the undo (issue #525).
-func undo_restore_backup() -> String:
+func _restore_slot_present(slot: String) -> bool:
 	if use_local_storage:
-		var slot := UNDO_SAVE_KEY
-		var payload := _read_storage_payload(slot)
-		if payload.is_empty():
-			slot = UNDO_STAGE_KEY
-			payload = _read_storage_payload(slot)
+		return not _web_save_payload_absent(_local_storage_reader.call(slot))
+	return FileAccess.file_exists(slot)
+
+## The capture slot undo_restore_backup() applies. The sidecar's capture
+## field is authoritative when present: an interrupted restore leaves its
+## capture in the staging slot even when an older undo slot exists, and
+## applying the older slot would roll the live save back further than the
+## interruption warranted (issue #618 review). A designated slot that is
+## gone refuses instead of falling through to the other slot. A sidecar
+## without a designation (legacy, or missing) keeps the undo-then-staging
+## preference.
+func _restore_undo_slot(for_reapply: bool = false) -> String:
+	var undo_slot := UNDO_SAVE_KEY if use_local_storage else UNDO_SAVE_PATH
+	var stage_slot := UNDO_STAGE_KEY if use_local_storage else UNDO_STAGE_PATH
+	if for_reapply:
+		return stage_slot if _restore_slot_present(stage_slot) else ""
+	var capture := _restore_sidecar_capture_slot()
+	if capture == "undo":
+		return undo_slot if _restore_slot_present(undo_slot) else ""
+	if capture == "stage":
+		return stage_slot if _restore_slot_present(stage_slot) else ""
+	if _restore_slot_present(undo_slot):
+		return undo_slot
+	if _restore_slot_present(stage_slot):
+		return stage_slot
+	return ""
+
+func _restore_capture_identity(slot: String) -> String:
+	if slot.is_empty():
+		return ""
+	if use_local_storage:
+		var payload: Variant = _local_storage_reader.call(slot)
+		if _web_save_payload_absent(payload):
+			return ""
+		if payload is Dictionary and payload.size() == 1 \
+				and payload.has(UNDO_RAW_PAYLOAD_KEY) \
+				and payload[UNDO_RAW_PAYLOAD_KEY] is String:
+			return String(payload[UNDO_RAW_PAYLOAD_KEY])
+		return payload if payload is String else JSON.stringify(payload)
+	return _save_identity_at(slot)
+
+## Preserves the capture the sidecar designates in the staging slot before a
+## restore's staging write would overwrite it (issue #618 review): while the
+## sidecar designates the staging slot, that slot's bytes are the designated
+## capture and must survive durably until a new durable designation exists. A
+## real capture moves into the empty undo slot — byte-exactly on desktop — and
+## the sidecar is re-designated there, so every interruption point still names
+## a slot holding the capture. A capture duplicating the live save is the
+## interrupted-restore shape whose staging write loses nothing. Returns false —
+## abort the restore — when the capture cannot be preserved without replacing
+## an occupied undo snapshot (issue #595 invariant) or the re-designation write
+## fails; the failed write keeps the prior sidecar, still designating the
+## intact staging capture, so aborting is safe.
+func _preserve_designated_stage_capture() -> bool:
+	if _restore_sidecar_capture_slot() != "stage":
+		return true
+	var stage_slot := UNDO_STAGE_KEY if use_local_storage else UNDO_STAGE_PATH
+	if not _restore_slot_present(stage_slot):
+		return true
+	if _restore_capture_identity(stage_slot) == live_save_identity():
+		return true
+	var undo_slot := UNDO_SAVE_KEY if use_local_storage else UNDO_SAVE_PATH
+	if _restore_slot_present(undo_slot):
+		# An occupied undo snapshot is never replaced (issue #595); the same
+		# capture already there needs no copy.
+		if _restore_capture_identity(undo_slot) != _restore_capture_identity(stage_slot):
+			return false
+	elif use_local_storage:
+		var raw: Variant = _local_storage_reader.call(UNDO_STAGE_KEY)
+		if _web_save_payload_absent(raw):
+			return false
+		if not bool(_local_storage_writer.call(undo_slot, raw if raw is String else JSON.stringify(raw))):
+			return false
+	elif not _copy_file(stage_slot, undo_slot):
+		return false
+	var metadata := _read_restore_identity_metadata()
+	return _set_restore_identity(String(metadata.get("identity", "")), "undo")
+
+func _restore_metadata_present() -> bool:
+	if use_local_storage:
+		return not _web_save_payload_absent(_local_storage_reader.call(UNDO_IDENTITY_KEY))
+	return FileAccess.file_exists(UNDO_IDENTITY_PATH)
+
+func _restore_identity_changed(source: String = "", allow_missing_live: bool = false) -> bool:
+	if source.is_empty() or not has_restore_undo():
+		return false
+	var metadata := _read_restore_identity_metadata()
+	var metadata_present := _restore_metadata_present()
+	if _restore_metadata_invalid:
+		return true
+	var expected_live := ""
+	var capture_identity := _restore_capture_identity(source)
+	if metadata_present:
+		if metadata.is_empty() or not metadata.has("identity") \
+				or not (metadata["identity"] is String):
+			return true
+		expected_live = String(metadata["identity"])
+	else:
+		expected_live = capture_identity
+		if expected_live.is_empty():
+			return true
+	if not has_live_save():
+		return not allow_missing_live
+	var current_identity := live_save_identity()
+	if current_identity.is_empty():
+		return true
+	if current_identity == expected_live:
+		return false
+	# The capture duplicates the live save: an interrupted restore never
+	# replaced the live save, or an interrupted undo copy already landed and
+	# only cleanup is missing. Completing the capture then rewrites identical
+	# bytes, so refusing it would strand a recoverable capture (issue #618
+	# review). A capture that differs from both names stays refused.
+	return capture_identity.is_empty() or current_identity != capture_identity
+
+func _rewrite_restore_identity_metadata(kept: Dictionary) -> void:
+	if kept.is_empty():
+		return
+	_set_restore_identity(String(kept["identity"]), String(kept.get("capture", "")))
+
+func undo_restore_backup() -> String:
+	if not _acquire_save_lock_for_write():
+		return ""
+	var source := _undo_capture_source(false)
+	if source.is_empty():
+		release_save_lock()
+		return ""
+	var slot := _undo_capture_copy_back(source)
+	if slot.is_empty():
+		release_save_lock()
+		return ""
+	_restore_pending = false
+	_bind_current_save_identity()
+	release_save_lock()
+	return slot
+
+## The capture source the copy-back may apply, or "" when the identity gate
+## refuses. With the sidecar present the identity check decides. Without it,
+## an interrupted undo's transaction marker may re-target the capture slot
+## the interrupted undo selected — slot preference alone cannot recover
+## that, because the sidecar that made the designation authoritative is
+## gone (issue #618 review).
+func _undo_capture_source(reapply: bool) -> String:
+	var stage_slot := UNDO_STAGE_KEY if use_local_storage else UNDO_STAGE_PATH
+	var source := _restore_undo_slot(reapply)
+	if _restore_metadata_present():
+		return "" if _restore_identity_changed(source, reapply or (source == stage_slot)) else source
+	var marker := _read_undo_txn_marker()
+	if _undo_txn_marker_allows(marker):
+		var designator := String(marker.get("capture_slot", ""))
+		# A reapply must never consume the undo slot, so it only honors a
+		# marker naming the staging slot.
+		if not reapply or designator == "stage":
+			return _undo_txn_capture_slot(designator)
+	return "" if _restore_identity_changed(source, reapply or (source == stage_slot)) else source
+
+## Runs the undo copy-back as a crash-recoverable transaction (issue #618
+## review): write the transaction marker, drop the sidecar, copy the capture
+## over the live save, consume the slot, drop the marker. A sidecar drop
+## failure aborts before the copy and consumes no slot; a copy failure
+## rewrites the sidecar for a retry, or keeps the marker when there is no
+## sidecar left to rewrite; a process that dies after the drop but before
+## the copy leaves the marker for a fresh instance to complete. Returns the
+## consumed slot on success, "" on failure.
+func _undo_capture_copy_back(source: String) -> String:
+	if source.is_empty():
+		return ""
+	var kept_metadata := _read_restore_identity_metadata()
+	var expected_identity := String(kept_metadata.get("identity", ""))
+	if expected_identity.is_empty():
+		expected_identity = String(_read_undo_txn_marker().get("expected_identity", ""))
+	if not _write_undo_txn_marker(expected_identity, _undo_txn_slot_designator(source)):
+		return ""
+	_restore_metadata_invalid = not _remove_restore_identity_metadata()
+	if _restore_metadata_invalid:
+		_remove_undo_txn_marker()
+		return ""
+	var slot := _copy_capture_over_live_save(source)
+	if slot.is_empty():
+		if kept_metadata.is_empty():
+			# A marker-recovery retry failed again: the marker stays so the
+			# next attempt can finish the interrupted undo.
+			return ""
+		_rewrite_restore_identity_metadata(kept_metadata)
+		if not _restore_metadata_invalid:
+			_remove_undo_txn_marker()
+		return ""
+	_remove_undo_txn_marker()
+	return slot
+
+## Copies a capture slot over the live save and consumes the slot. Returns
+## the slot on success, "" when the slot holds no capture or the write
+## fails.
+func _copy_capture_over_live_save(source: String) -> String:
+	if use_local_storage:
+		var payload := _read_storage_payload(source)
 		if payload.is_empty():
 			return ""
 		if not bool(_local_storage_writer.call(SAVE_KEY, _undo_payload_text(payload))):
 			return ""
-		_local_storage_remover.call(slot)
-		_restore_pending = false
-		return slot
-	var source := UNDO_SAVE_PATH
-	if not FileAccess.file_exists(source):
-		source = UNDO_STAGE_PATH
-	if not FileAccess.file_exists(source):
+		_local_storage_remover.call(source)
+		return source
+	if not _restore_slot_present(source):
 		return ""
 	if not _copy_file(source, SAVE_PATH):
 		return ""
 	DirAccess.remove_absolute(ProjectSettings.globalize_path(source))
-	_restore_pending = false
 	return source
+
+## Writes the undo copy-back transaction marker: the live identity the
+## interrupted undo expected and the capture slot it selected. A failed
+## rewrite keeps a prior marker: the desktop branch restores the bytes a
+## Windows double-rename failure would otherwise strand (issue #618 review).
+func _write_undo_txn_marker(expected_identity: String, capture_slot: String) -> bool:
+	var payload := JSON.stringify({
+		"expected_identity": expected_identity,
+		"capture_slot": capture_slot,
+	})
+	if use_local_storage:
+		return bool(_local_storage_writer.call(UNDO_TXN_KEY, payload))
+	return _write_text_file_preserving_previous(UNDO_TXN_PATH, payload)
+
+func _read_undo_txn_marker() -> Dictionary:
+	if use_local_storage:
+		return _read_storage_payload(UNDO_TXN_KEY)
+	var parsed: Variant = _read_json_file(UNDO_TXN_PATH)
+	return parsed if parsed is Dictionary else {}
+
+func _remove_undo_txn_marker() -> void:
+	if use_local_storage:
+		_local_storage_remover.call(UNDO_TXN_KEY)
+		return
+	_remove_if_exists(UNDO_TXN_PATH)
+
+## The capture slot a designator names, or "" for an unknown designator.
+func _undo_txn_capture_slot(designator: String) -> String:
+	if use_local_storage:
+		if designator == "undo":
+			return UNDO_SAVE_KEY
+		if designator == "stage":
+			return UNDO_STAGE_KEY
+		return ""
+	if designator == "undo":
+		return UNDO_SAVE_PATH
+	if designator == "stage":
+		return UNDO_STAGE_PATH
+	return ""
+
+func _undo_txn_slot_designator(slot: String) -> String:
+	if use_local_storage:
+		if slot == UNDO_SAVE_KEY:
+			return "undo"
+		if slot == UNDO_STAGE_KEY:
+			return "stage"
+		return ""
+	if slot == UNDO_SAVE_PATH:
+		return "undo"
+	if slot == UNDO_STAGE_PATH:
+		return "stage"
+	return ""
+
+## Whether an interrupted undo's transaction marker names a capture a fresh
+## instance can still complete: the marker's slot holds a capture, and the
+## live save is either still the identity the undo expected (the copy never
+## landed) or already the capture's own identity (the copy landed and only
+## cleanup is missing) (issue #618 review).
+func _undo_txn_marker_allows(marker: Dictionary) -> bool:
+	if _restore_metadata_invalid:
+		return false
+	if marker.is_empty():
+		return false
+	var slot := _undo_txn_capture_slot(String(marker.get("capture_slot", "")))
+	if slot.is_empty() or not _restore_slot_present(slot):
+		return false
+	if not has_live_save():
+		return false
+	var current_identity := live_save_identity()
+	if current_identity.is_empty():
+		return false
+	var expected_identity := String(marker.get("expected_identity", ""))
+	if current_identity == expected_identity:
+		return true
+	return current_identity == _restore_capture_identity(slot)
 
 func restore_is_pending() -> bool:
 	return _restore_pending
@@ -1519,30 +2694,48 @@ func clear_restore_pending() -> void:
 ## success, empty string when the staging slot holds no capture or the write
 ## fails.
 func reapply_failed_restore_capture() -> String:
-	if use_local_storage:
-		var payload := _read_storage_payload(UNDO_STAGE_KEY)
-		if payload.is_empty():
-			return ""
-		if not bool(_local_storage_writer.call(SAVE_KEY, _undo_payload_text(payload))):
-			return ""
-		_local_storage_remover.call(UNDO_STAGE_KEY)
-		return UNDO_STAGE_KEY
-	if not FileAccess.file_exists(UNDO_STAGE_PATH):
+	if not _acquire_save_lock_for_write():
 		return ""
-	if not _copy_file(UNDO_STAGE_PATH, SAVE_PATH):
+	var source := _undo_capture_source(true)
+	if source.is_empty():
+		release_save_lock()
 		return ""
-	_remove_if_exists(UNDO_STAGE_PATH)
-	return UNDO_STAGE_PATH
+	var slot := _undo_capture_copy_back(source)
+	if slot.is_empty():
+		release_save_lock()
+		return ""
+	_bind_current_save_identity()
+	release_save_lock()
+	return slot
 
 ## Drops the restore undo slot (web key and desktop file) without touching
-## the live save or the backup set. Callers that discard the colony
-## (clear_game, main.gd::bootstrap_state) must call this so a stale
-## pre-restore snapshot can never be applied over the next colony
+## the live save or the backup set. Callers that replace the colony with a
+## fresh one (clear_game, main.gd::bootstrap_state's successful path) must
+## call this so a stale pre-restore snapshot can never be applied over the
+## next colony. A cancelled bootstrap preserves it for the replacement save
 ## (issue #525).
 func clear_restore_undo() -> void:
+	if not _acquire_save_lock_for_write():
+		return
+	_clear_restore_undo_locked()
+	release_save_lock()
+
+func _clear_restore_undo_locked() -> void:
 	_clear_undo_slot()
 	_discard_undo_staging()
+	_remove_undo_txn_marker()
+	_restore_metadata_invalid = not _remove_restore_identity_metadata()
+	# The dropped recovery state also consumes its stranded siblings, so a
+	# later startup never adopts bytes this removal superseded (issue #618
+	# review).
+	for destination: String in [UNDO_SAVE_PATH, UNDO_STAGE_PATH,
+			UNDO_IDENTITY_PATH, UNDO_TXN_PATH]:
+		_remove_recovery_strays_for(destination)
 
+## Drops the undo slot without touching the live save or the identity
+## sidecar: while a capture slot remains, the sidecar written when the
+## capture was staged still names the live save it applies over, and
+## clear_restore_undo() removes the sidecar explicitly with both slots.
 func _clear_undo_slot() -> void:
 	if use_local_storage:
 		_local_storage_remover.call(UNDO_SAVE_KEY)
@@ -1550,11 +2743,11 @@ func _clear_undo_slot() -> void:
 		DirAccess.remove_absolute(ProjectSettings.globalize_path(UNDO_SAVE_PATH))
 
 ## Drops the pre-restore staging slot (issue #595) without touching the
-## undo slot or the live save. restore_backup() calls it only once a
-## promotion consumes the capture it wrote; a failed promotion or failed
-## restore keeps the slot instead. clear_restore_undo() drops both slots
-## with the colony so a file left by an interrupted restore cannot outlive
-## it.
+## undo slot, the live save, or the identity sidecar: the promoted undo
+## slot keeps the capture, so the sidecar stays armed until
+## clear_restore_undo() drops both slots and the sidecar with the colony.
+## restore_backup() calls it only once a promotion consumes the capture it
+## wrote; a failed promotion or failed restore keeps the slot instead.
 func _discard_undo_staging() -> void:
 	if use_local_storage:
 		_local_storage_remover.call(UNDO_STAGE_KEY)
@@ -1630,10 +2823,16 @@ func validate_backup(backup: String) -> Dictionary:
 # callers. Returning the bool lets the caller in main.gd mirror the
 # persist() retry-and-announce pattern (issue #409).
 func save_settings(data: Dictionary) -> bool:
+	if not _acquire_save_lock_for_write():
+		return false
 	var payload := JSON.stringify(data)
+	var written := false
 	if use_local_storage:
-		return bool(_local_storage_writer.call(SETTINGS_KEY, payload))
-	return _write_text_file(SETTINGS_PATH, payload)
+		written = bool(_local_storage_writer.call(SETTINGS_KEY, payload))
+	else:
+		written = _write_text_file(SETTINGS_PATH, payload)
+	release_save_lock()
+	return written
 
 func load_settings() -> Dictionary:
 	if use_local_storage:

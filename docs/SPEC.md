@@ -164,3 +164,4 @@ Each family has different tile sizes, padding, and overlay placement. Tile pixel
 - Load checks version compatibility, saved dock style, and layout bounds.
 - New game clears all state, asks for dock style, and re-seeds the world.
 - Save format version: 2 (added goal system fields in migration from v1).
+- Desktop save writes, backups, restores, deletes, and undo-slot writes take a short cross-process lock — a lock directory with a token-named owner file — so concurrent instances sharing one user data directory cannot interleave a write or a verify-then-write sequence.

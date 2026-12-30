@@ -42,6 +42,11 @@ func run_tests() -> void:
 	_malformed_journal_is_discarded_unapplied()
 	_unreadable_capture_refuses_reset()
 	_discard_drops_the_journal_without_replaying()
+	_absent_capture_removes_a_run_created_lock()
+	_absent_capture_leaves_a_foreign_lock_alone()
+	_captured_lock_is_restored()
+	_lockless_journal_leaves_the_lock_alone()
+	_old_journal_with_an_unknown_slot_is_ignored()
 	restore_user_data(previous_user_data)
 	assert_false(FileAccess.file_exists(_pending_snapshot_path()),
 			"restore with the first capture clears the journal")
@@ -497,11 +502,12 @@ func _unreadable_capture_refuses_reset() -> void:
 	print("--- a null capture is not restorable (PR #599 review) ---")
 	var restorable := {
 		"save": "SAVE", "settings": "", "undo": false, "undo_stage": "STAGE",
+		"undo_identity": "IDENTITY", "undo_txn": false,
 		"backups": {"user://windowstead-backup-x.save": "B"},
 	}
 	assert_true(capture_is_restorable(restorable),
 		"absent, zero-byte, and readable captures are restorable")
-	for slot in ["save", "settings", "undo", "undo_stage"]:
+	for slot in ["save", "settings", "undo", "undo_stage", "undo_identity", "undo_txn"]:
 		var snapshot: Dictionary = restorable.duplicate(true)
 		snapshot[slot] = null
 		assert_false(capture_is_restorable(snapshot),
@@ -524,7 +530,169 @@ func _discard_drops_the_journal_without_replaying() -> void:
 		return
 	discard_pending_user_data()
 	assert_false(FileAccess.file_exists(journal_path),
-		"discard removes the journal without replaying it")
+			"discard removes the journal without replaying it")
+
+
+## The save lock is player data too (issue #608): a lock created after an
+## absent capture is the run's own only when its owner pid names this
+## process, and only then may the restore remove it (issue #618 review).
+func _absent_capture_removes_a_run_created_lock() -> void:
+	print("")
+	print("--- an absent capture removes a run-created save lock (issue #608) ---")
+	_remove_user_lock()
+	var captured := capture_user_data()
+	assert_false(captured["lock"], "no save lock at capture")
+	# The run's own leftover: its owner pid is this process's.
+	assert_true(write_foreign_save_lock(0.0, OS.get_process_id()),
+		"fixture: a lock owned by this run is on disk")
+	assert_true(_user_lock_exists(), "fixture: the lock is on disk")
+
+	restore_user_data(captured)
+
+	assert_false(_user_lock_exists(),
+		"the lock created after an absent capture is cleaned up")
+
+
+## A lock that appeared after an absent capture is not automatically the
+## run's own: a lock owned by another process may belong to a live
+## acquisition, and removing its owner file would let a second writer in
+## while that acquisition is mid-write (issue #618 review).
+func _absent_capture_leaves_a_foreign_lock_alone() -> void:
+	print("")
+	print("--- an absent capture leaves a foreign save lock alone (issue #618 review) ---")
+	_remove_user_lock()
+	var captured := capture_user_data()
+	assert_false(captured["lock"], "no save lock at capture")
+	# The default fixture pid is another process's, not this run's.
+	assert_true(write_foreign_save_lock(), "fixture: a foreign lock is on disk")
+	var owner_paths := user_lock_owner_paths()
+	if not assert_true(owner_paths.size() == 1,
+			"fixture: the lock holds one owner file"):
+		return
+	var owner_before := read_user_text(owner_paths[0])
+
+	restore_user_data(captured)
+
+	assert_true(_user_lock_exists(),
+		"a lock owned by another process survives the restore")
+	assert_eq(user_lock_owner_paths().size(), 1,
+		"the foreign lock keeps its single owner file")
+	if user_lock_owner_paths().size() == 1:
+		assert_eq(read_user_text(user_lock_owner_paths()[0]), owner_before,
+			"the foreign lock's owner metadata is untouched")
+	_remove_user_lock()
+
+
+## A lock that was on disk at capture time comes back with its owner
+## metadata, so a suite that tramples it cannot leave the player's lock
+## broken or rewritten.
+func _captured_lock_is_restored() -> void:
+	print("")
+	print("--- a captured save lock is restored (issue #608) ---")
+	_remove_user_lock()
+	assert_true(write_foreign_save_lock(), "fixture: a lock is on disk")
+	var owner_paths := user_lock_owner_paths()
+	if not assert_true(owner_paths.size() == 1,
+			"fixture: the lock holds one owner file"):
+		return
+	var owner_before := read_user_text(owner_paths[0])
+	var captured := capture_user_data()
+	_remove_user_lock()
+	assert_false(_user_lock_exists(), "fixture: the lock is gone after the capture")
+
+	restore_user_data(captured)
+
+	assert_true(_user_lock_exists(), "the captured lock is back on disk")
+	var restored_paths := user_lock_owner_paths()
+	assert_eq(restored_paths.size(), 1,
+		"the captured lock comes back with one owner file")
+	if restored_paths.size() == 1:
+		assert_eq(read_user_text(restored_paths[0]), owner_before,
+			"the captured lock comes back with its owner metadata")
+	_remove_user_lock()
+
+
+## A journal written before the save lock existed carries no lock slot: the
+## recovery leaves the lock on disk alone instead of deleting or recreating
+## it (issue #608).
+func _lockless_journal_leaves_the_lock_alone() -> void:
+	print("")
+	print("--- a journal without a lock slot leaves the lock alone (issue #608) ---")
+	var probe_journal := OS.get_temp_dir().path_join(
+			"windowstead-test-user-data-guard-lockless-probe.json")
+	_remove_user_lock()
+	assert_true(write_foreign_save_lock(), "fixture: a lock is on disk")
+	var owner_paths := user_lock_owner_paths()
+	if not assert_true(owner_paths.size() == 1,
+			"fixture: the lock holds one owner file"):
+		return
+	var owner_before := read_user_text(owner_paths[0])
+	# A capture without the lock slot, exactly as a journal written before
+	# the lock existed looks.
+	var journal := {
+		"save": _capture_user_file_text(USER_SAVE_PATH),
+		"settings": _capture_user_file_text(USER_SETTINGS_PATH),
+		"undo": _capture_user_file_text(USER_UNDO_PATH),
+		"undo_stage": _capture_user_file_text(USER_UNDO_STAGE_PATH),
+		"backups": {},
+	}
+	var journal_file := FileAccess.open(probe_journal, FileAccess.WRITE)
+	if not assert_true(journal_file != null, "probe journal file writable"):
+		return
+	journal_file.store_string(JSON.stringify(journal))
+	journal_file.close()
+
+	_recover_pending_user_data(probe_journal)
+
+	assert_true(_user_lock_exists(),
+		"the recovery leaves a lock it never captured alone")
+	assert_eq(read_user_text(owner_paths[0]), owner_before,
+		"the lock's owner metadata is untouched")
+	assert_false(FileAccess.file_exists(probe_journal),
+		"the probe journal is consumed")
+	_remove_user_lock()
+
+
+## A journal written by an older harness carries a slot the current one does
+## not know. Unknown keys are ignored, not rejected: only the slots the
+## harness owns are validated, so such a journal is still applied.
+func _old_journal_with_an_unknown_slot_is_ignored() -> void:
+	print("")
+	print("--- a journal with an unknown slot is applied, not rejected (issue #608) ---")
+	var probe_journal := OS.get_temp_dir().path_join(
+			"windowstead-test-user-data-guard-unknown-slot-probe.json")
+	_remove_user_lock()
+	# The fixture lock is owned by this process, so the journal's absent
+	# lock capture applies to it (issue #618 review).
+	assert_true(write_foreign_save_lock(0.0, OS.get_process_id()),
+		"fixture: a lock owned by this run is on disk")
+	var owner_paths := user_lock_owner_paths()
+	if not assert_true(owner_paths.size() == 1,
+			"fixture: the lock holds one owner file"):
+		return
+	var journal := {
+		"save": _capture_user_file_text(USER_SAVE_PATH),
+		"settings": _capture_user_file_text(USER_SETTINGS_PATH),
+		"undo": _capture_user_file_text(USER_UNDO_PATH),
+		"undo_stage": _capture_user_file_text(USER_UNDO_STAGE_PATH),
+		"lock": false,
+		"guard": 123,
+		"backups": {},
+	}
+	var journal_file := FileAccess.open(probe_journal, FileAccess.WRITE)
+	if journal_file == null:
+		return
+	journal_file.store_string(JSON.stringify(journal))
+	journal_file.close()
+
+	_recover_pending_user_data(probe_journal)
+
+	assert_false(FileAccess.file_exists(probe_journal),
+		"a journal with an unknown slot is consumed, not rejected")
+	assert_false(_user_lock_exists(),
+		"the journal's absent lock capture still applies")
+	_remove_user_lock()
+
 
 
 func _read_user_text(path: String) -> String:

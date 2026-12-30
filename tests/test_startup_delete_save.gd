@@ -99,6 +99,8 @@ func run_tests() -> void:
 	await _confirm_deletes_save_keeps_backups_and_settings()
 	await _delete_discards_restore_undo_slot()
 	await _deleted_save_unblocks_new_game_when_backup_fails()
+	await _new_game_retry_recovers_a_stranded_save()
+	await _new_game_blocks_when_stranded_save_recovery_fails()
 	await _confirmed_delete_discards_the_loaded_colony()
 	await _startup_menu_dismisses_delete_confirm()
 	await _load_game_after_a_blocked_gate_rehides_the_escape()
@@ -248,7 +250,11 @@ func _deleted_save_unblocks_new_game_when_backup_fails() -> void:
 	game_state.save_game(_previous_colony_save())
 	var autoload_state := _autoload_game_state()
 	var previous_hook: Callable = autoload_state._copy_write_hook
-	autoload_state._copy_write_hook = func(_tmp_path: String, _content: String) -> bool: return false
+	var save_tmp := String(autoload_state._copy_tmp_path(String(autoload_state.SAVE_PATH))) + ".write"
+	autoload_state._copy_write_hook = func(tmp_path: String, content: String) -> bool:
+		if tmp_path.begins_with(save_tmp):
+			return autoload_state._copy_write_impl(tmp_path, content)
+		return false
 
 	main.select_startup_anchor("bottom")
 	main._on_startup_new_game()
@@ -283,6 +289,82 @@ func _deleted_save_unblocks_new_game_when_backup_fails() -> void:
 	main.show_startup_menu()
 	assert_false(main.startup_delete_button.visible,
 		"a successful New Game re-hides the escape for the next session")
+
+
+## Flow (PR #618 review): a writer that crashed after moving the live save
+## aside leaves the colony in the dot-prefixed staging sibling, and this
+## instance skipped the startup sweep because the writer held the lock. The
+## New Game gate must retry recovery under its own lock before observing
+## absence, so the reset backs up the stranded colony instead of creating a
+## new one over an un-backable save.
+func _new_game_retry_recovers_a_stranded_save() -> void:
+	print("")
+	print("--- New Game retry recovers a save stranded by a crashed writer (issue #618 review) ---")
+	_reset_session("bottom")
+	var autoload_state := _autoload_game_state()
+	# The crash point: the live save was renamed to the staging sibling and
+	# the replacement never installed, so only the sibling holds the colony.
+	var stray := String(autoload_state._copy_stale_path(String(autoload_state.SAVE_PATH)))
+	var previous_save := JSON.stringify(_previous_colony_save())
+	var stray_file := FileAccess.open(stray, FileAccess.WRITE)
+	if not assert_not_null(stray_file, "fixture: the stranded staging sibling can be written"):
+		return
+	stray_file.store_string(previous_save)
+	stray_file.close()
+	assert_false(FileAccess.file_exists(SAVE_PATH),
+		"fixture: the live save is absent while the sibling holds the colony")
+
+	main.select_startup_anchor("bottom")
+	main._on_startup_new_game()
+
+	assert_true(main.game_active,
+		"the gate's retry adopts the stranded save instead of seeing no save")
+	var backups: Array[String] = autoload_state.list_backups()
+	assert_eq(backups.size(), 1, "the retry leaves exactly one backup of the stranded save")
+	if backups.size() == 1:
+		assert_eq(read_user_text(backups[0]), previous_save,
+			"the backup holds the stranded colony, not the fresh one")
+	assert_eq(int(autoload_state.load_game().get("tick", -1)), 0,
+		"the fresh colony, not the stranded one, is persisted after the reset")
+	assert_false(FileAccess.file_exists(stray),
+		"the adoption consumed the staging sibling")
+
+
+## Flow (PR #618 review): when the retry cannot move the stranded save onto
+## the absent path, the gate must block like a failed backup instead of
+## treating the absent path as a first run and writing a fresh colony over
+## the stranded sibling.
+func _new_game_blocks_when_stranded_save_recovery_fails() -> void:
+	print("")
+	print("--- New Game blocks when the stranded save cannot be recovered (issue #618 review) ---")
+	_reset_session("bottom")
+	var autoload_state := _autoload_game_state()
+	var stray := String(autoload_state._copy_stale_path(String(autoload_state.SAVE_PATH)))
+	var previous_save := JSON.stringify(_previous_colony_save())
+	var stray_file := FileAccess.open(stray, FileAccess.WRITE)
+	if not assert_not_null(stray_file, "fixture: the stranded staging sibling can be written"):
+		return
+	stray_file.store_string(previous_save)
+	stray_file.close()
+	var previous_rename: Callable = autoload_state._rename_hook
+	autoload_state._rename_hook = func(from_path: String, to_path: String) -> int:
+		if from_path == stray and to_path == String(autoload_state.SAVE_PATH):
+			return ERR_FILE_CANT_WRITE
+		return autoload_state._rename_file(from_path, to_path)
+
+	main.select_startup_anchor("bottom")
+	main._on_startup_new_game()
+	autoload_state._rename_hook = previous_rename
+
+	assert_false(main.game_active, "the blocked gate activated no colony")
+	assert_true(_events_mention("could not be recovered"),
+		"the blocked gate names the recovery failure")
+	assert_false(FileAccess.file_exists(SAVE_PATH),
+		"the blocked gate writes no fresh colony over the absent save")
+	assert_true(FileAccess.file_exists(stray),
+		"the stranded sibling is left in place, not overwritten")
+	assert_eq(autoload_state.list_backups().size(), 0,
+		"the blocked gate takes no backup of a save it could not recover")
 
 
 ## Flow 6 (PR #604 review): the confirmed delete must survive the quit flush.

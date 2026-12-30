@@ -57,6 +57,12 @@ func setup() -> void:
 		_ls[key] = payload
 		return true
 
+func _reset_web_slot() -> void:
+	_ls.clear()
+	_gs._save_identity_bound = false
+	_gs._save_identity = ""
+	_gs._clear_pending_load()
+
 func teardown() -> void:
 	if _gs and is_instance_valid(_gs):
 		_gs.use_local_storage = _prior_use
@@ -68,7 +74,7 @@ func teardown() -> void:
 
 # 1) The default (empty path) still uses SAVE_KEY, so existing web saves load.
 func flow_default_path_uses_save_key_web() -> void:
-	_ls.clear()
+	_reset_web_slot()
 	_gs.save_game(_valid_state(3))
 	assert_true(_ls.has(GameState.SAVE_KEY), "web save with no path writes SAVE_KEY")
 	var loaded: Dictionary = _gs.load_game()
@@ -76,7 +82,7 @@ func flow_default_path_uses_save_key_web() -> void:
 
 # 2) A non-empty path round-trips on the web branch instead of being discarded.
 func flow_custom_path_round_trips_web() -> void:
-	_ls.clear()
+	_reset_web_slot()
 	_gs.save_game(_valid_state(42), "/foo")
 	assert_true(_ls.has(GameState.local_storage_key_for_path("/foo")), "web custom path writes its routed key")
 	assert_false(_ls.has(GameState.SAVE_KEY), "web custom path does not write SAVE_KEY")
@@ -85,7 +91,7 @@ func flow_custom_path_round_trips_web() -> void:
 
 # 3) Two custom paths do not collide.
 func flow_custom_paths_are_isolated_web() -> void:
-	_ls.clear()
+	_reset_web_slot()
 	_gs.save_game(_valid_state(11), "/a")
 	_gs.save_game(_valid_state(22), "/b")
 	assert_eq(int(_gs.load_game("/a").get("tick", -1)), 11, "web path /a is isolated from /b")
@@ -93,7 +99,7 @@ func flow_custom_paths_are_isolated_web() -> void:
 
 # 4) Writing a custom path must not overwrite the default SAVE_KEY slot.
 func flow_custom_path_does_not_clobber_default_web() -> void:
-	_ls.clear()
+	_reset_web_slot()
 	_gs.save_game(_valid_state(10))
 	_gs.save_game(_valid_state(99), "/slot2")
 	assert_eq(int(_gs.load_game().get("tick", -1)), 10, "web default slot survives a custom-path save")
