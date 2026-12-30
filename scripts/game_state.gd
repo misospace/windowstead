@@ -1848,6 +1848,7 @@ func _replace_file(tmp_path: String, dst_path: String) -> bool:
 	# Variants go too: keeping an older ".old.write-" sibling would let
 	# recovery rank it above the plain sibling staged below on a
 	# modification-time tie (issue #618 review).
+	_remove_if_exists(staged_path)
 	_remove_staging_variants_for(staged_path)
 	if _rename_hook.call(dst_path, staged_path) != OK:
 		return false
