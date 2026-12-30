@@ -1066,9 +1066,7 @@ func apply_loaded_dock_anchor(loaded: Dictionary) -> void:
 	apply_dock_position()
 	build_world()
 
-const RESET_BIND_NONE := "\u0000reset-bind-none"
-
-func bootstrap_state(expected_identity: String = RESET_BIND_NONE) -> bool:
+func bootstrap_state(expected_identity: Variant = null) -> bool:
 	# The colony is built without the lock: the build is slow, and holding
 	# the lock across it would let the lock go stale under a live writer
 	# (issue #608). The verify-then-persist pair below is the part that
@@ -1082,16 +1080,16 @@ func bootstrap_state(expected_identity: String = RESET_BIND_NONE) -> bool:
 		# the same save: the fresh colony is discarded rather than
 		# persisted over it.
 		_restore_bootstrapped_session(previous_state, previous_dirty)
-		if expected_identity != RESET_BIND_NONE:
+		if expected_identity != null:
 			# Same shape as the identity-mismatch path below: the reset is
 			# blocked, so persist() stays latched off.
 			_reset_gate_blocked = true
 			apply_orientation_lock_ui()
 		return false
 	var persisted := false
-	var reset_identity_matches := expected_identity == RESET_BIND_NONE
+	var reset_identity_matches := expected_identity == null
 	if not reset_identity_matches:
-		reset_identity_matches = GameState.bind_reset_identity(expected_identity)
+		reset_identity_matches = GameState.bind_reset_identity(String(expected_identity))
 	if not reset_identity_matches:
 		# The slot was replaced while this colony was being built, discard
 		# the build and keep persist() latched instead of overwriting an
