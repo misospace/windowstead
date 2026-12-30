@@ -1823,7 +1823,7 @@ func _replace_file(tmp_path: String, dst_path: String) -> bool:
 		# backup/restore action that replaces this destination's bytes
 		# on purpose, which is exactly what the staged ones were kept
 		# for until now (issue #534 review).
-		_remove_if_exists(staged_path)
+		_remove_recovery_strays_for(dst_path)
 		return true
 	# A staged file left by a previous double failure is superseded by
 	# this explicit backup/restore action, which is replacing this
