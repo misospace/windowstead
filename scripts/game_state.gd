@@ -2822,10 +2822,16 @@ func validate_backup(backup: String) -> Dictionary:
 # callers. Returning the bool lets the caller in main.gd mirror the
 # persist() retry-and-announce pattern (issue #409).
 func save_settings(data: Dictionary) -> bool:
+	if not _acquire_save_lock_for_write():
+		return false
 	var payload := JSON.stringify(data)
+	var written := false
 	if use_local_storage:
-		return bool(_local_storage_writer.call(SETTINGS_KEY, payload))
-	return _write_text_file(SETTINGS_PATH, payload)
+		written = bool(_local_storage_writer.call(SETTINGS_KEY, payload))
+	else:
+		written = _write_text_file(SETTINGS_PATH, payload)
+	release_save_lock()
+	return written
 
 func load_settings() -> Dictionary:
 	if use_local_storage:

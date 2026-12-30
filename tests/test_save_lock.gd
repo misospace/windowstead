@@ -115,6 +115,7 @@ func run_tests() -> void:
 	await _failed_bootstrap_preserves_the_in_memory_colony()
 	await _delete_save_cancels_under_a_foreign_lock()
 	await _restore_backup_cancels_under_a_foreign_lock()
+	await _save_settings_refuses_under_a_foreign_lock()
 	await _stale_restore_confirmation_cannot_replace_newer_save()
 	await _an_old_timestamp_never_reclaims_a_live_owner()
 	await _a_dead_owner_lock_is_claimed()
@@ -687,6 +688,27 @@ func _restore_backup_cancels_under_a_foreign_lock() -> void:
 	main.persist(true)
 	assert_eq(read_user_text(SAVE_PATH), save_before,
 		"the later flush cannot overwrite the other instance's save")
+
+
+## Issue #618 review: settings writes take the save lock like every other
+## writer of a recovery destination, so a live Windows settings replacement
+## cannot be mistaken for a crashed write by another instance's sweep.
+func _save_settings_refuses_under_a_foreign_lock() -> void:
+	print("")
+	print("--- save_settings refuses under a foreign lock (issue #618 review) ---")
+	_reset_session("bottom")
+	if not _write_fixture_save(601):
+		return
+	assert_true(game_state.save_settings({"dock_anchor": "bottom", "tick_speed": 0}),
+		"fixture: settings written before the foreign lock")
+	var settings_before := read_user_text(GameState.SETTINGS_PATH)
+	assert_true(write_foreign_save_lock(),
+		"fixture: a foreign lock is on disk")
+	assert_false(game_state.save_settings({"dock_anchor": "right", "tick_speed": 1}),
+		"settings write refuses under a foreign lock")
+	assert_eq(read_user_text(GameState.SETTINGS_PATH), settings_before,
+		"the refused settings write leaves the file byte-identical")
+	_remove_user_lock()
 
 
 ## Issue #618 review (game_state.gd): elapsed time must never reclaim a live
