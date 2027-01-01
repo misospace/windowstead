@@ -103,12 +103,19 @@ func run_tests() -> void:
 	await _blocked_new_game_latches_persist_off()
 	await _dock_change_cancels_under_a_foreign_lock()
 	await _dock_change_cancels_and_reverts_when_bootstrap_fails()
+	await _dock_change_recovers_a_stranded_save()
+	await _dock_change_blocks_when_stranded_save_recovery_fails()
+	await _bootstrap_recovers_a_stranded_save()
+	await _bootstrap_blocks_when_stranded_save_recovery_fails()
+	await _restore_recovers_a_stranded_save()
+	await _restore_blocks_when_stranded_save_recovery_fails()
 	await _bootstrap_refuses_under_a_foreign_lock()
 	await _blocked_bootstrap_keeps_the_undo_slot()
 	await _identity_mismatch_bootstrap_keeps_restore_bookkeeping()
 	await _failed_bootstrap_preserves_the_in_memory_colony()
 	await _delete_save_cancels_under_a_foreign_lock()
 	await _restore_backup_cancels_under_a_foreign_lock()
+	await _save_settings_refuses_under_a_foreign_lock()
 	await _stale_restore_confirmation_cannot_replace_newer_save()
 	await _an_old_timestamp_never_reclaims_a_live_owner()
 	await _a_dead_owner_lock_is_claimed()
@@ -290,6 +297,219 @@ func _dock_change_cancels_and_reverts_when_bootstrap_fails() -> void:
 		"the cancelled dock change leaves the save byte-identical")
 
 
+## Issue #618 review: a cross-family dock change must retry the startup
+## sweep under its own lock. A writer that crashed after moving the live
+## save aside strands the colony in a staging sibling; the gate adopts it,
+## backs it up, and bootstraps the new orientation instead of creating a
+## colony over an un-backable stranded save.
+func _dock_change_recovers_a_stranded_save() -> void:
+	print("")
+	print("--- dock change recovers a save stranded by a crashed writer (issue #618 review) ---")
+	_reset_session("bottom")
+	var autoload_state := _autoload_game_state()
+	var stray := String(autoload_state._copy_stale_path(SAVE_PATH))
+	var previous_save := JSON.stringify(_previous_colony_save(301))
+	var stray_file := FileAccess.open(stray, FileAccess.WRITE)
+	if not assert_not_null(stray_file, "fixture: the stranded staging sibling can be written"):
+		return
+	stray_file.store_string(previous_save)
+	stray_file.close()
+	assert_false(FileAccess.file_exists(SAVE_PATH),
+		"fixture: the live save is absent while the sibling holds the colony")
+
+	_select_dock_option(DOCK_OPTION_RIGHT)
+	await process_frame
+
+	assert_true(FileAccess.file_exists(SAVE_PATH),
+		"the dock change leaves the fresh colony on disk")
+	var persisted: Dictionary = {}
+	var parsed: Variant = JSON.parse_string(read_user_text(SAVE_PATH))
+	if parsed is Dictionary:
+		persisted = parsed
+	assert_eq(int(persisted.get("tick", -1)), 0,
+		"the fresh colony, not the stranded one, is persisted after the change")
+	var backups: Array[String] = autoload_state.list_backups()
+	assert_eq(backups.size(), 1, "the dock change leaves exactly one backup of the stranded save")
+	if backups.size() == 1:
+		assert_eq(read_user_text(backups[0]), previous_save,
+			"the backup holds the stranded colony, not the fresh one")
+	assert_false(FileAccess.file_exists(stray),
+		"the adoption consumed the staging sibling")
+
+
+## Issue #618 review: when the dock gate's retry cannot move the stranded
+## save onto the absent path, the change must block like a failed backup
+## instead of bootstrapping a new colony over the stranded sibling.
+func _dock_change_blocks_when_stranded_save_recovery_fails() -> void:
+	print("")
+	print("--- dock change blocks when the stranded save cannot be recovered (issue #618 review) ---")
+	_reset_session("bottom")
+	var autoload_state := _autoload_game_state()
+	var stray := String(autoload_state._copy_stale_path(SAVE_PATH))
+	var previous_save := JSON.stringify(_previous_colony_save(302))
+	var stray_file := FileAccess.open(stray, FileAccess.WRITE)
+	if not assert_not_null(stray_file, "fixture: the stranded staging sibling can be written"):
+		return
+	stray_file.store_string(previous_save)
+	stray_file.close()
+	var previous_rename: Callable = autoload_state._rename_hook
+	autoload_state._rename_hook = func(from_path: String, to_path: String) -> int:
+		if from_path == stray and to_path == SAVE_PATH:
+			return ERR_FILE_CANT_WRITE
+		return autoload_state._rename_file(from_path, to_path)
+
+	_select_dock_option(DOCK_OPTION_RIGHT)
+	await process_frame
+	autoload_state._rename_hook = previous_rename
+
+	assert_true(_events_mention("could not be recovered"),
+		"the blocked dock change names the recovery failure")
+	assert_eq(main.dock_side_option.selected, DOCK_OPTION_BOTTOM,
+		"the blocked dock change reverts the dropdown")
+	assert_eq(String(main.settings.get("dock_anchor", "")), "bottom",
+		"the blocked dock change persists no new dock anchor")
+	assert_false(FileAccess.file_exists(SAVE_PATH),
+		"the blocked dock change writes no fresh colony over the absent save")
+	assert_true(FileAccess.file_exists(stray),
+		"the stranded sibling is left in place, not overwritten")
+	assert_eq(autoload_state.list_backups().size(), 0,
+		"the blocked dock change takes no backup of a save it could not recover")
+
+
+## Issue #618 review: bootstrap's final check retries the startup sweep
+## under its lock. The reset gate saw no save, but another instance created
+## one and crashed after staging it aside while this colony was being
+## built: adoption makes the identity check see the stranded colony, so
+## the bootstrap refuses instead of persisting over it.
+func _bootstrap_recovers_a_stranded_save() -> void:
+	print("")
+	print("--- bootstrap adopts a save stranded during the colony build (issue #618 review) ---")
+	_reset_session("bottom")
+	var autoload_state := _autoload_game_state()
+	var stray := String(autoload_state._copy_stale_path(SAVE_PATH))
+	var stray_file := FileAccess.open(stray, FileAccess.WRITE)
+	if not assert_not_null(stray_file, "fixture: the stranded staging sibling can be written"):
+		return
+	stray_file.store_string(JSON.stringify(_previous_colony_save(501)))
+	stray_file.close()
+	assert_false(FileAccess.file_exists(SAVE_PATH),
+		"fixture: the live save is absent while the sibling holds the colony")
+
+	assert_false(main.bootstrap_state(""),
+		"bootstrap refuses over the adopted stranded save")
+	assert_false(FileAccess.file_exists(stray),
+		"the adoption consumed the staging sibling")
+	assert_true(FileAccess.file_exists(SAVE_PATH),
+		"the stranded save was adopted onto the live path")
+	var persisted: Dictionary = {}
+	var parsed: Variant = JSON.parse_string(read_user_text(SAVE_PATH))
+	if parsed is Dictionary:
+		persisted = parsed
+	assert_eq(int(persisted.get("tick", -1)), 501,
+		"the live path holds the stranded colony, not a fresh one")
+	assert_true(main._reset_gate_blocked,
+		"the refused bootstrap latches persist off")
+
+
+## Issue #618 review: when bootstrap's retry cannot move the stranded save
+## onto the absent path, the bootstrap must block instead of writing a
+## fresh colony over the unrecovered sibling.
+func _bootstrap_blocks_when_stranded_save_recovery_fails() -> void:
+	print("")
+	print("--- bootstrap blocks when the stranded save cannot be recovered (issue #618 review) ---")
+	_reset_session("bottom")
+	var autoload_state := _autoload_game_state()
+	var stray := String(autoload_state._copy_stale_path(SAVE_PATH))
+	var stray_file := FileAccess.open(stray, FileAccess.WRITE)
+	if not assert_not_null(stray_file, "fixture: the stranded staging sibling can be written"):
+		return
+	stray_file.store_string(JSON.stringify(_previous_colony_save(502)))
+	stray_file.close()
+	var previous_rename: Callable = autoload_state._rename_hook
+	autoload_state._rename_hook = func(from_path: String, to_path: String) -> int:
+		if from_path == stray and to_path == SAVE_PATH:
+			return ERR_FILE_CANT_WRITE
+		return autoload_state._rename_file(from_path, to_path)
+
+	assert_false(main.bootstrap_state(""),
+		"bootstrap refuses while a stranded sibling cannot be recovered")
+	autoload_state._rename_hook = previous_rename
+	assert_false(FileAccess.file_exists(SAVE_PATH),
+		"the blocked bootstrap writes no fresh colony over the absent save")
+	assert_true(FileAccess.file_exists(stray),
+		"the stranded sibling is left in place, not overwritten")
+	assert_true(main._reset_gate_blocked,
+		"the blocked bootstrap latches persist off")
+
+
+## Issue #618 review: restore must retry the startup sweep under its own
+## lock. A writer that crashed after moving the live save aside strands the
+## colony in a staging sibling; the restore press adopts it and binds to the
+## recovered save instead of restoring over the absent path.
+func _restore_recovers_a_stranded_save() -> void:
+	print("")
+	print("--- restore recovers a save stranded by a crashed writer (issue #618 review) ---")
+	_reset_session("bottom")
+	if not _write_fixture_save(401):
+		return
+	var autoload_state := _autoload_game_state()
+	if not assert_true(not autoload_state.backup_save().is_empty(), "fixture: a backup of the fixture save exists"):
+		return
+	var stray := String(autoload_state._copy_stale_path(SAVE_PATH))
+	var stranded_file := FileAccess.open(stray, FileAccess.WRITE)
+	if not assert_not_null(stranded_file, "fixture: the stranded staging sibling can be written"):
+		return
+	stranded_file.store_string(JSON.stringify(_previous_colony_save(402)))
+	stranded_file.close()
+	assert_eq(DirAccess.remove_absolute(ProjectSettings.globalize_path(SAVE_PATH)), OK,
+		"fixture: the live save is absent while the sibling holds the colony")
+
+	main._on_restore_backup_pressed()
+	main._confirm_restore_backup()
+
+	assert_true(_events_mention("Save restored"), "the restore installs the backup over the recovered save")
+	assert_false(FileAccess.file_exists(stray), "the adoption consumed the staging sibling")
+	var persisted: Dictionary = {}
+	var parsed: Variant = JSON.parse_string(read_user_text(SAVE_PATH))
+	if parsed is Dictionary:
+		persisted = parsed
+	assert_eq(int(persisted.get("tick", -1)), 401, "the restored save holds the backup, not the stranded colony")
+
+
+## Issue #618 review: when the restore's retry cannot move the stranded
+## save onto the absent path, the restore must block instead of installing
+## the backup over an unrecovered colony.
+func _restore_blocks_when_stranded_save_recovery_fails() -> void:
+	print("")
+	print("--- restore blocks when the stranded save cannot be recovered (issue #618 review) ---")
+	_reset_session("bottom")
+	if not _write_fixture_save(403):
+		return
+	var autoload_state := _autoload_game_state()
+	if not assert_true(not autoload_state.backup_save().is_empty(), "fixture: a backup of the fixture save exists"):
+		return
+	var stray := String(autoload_state._copy_stale_path(SAVE_PATH))
+	var stranded_file := FileAccess.open(stray, FileAccess.WRITE)
+	if not assert_not_null(stranded_file, "fixture: the stranded staging sibling can be written"):
+		return
+	stranded_file.store_string(JSON.stringify(_previous_colony_save(404)))
+	stranded_file.close()
+	assert_eq(DirAccess.remove_absolute(ProjectSettings.globalize_path(SAVE_PATH)), OK,
+		"fixture: the live save is absent while the sibling holds the colony")
+	var previous_rename: Callable = autoload_state._rename_hook
+	autoload_state._rename_hook = func(from_path: String, to_path: String) -> int:
+		if from_path == stray and to_path == SAVE_PATH:
+			return ERR_FILE_CANT_WRITE
+		return autoload_state._rename_file(from_path, to_path)
+
+	main._on_restore_backup_pressed()
+	autoload_state._rename_hook = previous_rename
+
+	assert_true(_events_mention("could not be recovered"), "the blocked restore names the recovery failure")
+	assert_false(FileAccess.file_exists(SAVE_PATH), "the blocked restore writes no backup over the absent save")
+	assert_true(FileAccess.file_exists(stray), "the stranded sibling is left in place, not overwritten")
+
+
 ## bootstrap_state() verifies the save identity and then persists the fresh
 ## colony. Under a foreign lock that pair must not run at all: the reset
 ## fails, the save is untouched, and persist() stays latched off.
@@ -468,6 +688,27 @@ func _restore_backup_cancels_under_a_foreign_lock() -> void:
 	main.persist(true)
 	assert_eq(read_user_text(SAVE_PATH), save_before,
 		"the later flush cannot overwrite the other instance's save")
+
+
+## Issue #618 review: settings writes take the save lock like every other
+## writer of a recovery destination, so a live Windows settings replacement
+## cannot be mistaken for a crashed write by another instance's sweep.
+func _save_settings_refuses_under_a_foreign_lock() -> void:
+	print("")
+	print("--- save_settings refuses under a foreign lock (issue #618 review) ---")
+	_reset_session("bottom")
+	if not _write_fixture_save(601):
+		return
+	assert_true(game_state.save_settings({"dock_anchor": "bottom", "tick_speed": 0}),
+		"fixture: settings written before the foreign lock")
+	var settings_before := read_user_text(GameState.SETTINGS_PATH)
+	assert_true(write_foreign_save_lock(),
+		"fixture: a foreign lock is on disk")
+	assert_false(game_state.save_settings({"dock_anchor": "right", "tick_speed": 1}),
+		"settings write refuses under a foreign lock")
+	assert_eq(read_user_text(GameState.SETTINGS_PATH), settings_before,
+		"the refused settings write leaves the file byte-identical")
+	_remove_user_lock()
 
 
 ## Issue #618 review (game_state.gd): elapsed time must never reclaim a live
@@ -1559,8 +1800,8 @@ func _remove_text_strays(gs: Node, dst_path: String) -> void:
 	var prefix := String(gs._copy_tmp_path(dst_path)).trim_prefix("user://")
 	var dir := DirAccess.open("user://")
 	if dir != null:
+		dir.include_hidden = true
 		dir.list_dir_begin()
-		dir.set_include_hidden(true)
 		var file_name := dir.get_next()
 		while file_name != "":
 			if file_name.begins_with(prefix):

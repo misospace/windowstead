@@ -59,6 +59,16 @@ const UNDO_IDENTITY_PATH := "user://windowstead-undo-identity.json"
 const UNDO_TXN_KEY := "windowstead-save-v2-undo-txn"
 const UNDO_TXN_PATH := "user://windowstead-undo-txn.json"
 
+# Desktop destinations whose previous bytes a Windows double-rename failure
+# can strand in a dot-prefixed staging sibling when the process dies between
+# the stage-aside rename and the move-in (issue #618 review). The in-memory
+# _text_recovery_paths map cannot survive the crash, so a fresh instance
+# adopts the sibling back onto an absent destination at startup instead.
+const _RECOVERY_DESTINATION_PATHS: Array = [
+	SAVE_PATH, UNDO_SAVE_PATH, UNDO_STAGE_PATH, UNDO_IDENTITY_PATH,
+	UNDO_TXN_PATH, SETTINGS_PATH,
+]
+
 # Staging slot for the pre-restore snapshot (issue #595). restore_backup()
 # writes the live save here FIRST and only promotes it into UNDO_SAVE_*
 # after the restore write lands, so a failed replace can never bury the
@@ -667,12 +677,12 @@ func _pid_alive_default(pid: int) -> bool:
 		if text.contains("No tasks"):
 			return false
 		return text.contains("\"%d\"" % pid)
-	# POSIX: kill -0 exits 0 for a live pid and nonzero for a dead one; a
-	# pid reused by another user's process also exits nonzero, which is
-	# correct here — the original owner of that pid is dead. An unreaped
-	# zombie owner still answers kill -0 until it is reaped. A negative exit
-	# code means the probe did not run: report alive.
-	exit_code = OS.execute("kill", ["-0", str(pid)], output)
+	# POSIX: kill -0 cannot distinguish ESRCH (no such process) from EPERM
+	# (a live process owned by another user), so it would reclaim a lock
+	# held by a live writer in a shared directory. `ps -p` exits 0 when the
+	# pid exists for any user and 1 when it does not. A negative exit code
+	# means the probe did not run: report alive.
+	exit_code = OS.execute("ps", ["-p", str(pid)], output)
 	return exit_code < 0 or exit_code == 0
 
 ## Parses JSON text into a Dictionary, or {} when it does not parse into
@@ -1479,6 +1489,11 @@ func _clear_game_locked() -> void:
 	# must leave nothing that a later revert could restore over the next
 	# one (issue #525). Backups intentionally survive (issue #404).
 	clear_restore_undo()
+	# A discarded colony also consumes the stranded siblings its destinations
+	# may hold, so a later startup never adopts bytes this removal superseded
+	# (issue #618 review).
+	_remove_recovery_strays_for(SAVE_PATH)
+	_remove_recovery_strays_for(SETTINGS_PATH)
 	_restore_pending = false
 
 ## Deletes only the live save (issue #601): the in-app escape for when the
@@ -1517,6 +1532,9 @@ func _delete_live_save_locked(expected_identity: String) -> bool:
 	if has_live_save():
 		return false
 	clear_restore_undo()
+	# The deleted save's stranded siblings are consumed with it, so a later
+	# startup never adopts bytes this removal superseded (issue #618 review).
+	_remove_recovery_strays_for(SAVE_PATH)
 	_restore_pending = false
 	return true
 
@@ -1690,6 +1708,141 @@ func metadata_recovery_path(path: String) -> String:
 static func _text_recovery_key(path: String) -> String:
 	return ProjectSettings.globalize_path(path).simplify_path()
 
+
+## Adopts the previous bytes a crashed Windows double-rename stranded in a
+## dot-prefixed staging sibling back onto their destination (issue #618
+## review). A process that dies between the stage-aside rename and the
+## move-in leaves the destination absent with its previous bytes only in the
+## sibling, and the in-memory recovery map dies with the process; without
+## this sweep a fresh instance treats the colony as lost. A destination that
+## exists wins — its sibling is stale and the next successful replace
+## supersedes it. The save lock keeps the sweep off a live writer mid-replace:
+## a live holder makes the sweep skip, and a crashed holder's stale lock is
+## reclaimable. Returns the destinations adopted, in adoption order.
+func recover_stranded_staging_files() -> Array[String]:
+	var adopted: Array[String] = []
+	if use_local_storage:
+		return adopted
+	if not _acquire_save_lock_for_write():
+		return adopted
+	var strays := _list_recovery_strays()
+	for destination: String in _RECOVERY_DESTINATION_PATHS:
+		if FileAccess.file_exists(destination):
+			continue
+		var best_path := ""
+		var best_rank := [0, 0, 0]
+		var best_mtime := -1.0
+		for stray_path: String in strays:
+			if _recovery_stray_destination(stray_path) != destination:
+				continue
+			var rank := _recovery_stray_rank(stray_path)
+			var mtime := float(FileAccess.get_modified_time(stray_path))
+			if mtime > best_mtime or (mtime == best_mtime and rank > best_rank):
+				best_rank = rank
+				best_mtime = mtime
+				best_path = stray_path
+		if best_path.is_empty():
+			continue
+		if _rename_hook.call(best_path, destination) == OK:
+			adopted.append(destination)
+	release_save_lock()
+	return adopted
+
+## Tie-break between recovery strays with equal modification times. A
+## ".old.write-<ticks>-<counter>" sibling is only written when a plain ".old"
+## already exists, so a variant is newer than the plain sibling it coexists
+## with, and variants rank by the ticks and counter embedded in their name.
+## Modification time stays the primary order: _replace_file() stages a fresh
+## plain ".old" without removing older variants, so a plain sibling can be
+## newer than a leftover variant.
+static func _recovery_stray_rank(stray_path: String) -> Array:
+	var write_at := stray_path.get_file().find(".old.write-")
+	if write_at < 0:
+		return [0, 0, 0]
+	var parts := stray_path.get_file().substr(write_at + ".old.write-".length()).split("-")
+	var ticks := int(parts[0]) if parts.size() > 0 else 0
+	var counter := int(parts[1]) if parts.size() > 1 else 0
+	return [1, ticks, counter]
+
+## True when a stranded sibling for `destination` is still on disk while the
+## destination itself is absent: the sweep recognized the sibling but could
+## not move it (or never ran), so the destination's bytes exist nowhere else.
+## A caller that would reset the destination must block on this instead of
+## treating the absent destination as a first run (issue #618 review).
+func has_unrecovered_stray(destination: String) -> bool:
+	if use_local_storage:
+		return false
+	if FileAccess.file_exists(destination):
+		return false
+	for stray_path: String in _list_recovery_strays():
+		if _recovery_stray_destination(stray_path) == destination:
+			return true
+	return false
+
+## Lists the dot-prefixed staging siblings in user:// root that hold a
+## previous destination's bytes: ".tmp_<name>.old" and its
+## ".old.write-<ticks>-<counter>" variant. The ".tmp_<name>.write-<pid>-<serial>"
+## temps hold an uncommitted new payload and ".deleting-" siblings come from a
+## deliberate removal, so neither is a recovery stray.
+func _list_recovery_strays() -> Array[String]:
+	var strays: Array[String] = []
+	var dir := DirAccess.open("user://")
+	if dir == null:
+		return strays
+	# The stranded siblings are dot-prefixed, and DirAccess hides dot-files
+	# unless asked not to (issue #618 review).
+	dir.include_hidden = true
+	dir.list_dir_begin()
+	var file_name := dir.get_next()
+	while file_name != "":
+		if not dir.current_is_dir() \
+				and _recovery_stray_destination("user://" + file_name) != "":
+			strays.append("user://" + file_name)
+		file_name = dir.get_next()
+	dir.list_dir_end()
+	return strays
+
+## The destination a staging sibling strands bytes for, or "" when the name is
+## not a recovery stray.
+static func _recovery_stray_destination(stray_path: String) -> String:
+	var name := stray_path.get_file()
+	if not name.begins_with(".tmp_"):
+		return ""
+	var remainder := name.trim_prefix(".tmp_")
+	if remainder.ends_with(".old"):
+		return stray_path.get_base_dir().path_join(remainder.trim_suffix(".old"))
+	var write_at := remainder.find(".old.write-")
+	if write_at >= 0:
+		return stray_path.get_base_dir().path_join(remainder.left(write_at))
+	return ""
+
+## Removes the stranded siblings a failed replace left for one destination.
+## A deliberate removal of the colony or its undo state consumes them, so a
+## later startup never adopts bytes the removal superseded (issue #618
+## review). Callers hold the save lock.
+func _remove_recovery_strays_for(destination: String) -> void:
+	if use_local_storage:
+		return
+	for stray_path: String in _list_recovery_strays():
+		if _recovery_stray_destination(stray_path) == destination:
+			DirAccess.remove_absolute(ProjectSettings.globalize_path(stray_path))
+
+## Removes the ".old.write-<ticks>-<counter>" variants staged next to
+## `staged_path` (its plain ".old" sibling). Scans the sibling's own
+## directory, which may sit outside user:// for probe destinations.
+func _remove_staging_variants_for(staged_path: String) -> void:
+	var dir := DirAccess.open(staged_path.get_base_dir())
+	if dir == null:
+		return
+	dir.include_hidden = true
+	dir.list_dir_begin()
+	var file_name := dir.get_next()
+	while file_name != "":
+		if file_name.begins_with(staged_path.get_file() + ".write-"):
+			_remove_if_exists(staged_path.get_base_dir().path_join(file_name))
+		file_name = dir.get_next()
+	dir.list_dir_end()
+
 # Replaces `dst_path` with the verified temp file at `tmp_path`.
 # On POSIX one rename(2) replaces an existing destination atomically, so
 # a failure leaves the destination untouched. Godot's Windows driver
@@ -1719,11 +1872,16 @@ func _replace_file(tmp_path: String, dst_path: String) -> bool:
 		# on purpose, which is exactly what the staged ones were kept
 		# for until now (issue #534 review).
 		_remove_if_exists(staged_path)
+		_remove_staging_variants_for(staged_path)
 		return true
 	# A staged file left by a previous double failure is superseded by
 	# this explicit backup/restore action, which is replacing this
 	# destination's bytes on purpose (same rule as the plain branch).
+	# Variants go too: keeping an older ".old.write-" sibling would let
+	# recovery rank it above the plain sibling staged below on a
+	# modification-time tie (issue #618 review).
 	_remove_if_exists(staged_path)
+	_remove_staging_variants_for(staged_path)
 	if _rename_hook.call(dst_path, staged_path) != OK:
 		return false
 	if _rename_hook.call(tmp_path, dst_path) != OK:
@@ -2599,6 +2757,12 @@ func _clear_restore_undo_locked() -> void:
 	_discard_undo_staging()
 	_remove_undo_txn_marker()
 	_restore_metadata_invalid = not _remove_restore_identity_metadata()
+	# The dropped recovery state also consumes its stranded siblings, so a
+	# later startup never adopts bytes this removal superseded (issue #618
+	# review).
+	for destination: String in [UNDO_SAVE_PATH, UNDO_STAGE_PATH,
+			UNDO_IDENTITY_PATH, UNDO_TXN_PATH]:
+		_remove_recovery_strays_for(destination)
 
 ## Drops the undo slot without touching the live save or the identity
 ## sidecar: while a capture slot remains, the sidecar written when the
@@ -2691,10 +2855,16 @@ func validate_backup(backup: String) -> Dictionary:
 # callers. Returning the bool lets the caller in main.gd mirror the
 # persist() retry-and-announce pattern (issue #409).
 func save_settings(data: Dictionary) -> bool:
+	if not _acquire_save_lock_for_write():
+		return false
 	var payload := JSON.stringify(data)
+	var written := false
 	if use_local_storage:
-		return bool(_local_storage_writer.call(SETTINGS_KEY, payload))
-	return _write_text_file(SETTINGS_PATH, payload)
+		written = bool(_local_storage_writer.call(SETTINGS_KEY, payload))
+	else:
+		written = _write_text_file(SETTINGS_PATH, payload)
+	release_save_lock()
+	return written
 
 func load_settings() -> Dictionary:
 	if use_local_storage:

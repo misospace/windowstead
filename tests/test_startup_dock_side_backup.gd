@@ -247,6 +247,7 @@ func run_tests() -> void:
 	await _bootstrap_refuses_a_save_replaced_during_the_build()
 	await _blocked_new_game_with_replace_mid_copy_cancels_without_reveal()
 	await _web_new_game_cancels_when_the_save_changes_during_the_build()
+	await _web_bootstrap_gate_distinguishes_no_identity_from_a_raw_payload()
 	await _new_game_without_prior_save_bootstraps_anyway()
 	await _captured_user_data_restores_verbatim()
 	await _zero_byte_user_files_restore_verbatim()
@@ -913,6 +914,74 @@ func _web_new_game_cancels_when_the_save_changes_during_the_build() -> void:
 	assert_eq(String(ls.get(autoload_state.SAVE_KEY, "")), replacement_payload,
 		"the quit flush does not overwrite the replacement")
 
+	_restore_web_hooks(autoload_state, prior_use, prior_reader, prior_writer, prior_remover)
+
+
+## The persist gate's "no identity passed" marker must live outside the
+## String domain: on web, live_save_identity() returns a raw, unparseable
+## payload unchanged (game_state.gd _local_storage_read /
+## live_save_fingerprint), so any string marker can collide with a real
+## identity and skip the changed-save check — a replacement landing during
+## the build would then be overwritten undetected (PR #625 review). The
+## marker is null, which no String identity can equal.
+func _web_bootstrap_gate_distinguishes_no_identity_from_a_raw_payload() -> void:
+	print("")
+	print("--- bootstrap persist gate never confuses an identity with no identity (PR #625 review) ---")
+	_reset_session("bottom")
+	var autoload_state := _autoload_game_state()
+	var ls := {}
+	var prior_use: bool = autoload_state.use_local_storage
+	var prior_reader: Callable = autoload_state._local_storage_reader
+	var prior_writer: Callable = autoload_state._local_storage_writer
+	var prior_remover: Callable = autoload_state._local_storage_remover
+	autoload_state.use_local_storage = true
+	autoload_state._local_storage_reader = func(key: String) -> Variant:
+		if not ls.has(key):
+			return {}
+		var raw := String(ls[key])
+		var parsed = JSON.parse_string(raw)
+		if typeof(parsed) == TYPE_STRING:
+			parsed = JSON.parse_string(parsed)
+		return parsed if parsed is Dictionary else raw
+	autoload_state._local_storage_writer = func(key: String, payload: String) -> bool:
+		ls[key] = payload
+		return true
+	autoload_state._local_storage_remover = func(key: String) -> void:
+		ls.erase(key)
+	# A raw, unparseable payload: the reader returns it unchanged, so it is
+	# the live identity.
+	ls[autoload_state.SAVE_KEY] = "reset-bind-none-sentinel"
+	var bound_identity: String = autoload_state.live_save_identity()
+	if not assert_eq(bound_identity, "reset-bind-none-sentinel",
+			"fixture: the raw payload is the live identity"):
+		_restore_web_hooks(autoload_state, prior_use, prior_reader, prior_writer, prior_remover)
+		return
+	# A replacement lands during the colony build, before the persist gate.
+	var replacement_payload := JSON.stringify(_previous_colony_save())
+	ls[autoload_state.SAVE_KEY] = replacement_payload
+	assert_false(main.bootstrap_state(bound_identity),
+		"a bound identity equal to the old string marker still activates the gate")
+	assert_eq(String(ls.get(autoload_state.SAVE_KEY, "")), replacement_payload,
+		"the replacement save is left untouched")
+	assert_true(main._reset_gate_blocked,
+		"the cancelled persist keeps the quit-flush latch on")
+
+	# A stable slot holding the same raw identity still proceeds and persists.
+	ls[autoload_state.SAVE_KEY] = "reset-bind-none-sentinel"
+	assert_true(main.bootstrap_state(bound_identity),
+		"a stable slot with the raw identity passes the persist gate")
+	assert_ne(String(ls.get(autoload_state.SAVE_KEY, "")), "reset-bind-none-sentinel",
+		"the reset persists the fresh colony over the stable slot")
+
+	# Omitting the identity skips the pre-build changed-save check, but the
+	# bound-identity guard (issue #608) still refuses a write over a save
+	# whose identity changed after the last bound write, so the replacement
+	# is left untouched instead of overwritten ungated.
+	ls[autoload_state.SAVE_KEY] = replacement_payload
+	assert_false(main.bootstrap_state(),
+		"omitting the identity still refuses over a bound save whose identity changed")
+	assert_eq(String(ls.get(autoload_state.SAVE_KEY, "")), replacement_payload,
+		"the replacement save is left untouched")
 	_restore_web_hooks(autoload_state, prior_use, prior_reader, prior_writer, prior_remover)
 
 
