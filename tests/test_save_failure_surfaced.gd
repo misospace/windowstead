@@ -26,6 +26,17 @@ extends "res://tests/test_case.gd"
 #      re-applies its kept staging capture at the startup menu — the newest
 #      colony, never an older undo slot it must not consume; one that
 #      left the live save intact never touches it
+#  13. (issue #621) a preserving restore-metadata write whose direct restore
+#      also failed surfaces the stranded identity-sidecar / txn-marker bytes
+#      in the failure notice, and a fresh instance still refuses the capture
+#  18. (issue #621 review) a direct restore that stops short of the full
+#      payload leaves no partial file to suppress the stranded-sibling notice
+#  19. (issue #621 review) a newer stranded sibling supersedes an older
+#      tracked one, so the notice names the most recent failed write's bytes
+#      while distinct older bytes are kept
+#  20. (issue #621 review) a partial direct restore that cannot be removed
+#      is moved aside, and when that also fails the stranded sibling stays
+#      queryable despite the leftover partial at the destination
 # =============================================================================
 
 const GameStateScript := preload("res://scripts/game_state.gd")
@@ -76,6 +87,10 @@ func run_tests() -> void:
 	flow_save_failure_notice_names_stranded_recovery()
 	flow_new_game_double_failure_notice_names_stranded_recovery()
 	flow_preserving_text_write_arms(gs)
+	await flow_stranded_restore_metadata_surfaces_in_notice()
+	flow_partial_restore_write_keeps_sibling_queryable()
+	flow_newer_stranding_supersedes_older_sibling()
+	flow_unremovable_partial_restore_keeps_sibling_queryable()
 	restore_user_data(previous_user_data)
 
 
@@ -887,8 +902,6 @@ func flow_text_double_failure_surfaces_recovery_path(gs: Node) -> void:
 	gs._os_has_feature_hook = previous_os_hook
 	gs._rename_hook = previous_rename
 	assert_false(failed, "the second double failure reports failure")
-	assert_eq(gs.text_recovery_path(save_path), stale_path,
-		"a second stranding never overwrites the tracked recovery path")
 	var second: String = second_recovery[0]
 	assert_true(not second.is_empty(),
 		"the second stranding staged to a unique sibling")
@@ -898,8 +911,14 @@ func flow_text_double_failure_surfaces_recovery_path(gs: Node) -> void:
 		"the second stranded sibling remains on disk")
 	assert_eq(read_user_text(second), "MID-COLONY",
 		"the second stranded sibling holds the second failure's destination bytes")
+	assert_eq(gs.text_recovery_path(save_path), second,
+		"a newer stranding supersedes the older tracked sibling")
+	assert_true(FileAccess.file_exists(stale_path),
+		"the superseded distinct older sibling is kept")
+	assert_eq(read_user_text(stale_path), "OLD-COLONY",
+		"the kept older sibling still holds the first failure's bytes")
 
-	DirAccess.remove_absolute(ProjectSettings.globalize_path(stale_path))
+	DirAccess.remove_absolute(ProjectSettings.globalize_path(second))
 	assert_eq(gs.text_recovery_path(save_path), "",
 		"tracking clears when the tracked file no longer exists")
 
@@ -1124,3 +1143,392 @@ func flow_preserving_text_write_arms(gs: Node) -> void:
 	GameStateScript._remove_if_exists(probe_path)
 	GameStateScript._remove_if_exists(stale_path)
 	gs.use_local_storage = previous_use_local_storage
+
+
+# ---------------------------------------------------------------------------
+# Flow 17: stranded restore metadata surfaces in the failure notice (issue #621)
+# ---------------------------------------------------------------------------
+# A Windows double-rename failure vacates the identity sidecar, and when the
+# preserving write's direct restore also fails, the previous sidecar bytes
+# survive only at the tracked dot-prefixed sibling. The restore-failure notice
+# must name that sibling instead of going generic — the same surfacing the
+# save/settings notices do — while a fresh instance's identity gate still
+# refuses the capture: the stranded sibling is never read back as the sidecar.
+# The txn-marker destination surfaces the same stranded bytes through
+# metadata_recovery_path().
+
+func flow_stranded_restore_metadata_surfaces_in_notice() -> void:
+	print("\n=== Flow 17: stranded restore metadata surfaces in the failure notice (issue #621) ===")
+	var gs: Node = root.get_node("GameState")
+	var previous_use_local_storage: bool = gs.use_local_storage
+	gs.use_local_storage = false
+	gs.clear_game()
+	var sidecar_path := String(gs.UNDO_IDENTITY_PATH)
+	var sidecar_stale := String(gs._copy_stale_path(sidecar_path))
+	GameStateScript._remove_if_exists(sidecar_path)
+	GameStateScript._remove_if_exists(sidecar_stale)
+
+	gs.save_game(_restore_fixture_save(100))
+	var backup: String = gs.backup_save()
+	if not assert_true(not backup.is_empty(),
+			"backup exists for the stranded-metadata flow"):
+		gs.clear_game()
+		gs.use_local_storage = previous_use_local_storage
+		return
+	gs.save_game(_restore_fixture_save(200))
+	assert_eq(gs.restore_backup(), backup,
+		"fixture: the first restore lands and arms the sidecar")
+	var sidecar_before := read_user_text(sidecar_path)
+	if not assert_true(not sidecar_before.is_empty(),
+			"fixture: the sidecar exists before the failed rewrite"):
+		gs.clear_game()
+		gs.use_local_storage = previous_use_local_storage
+		return
+
+	# Windows-shaped double failure on the sidecar rewrite with a failing
+	# direct restore: the previous sidecar bytes survive only at the tracked
+	# dot-prefixed sibling.
+	var previous_os_hook: Callable = gs._os_has_feature_hook
+	var previous_rename: Callable = gs._rename_hook
+	var previous_copy_write: Callable = gs._copy_write_hook
+	gs._os_has_feature_hook = func(feature: String) -> bool: return feature == "windows"
+	gs._rename_hook = func(from_path: String, to_path: String) -> int:
+		if to_path == sidecar_path and from_path != sidecar_path:
+			return ERR_FILE_CANT_WRITE
+		return gs._rename_file(from_path, to_path)
+	gs._copy_write_hook = func(tmp_path: String, content: String) -> bool:
+		if tmp_path == sidecar_path:
+			return false
+		return gs._copy_write_impl(tmp_path, content)
+
+	var main: Node = load("res://scenes/main.tscn").instantiate()
+	root.add_child(main)
+	await process_frame
+	main.tick_timer.stop()
+	main.state = {}
+	main._confirm_restore_backup()
+	gs._os_has_feature_hook = previous_os_hook
+	gs._rename_hook = previous_rename
+	gs._copy_write_hook = previous_copy_write
+
+	var events: Array = main.state.get("events", [])
+	assert_true(_events_contain(events, "could not be captured or overwritten"),
+		"the restore-failure notice lands")
+	var recovery: String = gs.metadata_recovery_path(sidecar_path)
+	if not assert_true(not recovery.is_empty(),
+			"the stranded sidecar sibling is queryable while the sidecar is vacated"):
+		main.free()
+		gs.clear_game()
+		gs.use_local_storage = previous_use_local_storage
+		return
+	assert_true(_events_contain(events, recovery),
+		"the failure notice names the stranded sidecar sibling")
+	assert_true(main.event_drawer_label.text.contains(recovery),
+		"the event drawer shows the stranded sidecar sibling")
+	assert_false(FileAccess.file_exists(sidecar_path),
+		"the failed preserving write leaves the sidecar path vacated")
+	assert_eq(read_user_text(recovery), sidecar_before,
+		"the stranded sibling holds the previous sidecar bytes")
+	assert_eq(int(gs.load_game().get("tick", -1)), 100,
+		"the aborted restore leaves the live save untouched")
+
+	# A fresh instance still runs the identity gate: the stranded sibling is
+	# never read back as the sidecar, so the capture over the newer live save
+	# stays refused.
+	var save_text := read_user_text(String(gs.SAVE_PATH))
+	var fresh = GameStateScript.new()
+	fresh.use_local_storage = false
+	assert_false(fresh.load_game().is_empty(),
+		"fixture: the fresh instance loads the live save")
+	assert_eq(fresh.undo_restore_backup(), "",
+		"the fresh instance refuses the capture over the stranded sidecar")
+	assert_eq(read_user_text(String(gs.SAVE_PATH)), save_text,
+		"the refused undo leaves the live save byte-identical")
+	fresh.free()
+
+	# The txn-marker destination surfaces the same way: a preserving write
+	# that double-fails with a failing restore strands the previous marker.
+	var marker_path := String(gs.UNDO_TXN_PATH)
+	var marker_stale := String(gs._copy_stale_path(marker_path))
+	GameStateScript._remove_if_exists(marker_path)
+	GameStateScript._remove_if_exists(marker_stale)
+	var marker_before := "{\"expected_identity\":\"old\",\"capture_slot\":\"undo\"}"
+	assert_true(gs._write_text_file(marker_path, marker_before),
+		"fixture: the previous marker lands")
+	gs._os_has_feature_hook = func(feature: String) -> bool: return feature == "windows"
+	gs._rename_hook = func(from_path: String, to_path: String) -> int:
+		if to_path == marker_path and from_path != marker_path:
+			return ERR_FILE_CANT_WRITE
+		return gs._rename_file(from_path, to_path)
+	gs._copy_write_hook = func(tmp_path: String, content: String) -> bool:
+		if tmp_path == marker_path:
+			return false
+		return gs._copy_write_impl(tmp_path, content)
+	var marker_written: bool = gs._write_undo_txn_marker("new-identity", "stage")
+	gs._os_has_feature_hook = previous_os_hook
+	gs._rename_hook = previous_rename
+	gs._copy_write_hook = previous_copy_write
+	assert_false(marker_written, "the marker preserving write reports failure")
+	assert_false(FileAccess.file_exists(marker_path),
+		"the failed marker write leaves the marker path vacated")
+	var marker_recovery: String = gs.metadata_recovery_path(marker_path)
+	assert_true(not marker_recovery.is_empty(),
+		"metadata_recovery_path names the stranded marker sibling")
+	assert_eq(read_user_text(marker_recovery), marker_before,
+		"the stranded sibling holds the previous marker bytes")
+
+	# The undo-revert notice takes the marker branch: with the sidecar
+	# sibling gone, a refused undo names the stranded marker sibling.
+	GameStateScript._remove_if_exists(recovery)
+	gs._restore_pending = true
+	assert_true(main._revert_failed_restore("Restore failed: the live save could not be reverted."),
+		"the armed restore takes the revert path")
+	var revert_events: Array = main.state.get("events", [])
+	assert_true(_events_contain(revert_events, "could not be reverted"),
+		"the undo-revert notice lands")
+	assert_true(_events_contain(revert_events, marker_recovery),
+		"the undo-revert notice names the stranded marker sibling")
+
+	main.free()
+	GameStateScript._remove_if_exists(recovery)
+	GameStateScript._remove_if_exists(marker_recovery)
+	gs.clear_game()
+	var dir := DirAccess.open("user://")
+	if dir != null:
+		dir.list_dir_begin()
+		var file_name := dir.get_next()
+		while file_name != "":
+			if file_name.begins_with(GameStateScript.BACKUP_PREFIX):
+				dir.remove(file_name)
+			file_name = dir.get_next()
+		dir.list_dir_end()
+	gs.use_local_storage = previous_use_local_storage
+
+
+# ---------------------------------------------------------------------------
+# Flow 18: a partial direct-restore write keeps the sibling queryable
+# (issue #621 review)
+# ---------------------------------------------------------------------------
+# A direct restore write that stops short of the full payload — a disk-full
+# shaped write that creates the vacated path and then fails — must not leave
+# an empty or partial file that metadata_recovery_path() would read as a
+# landed restore. The partial is dropped, so the intact previous bytes stay
+# queryable at the stranded sibling and the failure notice still names it.
+
+func flow_partial_restore_write_keeps_sibling_queryable() -> void:
+	print("\n=== Flow 18: a partial direct-restore write keeps the sibling queryable (issue #621 review) ===")
+	var gs: Node = root.get_node("GameState")
+	var previous_use_local_storage: bool = gs.use_local_storage
+	gs.use_local_storage = false
+	var probe_path := "user://_windowstead_test_partial_restore.json"
+	var stale_path := String(gs._copy_stale_path(probe_path))
+	GameStateScript._remove_if_exists(probe_path)
+	GameStateScript._remove_if_exists(stale_path)
+	assert_true(gs._write_text_file(probe_path, "OLD-COLONY"),
+		"fixture: the previous file lands")
+
+	var previous_os_hook: Callable = gs._os_has_feature_hook
+	var previous_rename: Callable = gs._rename_hook
+	var previous_copy_write: Callable = gs._copy_write_hook
+	gs._os_has_feature_hook = func(feature: String) -> bool: return feature == "windows"
+	gs._rename_hook = func(from_path: String, to_path: String) -> int:
+		if to_path == probe_path and from_path != probe_path:
+			return ERR_FILE_CANT_WRITE
+		return gs._rename_file(from_path, to_path)
+	gs._copy_write_hook = func(tmp_path: String, content: String) -> bool:
+		if tmp_path == probe_path:
+			var partial := FileAccess.open(tmp_path, FileAccess.WRITE)
+			if partial != null:
+				partial.store_string(content.substr(0, content.length() / 2))
+				partial.close()
+			return false
+		return gs._copy_write_impl(tmp_path, content)
+
+	assert_false(gs._write_text_file_preserving_previous(probe_path, "NEW-COLONY"),
+		"the vacating double failure reports failure")
+	assert_false(FileAccess.file_exists(probe_path),
+		"the partial restore write leaves no partial file behind")
+	var recovery: String = gs.metadata_recovery_path(probe_path)
+	assert_true(not recovery.is_empty(),
+		"metadata_recovery_path still names the stranded sibling")
+	assert_eq(read_user_text(recovery), "OLD-COLONY",
+		"the stranded sibling holds the previous bytes")
+
+	gs._os_has_feature_hook = previous_os_hook
+	gs._rename_hook = previous_rename
+	gs._copy_write_hook = previous_copy_write
+	GameStateScript._remove_if_exists(probe_path)
+	GameStateScript._remove_if_exists(stale_path)
+	gs.use_local_storage = previous_use_local_storage
+
+
+# ---------------------------------------------------------------------------
+# Flow 19: a newer stranding supersedes the older tracked sibling
+# (issue #621 review)
+# ---------------------------------------------------------------------------
+# After one double-rename failure whose direct restore succeeded, its sibling
+# stays tracked. A later rewrite that strands newer canonical metadata and
+# whose direct restore fails must be surfaced through the newer sibling, not
+# the older one: the newer stranding supersedes the tracked entry, so the
+# notice names the most recent failed write's bytes. The older sibling holds
+# distinct bytes, so it is kept on disk rather than dropped.
+
+func flow_newer_stranding_supersedes_older_sibling() -> void:
+	print("\n=== Flow 19: a newer stranding supersedes the older tracked sibling (issue #621 review) ===")
+	var gs: Node = root.get_node("GameState")
+	var previous_use_local_storage: bool = gs.use_local_storage
+	gs.use_local_storage = false
+	var probe_path := "user://_windowstead_test_supersede.json"
+	var stale_path := String(gs._copy_stale_path(probe_path))
+	GameStateScript._remove_if_exists(probe_path)
+	GameStateScript._remove_if_exists(stale_path)
+	assert_true(gs._write_text_file(probe_path, "OLD-COLONY"),
+		"fixture: the previous file lands")
+
+	var previous_os_hook: Callable = gs._os_has_feature_hook
+	var previous_rename: Callable = gs._rename_hook
+	var previous_copy_write: Callable = gs._copy_write_hook
+	gs._os_has_feature_hook = func(feature: String) -> bool: return feature == "windows"
+	var fail_renames := {"value": false}
+	var fail_restore := {"value": false}
+	gs._rename_hook = func(from_path: String, to_path: String) -> int:
+		if to_path == probe_path and from_path != probe_path and fail_renames["value"]:
+			return ERR_FILE_CANT_WRITE
+		return gs._rename_file(from_path, to_path)
+	gs._copy_write_hook = func(tmp_path: String, content: String) -> bool:
+		if tmp_path == probe_path and fail_restore["value"]:
+			return false
+		return gs._copy_write_impl(tmp_path, content)
+
+	# Stranding 1: the double failure strands the previous bytes and the
+	# direct restore lands them, so the sibling is tracked but duplicated.
+	fail_renames["value"] = true
+	assert_false(gs._write_text_file_preserving_previous(probe_path, "NEWER-1"),
+		"the first double failure reports failure")
+	assert_eq(read_user_text(probe_path), "OLD-COLONY",
+		"the first direct restore lands the previous bytes")
+	var first_sibling: String = gs.text_recovery_path(probe_path)
+	assert_eq(read_user_text(first_sibling), "OLD-COLONY",
+		"the first sibling holds the previous bytes")
+
+	# A successful rewrite moves the destination to newer bytes; the first
+	# sibling stays tracked until a newer stranding supersedes it.
+	fail_renames["value"] = false
+	assert_true(gs._write_text_file(probe_path, "NEWER-2"),
+		"the successful rewrite lands the newer bytes")
+
+	# Stranding 2: the double failure strands the newer bytes and the direct
+	# restore fails, so the query must name the newer sibling, not the older.
+	fail_renames["value"] = true
+	fail_restore["value"] = true
+	assert_false(gs._write_text_file_preserving_previous(probe_path, "NEWER-3"),
+		"the second double failure reports failure")
+	assert_false(FileAccess.file_exists(probe_path),
+		"the failed direct restore leaves the path vacated")
+	var second_sibling: String = gs.metadata_recovery_path(probe_path)
+	assert_true(not second_sibling.is_empty(),
+		"the query names a stranded sibling")
+	assert_eq(read_user_text(second_sibling), "NEWER-2",
+		"the query names the newer stranded bytes, not the older sibling")
+	assert_true(FileAccess.file_exists(first_sibling),
+		"the superseded distinct older sibling is kept")
+	assert_eq(read_user_text(first_sibling), "OLD-COLONY",
+		"the kept older sibling still holds the first failure's bytes")
+
+	gs._os_has_feature_hook = previous_os_hook
+	gs._rename_hook = previous_rename
+	gs._copy_write_hook = previous_copy_write
+	GameStateScript._remove_if_exists(probe_path)
+	GameStateScript._remove_if_exists(first_sibling)
+	GameStateScript._remove_if_exists(second_sibling)
+	GameStateScript._remove_if_exists(stale_path)
+	gs.use_local_storage = previous_use_local_storage
+
+
+# ---------------------------------------------------------------------------
+# Flow 20: an unremovable partial direct restore keeps the sibling queryable
+# (issue #621 review)
+# ---------------------------------------------------------------------------
+# A direct restore that stops short leaves a partial file at the vacated
+# path. When that partial cannot be removed, it is moved aside; when the
+# move also fails, the leftover partial must not suppress
+# metadata_recovery_path() — the intact previous bytes at the stranded
+# sibling are still the recovery target.
+
+func flow_unremovable_partial_restore_keeps_sibling_queryable() -> void:
+	print("\n=== Flow 20: an unremovable partial direct restore keeps the sibling queryable (issue #621 review) ===")
+	var gs: Node = root.get_node("GameState")
+	var previous_use_local_storage: bool = gs.use_local_storage
+	gs.use_local_storage = false
+	_run_unremovable_partial_scenario(gs, "user://_windowstead_test_unremovable_a.json", false)
+	_run_unremovable_partial_scenario(gs, "user://_windowstead_test_unremovable_b.json", true)
+	gs.use_local_storage = previous_use_local_storage
+
+func _run_unremovable_partial_scenario(gs: Node, probe_path: String, fail_aside: bool) -> void:
+	var stale_path := String(gs._copy_stale_path(probe_path))
+	GameStateScript._remove_if_exists(probe_path)
+	GameStateScript._remove_if_exists(stale_path)
+	assert_true(gs._write_text_file(probe_path, "OLD-COLONY"),
+		"fixture: the previous file lands")
+
+	var previous_os_hook: Callable = gs._os_has_feature_hook
+	var previous_rename: Callable = gs._rename_hook
+	var previous_copy_write: Callable = gs._copy_write_hook
+	var previous_remove: Callable = gs._remove_file_hook
+	var stranded := {"value": false}
+	var aside := {"value": ""}
+	gs._os_has_feature_hook = func(feature: String) -> bool: return feature == "windows"
+	gs._rename_hook = func(from_path: String, to_path: String) -> int:
+		if to_path == probe_path and from_path != probe_path:
+			return ERR_FILE_CANT_WRITE
+		if from_path == probe_path and to_path != probe_path:
+			if not stranded["value"]:
+				stranded["value"] = true
+				return gs._rename_file(from_path, to_path)
+			aside["value"] = to_path
+			if fail_aside:
+				return ERR_FILE_CANT_WRITE
+			return gs._rename_file(from_path, to_path)
+		return gs._rename_file(from_path, to_path)
+	gs._copy_write_hook = func(tmp_path: String, content: String) -> bool:
+		if tmp_path == probe_path:
+			var partial := FileAccess.open(tmp_path, FileAccess.WRITE)
+			if partial != null:
+				partial.store_string(content.substr(0, content.length() / 2))
+				partial.close()
+			return false
+		return gs._copy_write_impl(tmp_path, content)
+	gs._remove_file_hook = func(path: String) -> bool:
+		if path == probe_path:
+			return false
+		return gs._remove_file_impl(path)
+
+	assert_false(gs._write_text_file_preserving_previous(probe_path, "NEW-COLONY"),
+		"the vacating double failure reports failure")
+	var recovery: String = gs.metadata_recovery_path(probe_path)
+	assert_true(not recovery.is_empty(),
+		"metadata_recovery_path still names the stranded sibling")
+	assert_eq(read_user_text(recovery), "OLD-COLONY",
+		"the stranded sibling holds the previous bytes")
+	if fail_aside:
+		assert_true(FileAccess.file_exists(probe_path),
+			"the partial remains when removal and the move aside both fail")
+		assert_eq(read_user_text(probe_path), "OLD-C",
+			"the leftover file is the partial restore, not the previous bytes")
+	else:
+		assert_false(FileAccess.file_exists(probe_path),
+			"the partial is moved aside, vacating the destination")
+
+	gs._os_has_feature_hook = previous_os_hook
+	gs._rename_hook = previous_rename
+	gs._copy_write_hook = previous_copy_write
+	gs._remove_file_hook = previous_remove
+	if fail_aside:
+		assert_true(gs._write_text_file(probe_path, "FRESH-COLONY"),
+			"a later successful write lands")
+		assert_eq(gs.metadata_recovery_path(probe_path), "",
+			"a successful write clears the unrestored tracking")
+	GameStateScript._remove_if_exists(probe_path)
+	GameStateScript._remove_if_exists(stale_path)
+	if not String(aside["value"]).is_empty():
+		GameStateScript._remove_if_exists(String(aside["value"]))

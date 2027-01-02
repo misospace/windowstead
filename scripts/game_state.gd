@@ -209,6 +209,14 @@ var _delete_recovery_path := ""
 # Previous text-write bytes stranded by a failed replace, keyed by destination.
 var _text_recovery_paths := {}
 
+# Previous bytes a preserving restore failed to land, keyed by destination,
+# when the partial restore file could neither be removed nor moved aside.
+# metadata_recovery_path() consults this so the leftover partial does not
+# read as a landed restore and suppress the stranded sibling.
+var _unrestored_restore_paths := {}
+
+var _remove_file_hook: Callable = Callable(self, "_remove_file_impl")
+
 func _ready() -> void:
 	if _os_has_feature_hook.call("web"):
 		use_local_storage = JavaScriptBridge.eval("typeof localStorage !== 'undefined'", true)
@@ -377,6 +385,7 @@ func _write_text_file(path: String, payload: String) -> bool:
 		_remove_if_exists(tmp_path)
 		return false
 	if _replace_text_file(tmp_path, path):
+		_unrestored_restore_paths.erase(_text_recovery_key(path))
 		return true
 	_remove_if_exists(tmp_path)
 	return false
@@ -385,12 +394,18 @@ func _write_text_file(path: String, payload: String) -> bool:
 ## fails but vacated it: on Windows a double rename failure in
 ## _replace_text_file() strands the previous bytes at a dot-prefixed sibling
 ## no reader consults again, so internal recovery metadata would silently
-## lose its prior state (issue #618 review). The restore write is direct —
-## the vacated path holds nothing to protect, and the stranded sibling still
-## holds a tracked copy — and the return value reports only the new
-## payload's landing. User-visible files (save, settings) keep the
-## vacate-and-surface behavior instead: main.gd names their stranded path
-## in the failure notice (issue #534 review).
+## lose its prior state (issue #618 review). The restore write goes straight
+## to the vacated path through the same _copy_write_hook seam the temp write
+## uses — nothing at the vacated path needs protecting, and the stranded
+## sibling still holds a tracked copy — and the return value reports only
+## the new payload's landing. A restore write that stops short of the full
+## payload leaves an empty or partial file at the vacated path; that is not
+## a landed restore, so the partial is dropped — verified, with a rename
+## aside and unrestored tracking as fallbacks — and the previous bytes stay
+## queryable at the stranded sibling via metadata_recovery_path() instead of
+## the partial suppressing the notice (issue #621). User-visible files (save,
+## settings) keep the vacate-and-surface behavior instead: main.gd names
+## their stranded path in the failure notice (issue #534 review).
 func _write_text_file_preserving_previous(path: String, payload: String) -> bool:
 	var previous_existed := FileAccess.file_exists(path)
 	var previous_text := ""
@@ -404,8 +419,32 @@ func _write_text_file_preserving_previous(path: String, payload: String) -> bool
 		return true
 	if previous_existed and not FileAccess.file_exists(path) \
 			and not previous_text.is_empty():
-		_copy_write_impl(path, previous_text)
+		_copy_write_hook.call(path, previous_text)
+		var restored := false
+		if FileAccess.file_exists(path):
+			var verify := FileAccess.open(path, FileAccess.READ)
+			if verify:
+				restored = verify.get_as_text() == previous_text
+				verify.close()
+		if not restored:
+			_drop_unverified_restore(path, previous_text)
 	return false
+
+## Drops a restore write that did not land the full previous bytes. A
+## successful removal vacates the path so metadata_recovery_path() names the
+## stranded sibling; if removal fails, the partial is moved aside instead.
+## When neither succeeds, record the previous bytes so
+## metadata_recovery_path() still names the sibling despite the leftover.
+func _drop_unverified_restore(path: String, previous_text: String) -> void:
+	if bool(_remove_file_hook.call(path)) and not FileAccess.file_exists(path):
+		_unrestored_restore_paths.erase(_text_recovery_key(path))
+		return
+	_delete_staging_counter += 1
+	var aside := "%s.partial-%d-%d" % [_copy_tmp_path(path), OS.get_process_id(), _delete_staging_counter]
+	if _rename_hook.call(path, aside) == OK and not FileAccess.file_exists(path):
+		_unrestored_restore_paths.erase(_text_recovery_key(path))
+		return
+	_unrestored_restore_paths[_text_recovery_key(path)] = previous_text
 
 ## Returns a process-private temp sibling for a text write.
 func _text_tmp_path(dst_path: String) -> String:
@@ -1653,15 +1692,38 @@ func _replace_text_file(tmp_path: String, dst_path: String) -> bool:
 	_track_text_recovery(dst_path, recovery_path)
 	return false
 
-## Records and warns about a stranded previous destination.
+## Records and warns about a stranded previous destination. The newest
+## stranding supersedes an earlier tracked sibling for the same destination:
+## the failure notice must name the bytes of the most recent failed write,
+## not an obsolete earlier one. A superseded sibling is dropped only when it
+## holds bytes identical to the new one; distinct bytes are kept, since for
+## user-visible files the older sibling may be the only copy of an earlier
+## colony (issue #621 review).
 func _track_text_recovery(dst_path: String, recovery_path: String) -> void:
 	if not FileAccess.file_exists(recovery_path):
 		return
 	var key := _text_recovery_key(dst_path)
 	var tracked := String(_text_recovery_paths.get(key, ""))
-	if tracked.is_empty() or not FileAccess.file_exists(tracked):
-		_text_recovery_paths[key] = recovery_path
+	if not tracked.is_empty() and tracked != recovery_path \
+			and FileAccess.file_exists(tracked) \
+			and _text_files_identical(tracked, recovery_path):
+		_remove_if_exists(tracked)
+	_text_recovery_paths[key] = recovery_path
 	push_warning("Text write failed; the previous %s bytes are stranded at %s" % [dst_path, recovery_path])
+
+static func _text_files_identical(first_path: String, second_path: String) -> bool:
+	var first := FileAccess.open(first_path, FileAccess.READ)
+	var second := FileAccess.open(second_path, FileAccess.READ)
+	if first == null or second == null:
+		if first != null:
+			first.close()
+		if second != null:
+			second.close()
+		return false
+	var identical := first.get_as_text() == second.get_as_text()
+	first.close()
+	second.close()
+	return identical
 
 ## Returns the stranded recovery sibling for path, if it still exists.
 func text_recovery_path(path: String) -> String:
@@ -1674,8 +1736,34 @@ func text_recovery_path(path: String) -> String:
 		return ""
 	return tracked
 
+## Returns the stranded recovery sibling for a metadata save destination
+## (UNDO_IDENTITY_PATH / UNDO_TXN_PATH) only while the destination itself
+## is vacated, else "" (issue #621). A preserving write that failed and
+## could not restore its previous bytes leaves them only at the tracked
+## sibling; once the destination holds bytes again — the restore landed,
+## or a later write succeeded — the sibling is a superseded duplicate and
+## a failure notice must not send the player to recover it.
+func metadata_recovery_path(path: String) -> String:
+	var key := _text_recovery_key(path)
+	if _unrestored_restore_paths.has(key):
+		# A partial restore file may still sit at the destination; it counts
+		# only if it actually matches the recorded previous bytes.
+		if FileAccess.file_exists(path):
+			var file := FileAccess.open(path, FileAccess.READ)
+			if file != null:
+				var matches := file.get_as_text() == String(_unrestored_restore_paths[key])
+				file.close()
+				if matches:
+					_unrestored_restore_paths.erase(key)
+					return ""
+		return text_recovery_path(path)
+	if FileAccess.file_exists(path):
+		return ""
+	return text_recovery_path(path)
+
 static func _text_recovery_key(path: String) -> String:
 	return ProjectSettings.globalize_path(path).simplify_path()
+
 
 ## Adopts the previous bytes a crashed Windows double-rename stranded in a
 ## dot-prefixed staging sibling back onto their destination (issue #618
@@ -1914,9 +2002,13 @@ func _rename_file(from_path: String, to_path: String) -> Error:
 		ProjectSettings.globalize_path(from_path),
 		ProjectSettings.globalize_path(to_path))
 
-static func _remove_if_exists(path: String) -> void:
-	if FileAccess.file_exists(path):
-		DirAccess.remove_absolute(ProjectSettings.globalize_path(path))
+static func _remove_if_exists(path: String) -> bool:
+	if not FileAccess.file_exists(path):
+		return true
+	return DirAccess.remove_absolute(ProjectSettings.globalize_path(path)) == OK
+
+func _remove_file_impl(path: String) -> bool:
+	return _remove_if_exists(path)
 
 ## True when a save exists that a destructive reset would overwrite: the save
 ## file on desktop, a present payload on web. A web payload that exists but

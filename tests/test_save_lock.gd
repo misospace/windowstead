@@ -1792,11 +1792,16 @@ func _a_double_rename_failure_on_the_marker_rewrite_keeps_the_prior_marker() -> 
 
 
 ## Removes every dot-prefixed stray sibling a double-rename failure stranded
-## for one destination, so a flow leaves no litter behind.
+## for one destination, so a flow leaves no litter behind. The listing must
+## begin and include hidden entries: dot-prefixed strays are skipped by
+## default, and a Windows runner lists them where a Linux runner hides them,
+## so an unlisted stray would fail a later flow's temp-file assertion.
 func _remove_text_strays(gs: Node, dst_path: String) -> void:
 	var prefix := String(gs._copy_tmp_path(dst_path)).trim_prefix("user://")
 	var dir := DirAccess.open("user://")
 	if dir != null:
+		dir.include_hidden = true
+		dir.list_dir_begin()
 		var file_name := dir.get_next()
 		while file_name != "":
 			if file_name.begins_with(prefix):
